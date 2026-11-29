@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 import types
 from pathlib import Path
 
@@ -125,7 +126,7 @@ def test_streaming_block_equivalence(model_root: Path) -> None:
     store.place_experts(192, pin_layer0_full=True)
     assert store.layers[1].cold_flat_host.is_pinned(), "cold_flat_host must be page-locked!"
     store.release_full_host_copies()
-    engine = LayerStreamingEngine(store, ring_layers=2, dequant_chunk_experts=32)
+    engine = LayerStreamingEngine(store, ring_layers=2, dequant_chunk_experts=32, kernel_mode="cublas_exact")
 
     moe0.cuda().router.float()
     moe1.cuda().router.float()
@@ -153,8 +154,72 @@ def test_streaming_block_equivalence(model_root: Path) -> None:
     for li, (ref, got) in enumerate([(ref0, got0), (ref1, got1)]):
         diff = (ref - got).abs().max().item()
         cos = F.cosine_similarity(ref.float().reshape(1, -1), got.float().reshape(1, -1)).item()
-        print(f"[test_moe_equiv] layer {li}: max_abs_diff={diff:.6f}, cosine_sim={cos:.6f}")
+        print(f"[test_moe_equiv_cublas_exact] layer {li}: max_abs_diff={diff:.6f}, cosine_sim={cos:.6f}")
         assert diff == 0.0 and cos >= 0.999999
+
+    # Verify Fused Tiered W4A16 Triton Grouped GEMM mode (zero bf16_scratch + speedup vs cublas_exact)
+    engine_fused = LayerStreamingEngine(store, ring_layers=2, dequant_chunk_experts=64, kernel_mode="fused_w4a16")
+    assert engine_fused.bf16_scratch.numel() == 0
+
+    for li, m in enumerate((moe0, moe1)):
+        def make_rs_f(idx: int):
+            def rs(self_m, tokens, top_scores, top_indices):
+                pt, cnt, sp, ss, nt, tk = self_m._reorder_tokens(
+                    tokens, top_scores, top_indices, self_m.router.num_experts
+                )
+                return self_m._restore_tokens(engine_fused.run_moe_experts(idx, pt, cnt), sp, ss, nt, tk)
+
+            return rs
+
+        m._run_selected_experts = types.MethodType(make_rs_f(li), m)
+
+    with torch.no_grad():
+        engine_fused.begin_forward()
+        engine_fused.on_block_start(0)
+        got0_f = moe0(x0)
+        engine_fused.on_block_end(0)
+        engine_fused.on_block_start(1)
+        got1_f = moe1(x1)
+        engine_fused.on_block_end(1)
+
+    for li, (ref, got) in enumerate([(ref0, got0_f), (ref1, got1_f)]):
+        assert torch.isfinite(got).all()
+        cos = F.cosine_similarity(ref.float().reshape(1, -1), got.float().reshape(1, -1)).item()
+        diff = (ref - got).abs().max().item()
+        print(f"[test_moe_fused_w4a16] layer {li}: max_abs_diff={diff:.6f}, cosine_sim={cos:.6f}")
+        assert cos >= 0.9995
+
+    # Speed comparison on realistic 11,264-token 25f layer call
+    x_big = torch.randn((1, 11264, 2048), dtype=torch.bfloat16, device="cuda") * 0.25
+    pt_b, cnt_b, _, _, _, _ = moe1._reorder_tokens(
+        x_big.view(-1, 2048),
+        torch.ones((11264, 8), dtype=torch.bfloat16, device="cuda") / 8.0,
+        moe1.router(x_big.view(-1, 2048))[0],
+        128,
+    )
+
+    def _bench(eng):
+        for _ in range(2):
+            eng.begin_forward()
+            eng.on_block_start(1)
+            out = eng.run_moe_experts(1, pt_b, cnt_b)
+            eng.on_block_end(1)
+        torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        for _ in range(6):
+            eng.begin_forward()
+            eng.on_block_start(1)
+            out = eng.run_moe_experts(1, pt_b, cnt_b)
+            eng.on_block_end(1)
+        torch.cuda.synchronize()
+        return ((time.perf_counter() - t0) / 6.0) * 1000.0, out
+
+    with torch.no_grad():
+        ms_exact, out_e = _bench(engine)
+        ms_fused, out_f = _bench(engine_fused)
+    cos_b = F.cosine_similarity(out_e.float().reshape(1, -1), out_f.float().reshape(1, -1)).item()
+    print(f"[test_speed_11264tok] cublas_exact={ms_exact:.3f}ms, fused_w4a16={ms_fused:.3f}ms ({ms_exact/ms_fused:.2f}x), cos={cos_b:.6f}")
+    assert cos_b >= 0.9995
 
     print("ORBIT_X2V_UNIT_TESTS_PASSED")
 

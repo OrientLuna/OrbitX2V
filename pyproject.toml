@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "orbit-x2v"
-version = "0.1.0"
+version = "0.2.0"
 description = "Expert-granularity tiered VRAM/Host-RAM streaming engine with fused Triton dequantization for generative video and audio-video DiT-MoE models (<12G / <16G VRAM)."
 readme = "README.md"
 license = { text = "Apache-2.0" }

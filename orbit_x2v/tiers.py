@@ -155,6 +155,14 @@ class TieredExpertStore:
         self.tier1_allocated_bytes = 0
         self.tier2_pinned_bytes = 0
 
+    @property
+    def expert_size_mb(self) -> float:
+        """Total compressed payload size (packed weights + scales + zero_points) per expert in MiB."""
+        if not self.layers:
+            return 0.0
+        total_b = sum(sp.bytes_per_expert for sp in self.layers[0].specs.values())
+        return total_b / (1024.0**2)
+
     @classmethod
     def from_moe_blocks(
         cls,

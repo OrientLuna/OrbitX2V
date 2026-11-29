@@ -34,6 +34,7 @@ class LingBotMoEAdapter:
         step_cache_max_skips: int = 2,
         moe_top_k: int = 0,
         pin_layer0_full: bool = True,
+        kernel_mode: str = "fused_w4a16",
         device: torch.device | str = "cuda",
     ) -> None:
         self.transformer = transformer
@@ -44,6 +45,7 @@ class LingBotMoEAdapter:
         self._priority_scores = priority_scores
         self.moe_top_k = int(moe_top_k)
         self.pin_layer0_full = bool(pin_layer0_full)
+        self.kernel_mode = str(kernel_mode)
         self.engine: Optional[LayerStreamingEngine] = None
         self.step_cache = AdaptiveStepCache(
             thresh=step_cache_thresh,
@@ -80,6 +82,7 @@ class LingBotMoEAdapter:
         step_cache_max_skips: int = 2,
         moe_top_k: int = 0,
         pin_layer0_full: bool = True,
+        kernel_mode: str = "fused_w4a16",
         device: torch.device | str = "cuda",
     ) -> "LingBotMoEAdapter":
         root_str = str(Path(model_root).resolve())
@@ -108,6 +111,7 @@ class LingBotMoEAdapter:
             step_cache_max_skips=step_cache_max_skips,
             moe_top_k=moe_top_k,
             pin_layer0_full=pin_layer0_full,
+            kernel_mode=kernel_mode,
             device=device,
         )
 
@@ -129,6 +133,7 @@ class LingBotMoEAdapter:
         step_cache_max_skips: int = 2,
         moe_top_k: int = 0,
         pin_layer0_full: bool = True,
+        kernel_mode: str = "fused_w4a16",
         device: torch.device | str = "cuda",
     ) -> "LingBotMoEAdapter":
         from lingbot_video.transformer_lingbot_video import LingBotVideoSparseMoeBlock
@@ -136,7 +141,7 @@ class LingBotMoEAdapter:
         dev = torch.device(device)
         dev_idx = dev.index if dev.index is not None else 0
         hw = detect_hardware(dev_idx, measure_pcie=measure_pcie)
-        if hw.supports_triton_grouped_mm and LingBotVideoSparseMoeBlock._run_grouped_experts is not None:
+        if torch.cuda.get_device_capability(dev)[0] < 9 and LingBotVideoSparseMoeBlock._run_grouped_experts is not None:
             LingBotVideoSparseMoeBlock._run_grouped_experts = LingBotVideoSparseMoeBlock._run_experts_for_loop
 
         moe_blocks = [
@@ -175,7 +180,7 @@ class LingBotMoEAdapter:
             expert_size_mb=store.expert_size_mb,
             num_layers=num_layers,
             experts_per_layer=experts_per_layer,
-            expected_num_tokens=expected_num_tokens,
+            num_tokens=expected_num_tokens,
             ring_layers=ring_layers,
             dequant_chunk_experts=dequant_chunk_experts,
         )
@@ -192,6 +197,7 @@ class LingBotMoEAdapter:
             step_cache_max_skips=step_cache_max_skips,
             moe_top_k=moe_top_k,
             pin_layer0_full=pin_layer0_full,
+            kernel_mode=kernel_mode,
             device=dev,
         )
 
@@ -212,6 +218,7 @@ class LingBotMoEAdapter:
             self.store,
             ring_layers=self.plan.ring_layers,
             dequant_chunk_experts=self.plan.dequant_chunk_experts,
+            kernel_mode=self.kernel_mode,
         )
         self._gpu_tiers_ready = True
 

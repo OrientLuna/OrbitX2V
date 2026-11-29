@@ -1,8 +1,9 @@
-"""High-throughput fused Triton UINT4->BF16 dequantization and SM8.9 grouped GEMM kernels."""
+"""High-throughput fused Triton UINT4->BF16 dequantization and Tiered W4A16 Grouped GEMM kernels."""
 
 from __future__ import annotations
 
 import torch
+import torch.nn.functional as F
 
 try:
     import triton
@@ -98,56 +99,143 @@ if HAS_TRITON:
         tl.store(out_ptr + out_offs, interleaved, mask=g_mask[:, None])
 
     @triton.jit
-    def _grouped_gemm_bf16_kernel(
+    def _build_moe_tile_schedule_kernel(
+        counts_ptr,     # int32/int64 [E]
+        tile_e_ptr,     # int32 [MAX_TILES]
+        tile_m0_ptr,    # int32 [MAX_TILES]
+        tile_m1_ptr,    # int32 [MAX_TILES]
+        num_tiles_ptr,  # int32 [1]
+        E: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+    ):
+        """Build GPU-side M-tile schedule in one launch with zero CPU-GPU sync."""
+        tile_idx = 0
+        tok_cur = 0
+        for e in range(E):
+            cnt = tl.load(counts_ptr + e).to(tl.int32)
+            if cnt > 0:
+                n_t = (cnt + BLOCK_M - 1) // BLOCK_M
+                for t in range(n_t):
+                    m0 = tok_cur + t * BLOCK_M
+                    m1 = m0 + BLOCK_M
+                    if m1 > tok_cur + cnt:
+                        m1 = tok_cur + cnt
+                    tl.store(tile_e_ptr + tile_idx, e)
+                    tl.store(tile_m0_ptr + tile_idx, m0)
+                    tl.store(tile_m1_ptr + tile_idx, m1)
+                    tile_idx += 1
+                tok_cur += cnt
+        tl.store(num_tiles_ptr, tile_idx)
+
+    @triton.autotune(
+        configs=[
+            triton.Config({"BLOCK_N": 128, "BLOCK_K": 64, "GROUP_M": 8}, num_warps=8, num_stages=3),
+            triton.Config({"BLOCK_N": 64, "BLOCK_K": 64, "GROUP_M": 8}, num_warps=4, num_stages=3),
+            triton.Config({"BLOCK_N": 128, "BLOCK_K": 64, "GROUP_M": 8}, num_warps=4, num_stages=3),
+            triton.Config({"BLOCK_N": 128, "BLOCK_K": 128, "GROUP_M": 8}, num_warps=8, num_stages=2),
+        ],
+        key=["N", "K", "M_BUCKET"],
+    )
+    @triton.jit
+    def _tiered_w4a16_grouped_gemm_kernel(
         x_ptr,          # bf16 [N_tok, K]
-        w_ptr,          # bf16 [E_chunk, N, K]
+        gw_ptr,         # uint8 [E_gpu, N, K//2]
+        gs_ptr,         # bf16 [E_gpu, N, G]
+        gzp_ptr,        # bf16 [E_gpu, N, G]
+        cw_ptr,         # uint8 [E_cold, N, K//2]
+        cs_ptr,         # bf16 [E_cold, N, G]
+        czp_ptr,        # bf16 [E_cold, N, G]
+        is_cold_ptr,    # int32 [E]
+        src_row_ptr,    # int32 [E]
         out_ptr,        # bf16 [N_tok, N]
-        tile_e_ptr,     # int32 [num_m_tiles]
-        tile_m0_ptr,    # int32 [num_m_tiles]
-        tile_m1_ptr,    # int32 [num_m_tiles]
-        N,
-        K,
-        stride_we,
+        tile_e_ptr,     # int32 [MAX_TILES]
+        tile_m0_ptr,    # int32 [MAX_TILES]
+        tile_m1_ptr,    # int32 [MAX_TILES]
+        num_tiles_ptr,  # int32 [1]
+        N: tl.constexpr,
+        K: tl.constexpr,
+        NUM_GROUPS: tl.constexpr,
+        M_BUCKET: tl.constexpr,
         BLOCK_M: tl.constexpr,
         BLOCK_N: tl.constexpr,
         BLOCK_K: tl.constexpr,
+        GROUP_M: tl.constexpr,
     ):
-        pid_m = tl.program_id(0)
-        pid_n = tl.program_id(1)
+        """Fused Tier-1/Tier-2 UINT4->BF16 in-register dequant + grouped TensorCore GEMM."""
+        num_m_tiles = tl.load(num_tiles_ptr)
+        pid = tl.program_id(0)
+        num_pid_n = tl.cdiv(N, BLOCK_N)
+        num_pid_in_group = GROUP_M * num_pid_n
+        group_id = pid // num_pid_in_group
+        first_pid_m = group_id * GROUP_M
+        group_size_m = min(num_m_tiles - first_pid_m, GROUP_M)
+        if group_size_m <= 0:
+            return
+        pid_m = first_pid_m + (pid % group_size_m)
+        pid_n = (pid % num_pid_in_group) // group_size_m
+        if pid_m >= num_m_tiles or pid_n >= num_pid_n:
+            return
 
         e_idx = tl.load(tile_e_ptr + pid_m)
         m_start = tl.load(tile_m0_ptr + pid_m)
         m_end = tl.load(tile_m1_ptr + pid_m)
+        is_c = tl.load(is_cold_ptr + e_idx)
+        src_r = tl.load(src_row_ptr + e_idx).to(tl.int64)
 
         offs_m = m_start + tl.arange(0, BLOCK_M)
         offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
         m_mask = offs_m < m_end
         n_mask = offs_n < N
 
-        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-        w_base = w_ptr + e_idx.to(tl.int64) * stride_we
+        half_k = K // 2
+        row_w_stride = N * half_k
+        row_s_stride = N * NUM_GROUPS
+        if is_c != 0:
+            w_base = cw_ptr + src_r * row_w_stride
+            s_base = cs_ptr + src_r * row_s_stride
+            zp_base = czp_ptr + src_r * row_s_stride
+        else:
+            w_base = gw_ptr + src_r * row_w_stride
+            s_base = gs_ptr + src_r * row_s_stride
+            zp_base = gzp_ptr + src_r * row_s_stride
 
-        for k0 in range(0, K, BLOCK_K):
-            offs_k = k0 + tl.arange(0, BLOCK_K)
-            k_mask = offs_k < K
+        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        G_PER_STEP: tl.constexpr = BLOCK_K // 32
+        PACK_PER_STEP: tl.constexpr = BLOCK_K // 2
+        offs_pk = tl.arange(0, PACK_PER_STEP)
+        offs_k = tl.arange(0, BLOCK_K)
+        offs_g = tl.arange(0, G_PER_STEP)
+
+        for g0 in range(0, NUM_GROUPS, G_PER_STEP):
+            k0 = g0 * 32
             a = tl.load(
-                x_ptr + offs_m[:, None].to(tl.int64) * K + offs_k[None, :],
-                mask=m_mask[:, None] & k_mask[None, :],
+                x_ptr + offs_m[:, None].to(tl.int64) * K + (k0 + offs_k)[None, :],
+                mask=m_mask[:, None],
                 other=0.0,
             )
-            # Load w[e, offs_n, offs_k] as [BLOCK_K, BLOCK_N] for a @ w.T
-            b = tl.load(
-                w_base + offs_n[None, :].to(tl.int64) * K + offs_k[:, None],
-                mask=n_mask[None, :] & k_mask[:, None],
-                other=0.0,
+            sg_offs = offs_n[:, None].to(tl.int64) * NUM_GROUPS + (g0 + offs_g)[None, :]
+            s2 = tl.load(s_base + sg_offs, mask=n_mask[:, None], other=0.0).to(tl.float32)[:, :, None]
+            zp2 = tl.load(zp_base + sg_offs, mask=n_mask[:, None], other=0.0).to(tl.float32)[:, :, None]
+
+            w_offs = offs_n[:, None].to(tl.int64) * half_k + (g0 * 16 + offs_pk)[None, :]
+            packed = (
+                tl.load(w_base + w_offs, mask=n_mask[:, None], other=0)
+                .to(tl.uint32)
+                .reshape((BLOCK_N, G_PER_STEP, 16))
             )
-            acc = tl.dot(a, b, acc)
+            v_lo = ((packed & 0x0F).to(tl.float32) * s2 + zp2).to(tl.bfloat16)
+            v_hi = ((packed >> 4).to(tl.float32) * s2 + zp2).to(tl.bfloat16)
+            w_bf16 = tl.interleave(v_lo, v_hi).reshape((BLOCK_N, BLOCK_K))
+            acc = tl.dot(a, tl.trans(w_bf16), acc)
 
         tl.store(
             out_ptr + offs_m[:, None].to(tl.int64) * N + offs_n[None, :],
             acc.to(tl.bfloat16),
             mask=m_mask[:, None] & n_mask[None, :],
         )
+
+
+FUSED_BLOCK_M = 64
 
 
 def triton_dequantize_uint4(
@@ -269,84 +357,136 @@ def triton_dequantize_uint4_tiered(
     return out_view
 
 
-def build_grouped_gemm_schedule(
-    expert_counts: list[int],
-    device: torch.device,
-    block_m: int = 64,
-) -> torch.Tensor | None:
-    """Build [3, num_m_tiles] int32 tile schedule (expert_id, m_start, m_end) on device."""
-    tile_e: list[int] = []
-    tile_m0: list[int] = []
-    tile_m1: list[int] = []
-    cur = 0
-    for e_local, cnt in enumerate(expert_counts):
-        if cnt <= 0:
-            continue
-        end = cur + cnt
-        m0 = cur
-        while m0 < end:
-            m1 = min(m0 + block_m, end)
-            tile_e.append(e_local)
-            tile_m0.append(m0)
-            tile_m1.append(m1)
-            m0 = m1
-        cur = end
-    if not tile_e:
-        return None
-    return torch.tensor([tile_e, tile_m0, tile_m1], dtype=torch.int32, device=device)
-
-
-def triton_grouped_gemm_bf16(
-    x: torch.Tensor,
-    w: torch.Tensor,
-    expert_counts: list[int],
+def build_moe_tile_schedule_gpu(
+    counts: torch.Tensor,
+    tile_e: torch.Tensor,
+    tile_m0: torch.Tensor,
+    tile_m1: torch.Tensor,
+    num_tiles_t: torch.Tensor,
     *,
-    schedule: torch.Tensor | None = None,
-    block_m: int = 64,
-    block_n: int = 64,
-    block_k: int = 64,
-) -> torch.Tensor:
-    """Zero-padding grouped BF16 GEMM (x_e @ w[e].T) compatible with SM 8.0/8.9/9.0 GPUs."""
-    n_tok, k_dim = x.shape
-    e_chunk, n_dim, k_w = w.shape
-    if k_dim != k_w:
-        raise ValueError(f"K mismatch: x {tuple(x.shape)} vs w {tuple(w.shape)}")
-    if n_tok == 0 or e_chunk == 0:
-        return x.new_empty((n_tok, n_dim), dtype=torch.bfloat16)
-
-    if not HAS_TRITON or x.device.type != "cuda":
-        splits = torch.split(x.bfloat16(), expert_counts, dim=0)
-        outs = [
-            tok @ w[idx].bfloat16().transpose(-2, -1)
-            for idx, tok in enumerate(splits)
-            if tok.shape[0] > 0
-        ]
-        return torch.cat(outs, dim=0) if outs else x.new_empty((0, n_dim), dtype=torch.bfloat16)
-
-    x_c = x.contiguous().bfloat16()
-    w_c = w.contiguous().bfloat16()
-    if schedule is None:
-        schedule = build_grouped_gemm_schedule(expert_counts, x.device, block_m=block_m)
-    if schedule is None:
-        return x.new_empty((0, n_dim), dtype=torch.bfloat16)
-
-    num_m_tiles = int(schedule.shape[1])
-    out = torch.empty((n_tok, n_dim), dtype=torch.bfloat16, device=x.device)
-    grid = (num_m_tiles, triton.cdiv(n_dim, block_n))
-    _grouped_gemm_bf16_kernel[grid](
-        x_c,
-        w_c,
-        out,
-        schedule[0],
-        schedule[1],
-        schedule[2],
-        n_dim,
-        k_dim,
-        w_c.stride(0),
+    num_experts: int,
+    block_m: int = FUSED_BLOCK_M,
+) -> None:
+    """Populate M-tile schedule buffers directly on GPU without host synchronization."""
+    _build_moe_tile_schedule_kernel[(1,)](
+        counts,
+        tile_e,
+        tile_m0,
+        tile_m1,
+        num_tiles_t,
+        E=num_experts,
         BLOCK_M=block_m,
-        BLOCK_N=block_n,
-        BLOCK_K=block_k,
-        num_warps=4,
-        num_stages=3,
     )
-    return out
+
+
+def triton_tiered_w4a16_grouped_gemm(
+    x: torch.Tensor,
+    gpu_w: torch.Tensor,
+    gpu_s: torch.Tensor,
+    gpu_zp: torch.Tensor,
+    cold_w: torch.Tensor | None,
+    cold_s: torch.Tensor | None,
+    cold_zp: torch.Tensor | None,
+    is_cold: torch.Tensor,
+    src_row: torch.Tensor,
+    tile_e: torch.Tensor,
+    tile_m0: torch.Tensor,
+    tile_m1: torch.Tensor,
+    num_tiles_t: torch.Tensor,
+    max_tiles: int,
+    *,
+    out_dim: int,
+    in_dim: int,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Zero-copy Tiered W4A16 Grouped GEMM directly reading Tier-1 & Tier-2 UINT4 weights."""
+    n_tok = int(x.shape[0])
+    if n_tok == 0:
+        return x.new_empty((0, out_dim), dtype=torch.bfloat16)
+    if out is None or out.shape[0] != n_tok or out.shape[1] != out_dim:
+        out_buf = torch.empty((n_tok, out_dim), dtype=torch.bfloat16, device=x.device)
+    else:
+        out_buf = out
+
+    has_cold = cold_w is not None and cold_w.numel() > 0
+    has_gpu = gpu_w.numel() > 0
+    gw = gpu_w if has_gpu else cold_w
+    gs = gpu_s if has_gpu else cold_s
+    gzp = gpu_zp if has_gpu else cold_zp
+    cw = cold_w if has_cold else gw
+    cs = cold_s if has_cold else gs
+    czp = cold_zp if has_cold else gzp
+
+    x_c = x.contiguous() if x.dtype == torch.bfloat16 else x.bfloat16().contiguous()
+    # Bucket token count into small / 25f / 73f regimes for autotune specialization
+    m_bucket = 0 if n_tok <= 16384 else (1 if n_tok <= 131072 else 2)
+    grid = lambda meta: (max_tiles * triton.cdiv(out_dim, meta["BLOCK_N"]),)
+    _tiered_w4a16_grouped_gemm_kernel[grid](
+        x_c,
+        gw, gs, gzp,
+        cw, cs, czp,
+        is_cold, src_row,
+        out_buf,
+        tile_e, tile_m0, tile_m1, num_tiles_t,
+        N=out_dim,
+        K=in_dim,
+        NUM_GROUPS=in_dim // 32,
+        M_BUCKET=m_bucket,
+        BLOCK_M=FUSED_BLOCK_M,
+    )
+    return out_buf
+
+
+def triton_tiered_w4a16_moe_ffn(
+    x: torch.Tensor,
+    counts: torch.Tensor,
+    gpu_w: dict[str, torch.Tensor],
+    gpu_s: dict[str, torch.Tensor],
+    gpu_zp: dict[str, torch.Tensor],
+    cold_views: dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+    is_cold: torch.Tensor,
+    src_row: torch.Tensor,
+    tile_e: torch.Tensor,
+    tile_m0: torch.Tensor,
+    tile_m1: torch.Tensor,
+    num_tiles_t: torch.Tensor,
+    *,
+    num_experts: int,
+    inter_dim: int,
+    hidden_dim: int,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Execute full SwiGLU MoE layer in 4 zero-sync GPU launches without BF16 weight buffers."""
+    n_tok = int(x.shape[0])
+    if n_tok == 0:
+        return x.new_empty((0, hidden_dim), dtype=x.dtype)
+
+    max_tiles = (n_tok + FUSED_BLOCK_M - 1) // FUSED_BLOCK_M + num_experts
+    build_moe_tile_schedule_gpu(
+        counts, tile_e, tile_m0, tile_m1, num_tiles_t,
+        num_experts=num_experts, block_m=FUSED_BLOCK_M,
+    )
+
+    cw1, cs1, czp1 = cold_views["w1"] if "w1" in cold_views else (None, None, None)
+    cw3, cs3, czp3 = cold_views["w3"] if "w3" in cold_views else (None, None, None)
+    cw2, cs2, czp2 = cold_views["w2"] if "w2" in cold_views else (None, None, None)
+
+    h1 = triton_tiered_w4a16_grouped_gemm(
+        x, gpu_w["w1"], gpu_s["w1"], gpu_zp["w1"], cw1, cs1, czp1,
+        is_cold, src_row, tile_e, tile_m0, tile_m1, num_tiles_t, max_tiles,
+        out_dim=inter_dim, in_dim=hidden_dim,
+    )
+    h3 = triton_tiered_w4a16_grouped_gemm(
+        x, gpu_w["w3"], gpu_s["w3"], gpu_zp["w3"], cw3, cs3, czp3,
+        is_cold, src_row, tile_e, tile_m0, tile_m1, num_tiles_t, max_tiles,
+        out_dim=inter_dim, in_dim=hidden_dim,
+    )
+    F.silu(h1, inplace=True)
+    h1.mul_(h3)
+    del h3
+
+    return triton_tiered_w4a16_grouped_gemm(
+        h1, gpu_w["w2"], gpu_s["w2"], gpu_zp["w2"], cw2, cs2, czp2,
+        is_cold, src_row, tile_e, tile_m0, tile_m1, num_tiles_t, max_tiles,
+        out_dim=hidden_dim, in_dim=inter_dim, out=out,
+    )

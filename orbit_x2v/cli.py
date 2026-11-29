@@ -78,7 +78,8 @@ def _cmd_run(args: argparse.Namespace) -> None:
     if not prompt and args.prompt_file:
         pf = Path(args.prompt_file)
         if pf.suffix == ".json":
-            prompt = json.loads(pf.read_text(encoding="utf-8"))["prompt"]
+            raw_p = json.loads(pf.read_text(encoding="utf-8"))
+            prompt = raw_p["prompt"] if "prompt" in raw_p else json.dumps(raw_p.get("caption", raw_p), ensure_ascii=False)
         else:
             prompt = pf.read_text(encoding="utf-8").strip()
     if not prompt:
@@ -98,6 +99,7 @@ def _cmd_run(args: argparse.Namespace) -> None:
     moe_top_k = int(args.moe_top_k if args.moe_top_k is not None else cfg.get("moe_top_k", 0))
     pin_layer0_full = bool(not args.no_pin_layer0 and cfg.get("pin_layer0_full", True))
     vae_tiling = bool(not args.no_vae_tiling and cfg.get("vae_tiling", True))
+    kernel_mode = str(args.kernel_mode if args.kernel_mode is not None else cfg.get("kernel_mode", "fused_w4a16"))
 
     torch.cuda.reset_peak_memory_stats()
     t0 = time.perf_counter()
@@ -132,6 +134,7 @@ def _cmd_run(args: argparse.Namespace) -> None:
         step_cache_max_skips=int(cfg.get("step_cache_max_skips", 2)),
         moe_top_k=moe_top_k,
         pin_layer0_full=pin_layer0_full,
+        kernel_mode=kernel_mode,
         device="cuda",
     )
     load_s = time.perf_counter() - t0
@@ -205,6 +208,7 @@ def main() -> None:
     p_run.add_argument("--seed", type=int, default=None)
     p_run.add_argument("--step-cache-thresh", type=float, default=None)
     p_run.add_argument("--moe-top-k", type=int, default=None)
+    p_run.add_argument("--kernel-mode", choices=["fused_w4a16", "cublas_exact"], default=None)
     p_run.add_argument("--batch-cfg", action="store_true")
     p_run.add_argument("--no-pin-layer0", action="store_true")
     p_run.add_argument("--no-vae-tiling", action="store_true")

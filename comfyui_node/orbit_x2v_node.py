@@ -77,6 +77,7 @@ class OrbitX2VLingBotGenerate:
             defer_gpu_alloc=True,
             step_cache_thresh=float(step_cache_thresh),
             pin_layer0_full=True,
+            kernel_mode="fused_w4a16",
             device="cuda",
         )
         try:

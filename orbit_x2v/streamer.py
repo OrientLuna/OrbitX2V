@@ -8,7 +8,13 @@ from typing import Optional
 import torch
 import torch.nn.functional as F
 
-from .kernels import triton_dequantize_uint4, triton_dequantize_uint4_tiered
+from .kernels import (
+    FUSED_BLOCK_M,
+    HAS_TRITON,
+    triton_dequantize_uint4,
+    triton_dequantize_uint4_tiered,
+    triton_tiered_w4a16_moe_ffn,
+)
 from .tiers import LayerExpertPayload, TieredExpertStore
 
 
@@ -38,9 +44,13 @@ class LayerStreamingEngine:
         ring_layers: int = 2,
         dequant_chunk_experts: int = 64,
         sparse_dequant_threshold: int | None = None,
+        kernel_mode: str = "fused_w4a16",
     ) -> None:
+        if kernel_mode not in ("fused_w4a16", "cublas_exact"):
+            raise ValueError(f"Unsupported kernel_mode: {kernel_mode!r}")
         self.store = store
         self.device = store.device
+        self.kernel_mode = kernel_mode
         self.dequant_chunk_experts = max(1, int(dequant_chunk_experts))
         n_exp0 = store.layers[0].num_experts if store.layers else 128
         self.sparse_dequant_threshold = (
@@ -54,6 +64,13 @@ class LayerStreamingEngine:
         self._prefetched_this_step: list[bool] = [False for _ in store.layers]
         self._layer_pos_lists: list[tuple[list[int], list[int]]] = [
             (layer.gpu_pos.tolist(), layer.cold_pos.tolist()) for layer in store.layers
+        ]
+        self._layer_is_cold_gpu: list[torch.Tensor] = [
+            (layer.gpu_pos < 0).to(dtype=torch.int32, device=self.device) for layer in store.layers
+        ]
+        self._layer_src_row_gpu: list[torch.Tensor] = [
+            torch.where(layer.gpu_pos >= 0, layer.gpu_pos, layer.cold_pos).to(dtype=torch.int32, device=self.device)
+            for layer in store.layers
         ]
 
         self.max_cold_per_layer = max(
@@ -102,15 +119,25 @@ class LayerStreamingEngine:
         else:
             self._layer_ring_views = [{} for _ in store.layers]
 
-        # Single reusable BF16 scratch workspace shared sequentially across w1, w3, w2
+        # BF16 weight scratch only needed in cublas_exact mode; fused_w4a16 saves ~192 MiB VRAM
         max_mat_elems = max(
             ref_specs[n].out_dim * ref_specs[n].in_dim for n in ("w1", "w2", "w3")
         )
-        self.bf16_scratch = torch.empty(
-            (self.dequant_chunk_experts * max_mat_elems,),
-            dtype=torch.bfloat16,
-            device=self.device,
-        )
+        if self.kernel_mode == "cublas_exact":
+            self.bf16_scratch = torch.empty(
+                (self.dequant_chunk_experts * max_mat_elems,),
+                dtype=torch.bfloat16,
+                device=self.device,
+            )
+        else:
+            self.bf16_scratch = torch.empty((0,), dtype=torch.bfloat16, device=self.device)
+
+        # Reusable GPU tile schedule buffers for fused_w4a16 (zero per-step alloc/sync)
+        self._sched_max_tiles = 0
+        self._sched_tile_e = torch.empty((0,), dtype=torch.int32, device=self.device)
+        self._sched_tile_m0 = torch.empty((0,), dtype=torch.int32, device=self.device)
+        self._sched_tile_m1 = torch.empty((0,), dtype=torch.int32, device=self.device)
+        self._sched_num_tiles = torch.empty((1,), dtype=torch.int32, device=self.device)
 
         # Precomputed per-layer zero-copy tiered chunk plans on GPU (zero runtime gather copies!)
         # Each entry: (e_start, e_end, is_cold_t, src_row_t, all_resident, is_identity_resident)
@@ -154,6 +181,7 @@ class LayerStreamingEngine:
     def reset_stats(self) -> None:
         self.stats = {
             "moe_calls": 0,
+            "fused_w4a16_calls": 0,
             "active_expert_evals": 0,
             "total_expert_evals": 0,
             "tier1_hits": 0,
@@ -234,6 +262,15 @@ class LayerStreamingEngine:
         is_identity_resident: bool,
     ) -> torch.Tensor:
         sp = layer.specs[matrix_name]
+        if self.bf16_scratch.numel() < self.dequant_chunk_experts * sp.out_dim * sp.in_dim:
+            max_mat_elems = max(
+                layer.specs[n].out_dim * layer.specs[n].in_dim for n in ("w1", "w2", "w3")
+            )
+            self.bf16_scratch = torch.empty(
+                (self.dequant_chunk_experts * max_mat_elems,),
+                dtype=torch.bfloat16,
+                device=self.device,
+            )
         out_buf = self.bf16_scratch.view(-1, sp.out_dim, sp.in_dim)
         if is_identity_resident:
             return triton_dequantize_uint4(
@@ -301,6 +338,15 @@ class LayerStreamingEngine:
         all_resident: bool,
     ) -> torch.Tensor:
         sp = layer.specs[matrix_name]
+        if self.bf16_scratch.numel() < batch_len * sp.out_dim * sp.in_dim:
+            max_mat_elems = max(
+                layer.specs[n].out_dim * layer.specs[n].in_dim for n in ("w1", "w2", "w3")
+            )
+            self.bf16_scratch = torch.empty(
+                (self.dequant_chunk_experts * max_mat_elems,),
+                dtype=torch.bfloat16,
+                device=self.device,
+            )
         out_buf = self.bf16_scratch[: batch_len * sp.out_dim * sp.in_dim].view(
             batch_len, sp.out_dim, sp.in_dim
         )
@@ -374,17 +420,77 @@ class LayerStreamingEngine:
             torch.mm(h1_buf[l0:l1], w2_bf16[li].t(), out=out_bf16[g0:g1])
         del h1_buf
 
+    def _ensure_schedule_buffers(self, n_tok: int, num_experts: int) -> None:
+        need = (n_tok + FUSED_BLOCK_M - 1) // FUSED_BLOCK_M + num_experts
+        if need > self._sched_max_tiles:
+            cap = max(need, 2048)
+            self._sched_max_tiles = cap
+            self._sched_tile_e = torch.empty((cap,), dtype=torch.int32, device=self.device)
+            self._sched_tile_m0 = torch.empty((cap,), dtype=torch.int32, device=self.device)
+            self._sched_tile_m1 = torch.empty((cap,), dtype=torch.int32, device=self.device)
+
     def run_moe_experts(
         self,
         layer_idx: int,
         permuted_tokens: torch.Tensor,
         counts: torch.Tensor,
     ) -> torch.Tensor:
-        """Execute active-only zero-copy tiered UINT4->BF16 MoE over Tier-1 + Tier-2 Ring."""
+        """Execute active-only zero-copy tiered UINT4 MoE over Tier-1 + Tier-2 Ring."""
         layer = self.store.layers[layer_idx]
-        counts_list = counts.tolist()
-        if permuted_tokens.shape[0] == 0:
+        n_tok = int(permuted_tokens.shape[0])
+        if n_tok == 0:
             return permuted_tokens.new_zeros(permuted_tokens.shape)
+
+        # Fast Fused Tiered W4A16 Triton Grouped GEMM Path (zero counts.tolist() CPU-GPU sync!)
+        sp1 = layer.specs["w1"]
+        if (
+            self.kernel_mode == "fused_w4a16"
+            and HAS_TRITON
+            and self.device.type == "cuda"
+            and sp1.group_size == 32
+            and (sp1.in_dim % 64 == 0)
+            and (sp1.out_dim % 64 == 0)
+        ):
+            cold_views: dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+            if self.ring_layers > 0 and layer.cold_flat_bytes > 0:
+                ring_slot = self.ring[layer_idx % self.ring_layers]
+                if self._layer_needs_cold_dma[layer_idx] and not self._prefetched_this_step[layer_idx]:
+                    assert self.copy_stream is not None
+                    with torch.cuda.stream(self.copy_stream):
+                        self.copy_stream.wait_event(ring_slot.compute_done)
+                        ring_slot.flat_buf[: layer.cold_flat_bytes].copy_(layer.cold_flat_host, non_blocking=True)
+                        self.stats["dma_cold_bytes"] += layer.cold_flat_bytes
+                        ring_slot.dma_done.record(self.copy_stream)
+                    self._prefetched_this_step[layer_idx] = True
+                if self._prefetched_this_step[layer_idx]:
+                    torch.cuda.current_stream(self.device).wait_event(ring_slot.dma_done)
+                    cold_views = self._layer_ring_views[layer_idx]
+
+            self.stats["moe_calls"] += 1
+            self.stats["fused_w4a16_calls"] += 1
+            self.stats["total_expert_evals"] += layer.num_experts
+            x_bf16 = permuted_tokens if permuted_tokens.dtype == torch.bfloat16 else permuted_tokens.bfloat16()
+            self._ensure_schedule_buffers(n_tok, layer.num_experts)
+            out_bf16 = triton_tiered_w4a16_moe_ffn(
+                x_bf16,
+                counts,
+                layer.gpu_w,
+                layer.gpu_s,
+                layer.gpu_zp,
+                cold_views,
+                self._layer_is_cold_gpu[layer_idx],
+                self._layer_src_row_gpu[layer_idx],
+                self._sched_tile_e,
+                self._sched_tile_m0,
+                self._sched_tile_m1,
+                self._sched_num_tiles,
+                num_experts=layer.num_experts,
+                inter_dim=sp1.out_dim,
+                hidden_dim=sp1.in_dim,
+            )
+            return out_bf16 if out_bf16.dtype == permuted_tokens.dtype else out_bf16.type_as(permuted_tokens)
+
+        counts_list = counts.tolist()
 
         # Build sorted active expert spans in permuted_tokens order (zero GPU sync!)
         is_res_list = layer.is_resident_list
