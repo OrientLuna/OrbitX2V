@@ -1,0 +1,22 @@
+{
+  "name": "lingbot_fastcache_16g",
+  "description": "OrbitX2V full-expert streaming + AdaptiveStepCache for LingBot-Video-MoE-30B-A3B (73f in ~177s under <16 GiB VRAM)",
+  "model_root": "WaveCut/LingBot-Video-MoE-30B-A3B-SDNQ-uint4-static",
+  "vram_budget_gb": 16.0,
+  "height": 480,
+  "width": 832,
+  "num_frames": 73,
+  "steps": 20,
+  "guidance_scale": 3.0,
+  "shift": 3.0,
+  "seed": 4201,
+  "dequant_chunk": 64,
+  "ring_layers": 2,
+  "step_cache_thresh": 0.1,
+  "step_cache_warmup": 4,
+  "step_cache_tail": 3,
+  "step_cache_max_skips": 2,
+  "moe_top_k": 0,
+  "pin_layer0_full": true,
+  "vae_tiling": true
+}

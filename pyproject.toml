@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "orbit-x2v"
+version = "0.1.0"
+description = "Expert-granularity tiered VRAM/Host-RAM streaming engine with fused Triton dequantization for generative video and audio-video DiT-MoE models (<12G / <16G VRAM)."
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+    "pillow>=10.0",
+    "psutil>=5.9",
+]
+
+[project.scripts]
+orbit-x2v = "orbit_x2v.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["orbit_x2v*"]
