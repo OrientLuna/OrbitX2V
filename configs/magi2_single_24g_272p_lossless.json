@@ -1,0 +1,20 @@
+{
+  "model": "sand-ai/MAGI-2-preview",
+  "paradigm": "single",
+  "resolution": "448x256",
+  "seconds": 10.0,
+  "steps": 30,
+  "vae_type": "wan22",
+  "attn_backend": "sdpa",
+  "vram_budget_gb": 22.0,
+  "activation_reserve_gb": 5.0,
+  "ring_layers": 2,
+  "num_load_workers": 6,
+  "deterministic": true,
+  "non_uniform_tier1": true,
+  "keep_expert_fraction": 1.0,
+  "tier1_only": false,
+  "block_t": 64,
+  "num_warps": 4,
+  "step_cache_thresh": 0.0
+}

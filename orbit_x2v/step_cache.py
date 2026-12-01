@@ -34,11 +34,13 @@ class AdaptiveStepCache:
         warmup_steps: int = 4,
         tail_steps: int = 3,
         max_consecutive_skips: int = 2,
+        offload_to_cpu: bool = False,
     ) -> None:
         self.thresh = float(thresh)
         self.warmup_steps = int(warmup_steps)
         self.tail_steps = int(tail_steps)
         self.max_consecutive_skips = int(max_consecutive_skips)
+        self.offload_to_cpu = bool(offload_to_cpu)
         self.total_steps = 0
         self.num_branches = 1
         self._call_idx = 0
@@ -76,8 +78,14 @@ class AdaptiveStepCache:
             return False
 
         in_window = self.warmup_steps <= step_idx < max(self.warmup_steps, self.total_steps - self.tail_steps)
-        denom = float(st.prev_b0_out.abs().mean().item()) + 1e-6
-        rel_l1 = float((b0_out - st.prev_b0_out).abs().mean().item()) / denom
+        if self.offload_to_cpu and st.prev_b0_out.device != b0_out.device:
+            prev_cmp = st.prev_b0_out.to(device=b0_out.device)
+            denom = float(prev_cmp.abs().mean().item()) + 1e-6
+            rel_l1 = float((b0_out - prev_cmp).abs().mean().item()) / denom
+            del prev_cmp
+        else:
+            denom = float(st.prev_b0_out.abs().mean().item()) + 1e-6
+            rel_l1 = float((b0_out - st.prev_b0_out).abs().mean().item()) / denom
         self.stats["rel_l1_trace"].append(
             {"step": step_idx, "branch": branch_id, "rel_l1": round(rel_l1, 5)}
         )
@@ -90,7 +98,7 @@ class AdaptiveStepCache:
         if can_skip:
             st.accum_delta += rel_l1
             st.consecutive_skips += 1
-            st.prev_b0_out = b0_out.detach()
+            st.prev_b0_out = b0_out.detach().cpu() if self.offload_to_cpu else b0_out.detach()
             self.stats["skipped_passes"] += 1
             return True
         return False
@@ -98,12 +106,20 @@ class AdaptiveStepCache:
     def get_cached_output(self, branch_id: int, b0_out: torch.Tensor) -> torch.Tensor:
         res = self._branches[branch_id].cached_residual
         assert res is not None
+        if self.offload_to_cpu and res.device != b0_out.device:
+            res = res.to(device=b0_out.device, dtype=b0_out.dtype)
         return b0_out + res
 
     def update(self, branch_id: int, b0_out: torch.Tensor, final_out: torch.Tensor) -> None:
         st = self._branches[branch_id]
-        st.prev_b0_out = b0_out.detach()
-        st.cached_residual = (final_out - b0_out).detach()
+        if self.offload_to_cpu:
+            b0_cpu = b0_out.detach().cpu()
+            fin_cpu = final_out.detach().cpu()
+            st.prev_b0_out = b0_cpu
+            st.cached_residual = fin_cpu - b0_cpu
+        else:
+            st.prev_b0_out = b0_out.detach()
+            st.cached_residual = (final_out - b0_out).detach()
         st.accum_delta = 0.0
         st.consecutive_skips = 0
         self.stats["computed_passes"] += 1

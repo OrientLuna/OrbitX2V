@@ -1,9 +1,10 @@
-"""Hardware detection, PCIe DMA probing, and tier auto-tuning (Project Maya inspired)."""
+"""Hardware detection, PCIe/Attention probing, and tier auto-tuning (Project Maya + Strata inspired)."""
 
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass, asdict
+from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Any
 
 import psutil
@@ -18,6 +19,24 @@ class HardwareProfile:
     host_total_mb: float
     host_available_mb: float
     h2d_pinned_gbps: float | None = None
+    compute_capability: tuple[int, int] = (0, 0)
+    host_cgroup_available_mb: float | None = None
+    best_exact_attn_backend: str = "native"
+    best_fast_attn_backend: str = "native"
+    attn_fp8_speedup: float | None = None
+
+    @property
+    def supports_triton_grouped_mm(self) -> bool:
+        """Whether the selected GPU supports Triton BF16/W4A16 grouped GEMM kernels."""
+        if self.compute_capability >= (8, 0):
+            return True
+        try:
+            if not torch.cuda.is_available():
+                return False
+            major, minor = torch.cuda.get_device_capability(self.gpu_index)
+            return (major, minor) >= (8, 0)
+        except Exception:
+            return False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -40,9 +59,49 @@ class TierPlan:
     ring_layers: int
     dequant_chunk_experts: int
     enable_tier3_disk: bool
+    scalar_temb6: bool = True
+    effective_host_avail_mb: float = 0.0
+    attn_backend: str = "native"
+    precision_mode: str = "fast"
+    rho_dma: float | None = None
+    use_strata_hot_placement: bool = False
+    use_exact_page_pinning: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def read_cgroup_available_mb() -> float | None:
+    """Read remaining cgroup v2 memory headroom in MiB if capped, else None."""
+    cgroup_dirs: list[Path] = []
+    proc_cg = Path("/proc/self/cgroup")
+    if proc_cg.is_file():
+        try:
+            for line in proc_cg.read_text(encoding="utf-8").splitlines():
+                parts = line.split(":", 2)
+                if len(parts) == 3 and parts[2].startswith("/"):
+                    rel = parts[2].lstrip("/")
+                    if rel:
+                        cgroup_dirs.append(Path("/sys/fs/cgroup") / rel)
+        except OSError:
+            pass
+    cgroup_dirs.append(Path("/sys/fs/cgroup"))
+
+    for d in cgroup_dirs:
+        cur_p = d / "memory.current"
+        max_p = d / "memory.max"
+        if not (cur_p.is_file() and max_p.is_file()):
+            continue
+        try:
+            raw_max = max_p.read_text(encoding="utf-8").strip()
+            if raw_max == "max":
+                continue
+            mem_max = int(raw_max)
+            mem_cur = int(cur_p.read_text(encoding="utf-8").strip())
+            return round(max(0.0, (mem_max - mem_cur) / (1024.0**2)), 1)
+        except (OSError, ValueError):
+            continue
+    return None
 
 
 def probe_h2d_bandwidth(device: torch.device | int = 0, probe_mb: int = 128) -> float:
@@ -52,7 +111,6 @@ def probe_h2d_bandwidth(device: torch.device | int = 0, probe_mb: int = 128) -> 
     host_buf.fill_(7)
     dev_buf = torch.empty(num_bytes, dtype=torch.uint8, device=device)
 
-    # Warmup
     dev_buf.copy_(host_buf, non_blocking=True)
     torch.cuda.synchronize(device)
 
@@ -66,10 +124,68 @@ def probe_h2d_bandwidth(device: torch.device | int = 0, probe_mb: int = 128) -> 
     return (iters * probe_mb / 1024.0) / dt
 
 
+def probe_attention_backends(
+    device: torch.device | int = 0,
+    *,
+    seq_len: int = 8192,
+    num_heads: int = 16,
+    head_dim: int = 128,
+) -> tuple[str, str, float | None]:
+    """Quick ~0.5s probe comparing Flash / cuDNN / Triton SageAttention-FP8 on local GPU."""
+    import torch.nn.functional as F
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    dev = torch.device(f"cuda:{device}" if isinstance(device, int) else device)
+    cc = tuple(int(v) for v in torch.cuda.get_device_capability(dev)[:2])
+    q = torch.randn((1, seq_len, num_heads, head_dim), dtype=torch.bfloat16, device=dev)
+    k = torch.randn_like(q)
+    v = torch.randn_like(q)
+
+    def _time_ms(fn) -> float | None:
+        try:
+            _ = fn()
+            torch.cuda.synchronize(dev)
+            e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            e0.record()
+            for _ in range(3):
+                _ = fn()
+            e1.record()
+            torch.cuda.synchronize(dev)
+            return e0.elapsed_time(e1) / 3.0
+        except Exception:
+            return None
+
+    def _sdpa(be):
+        qt, kt, vt = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+        with sdpa_kernel([be]):
+            return F.scaled_dot_product_attention(qt, kt, vt).transpose(1, 2)
+
+    t_flash = _time_ms(lambda: _sdpa(SDPBackend.FLASH_ATTENTION))
+    t_cudnn = _time_ms(lambda: _sdpa(SDPBackend.CUDNN_ATTENTION))
+    exact_cands = [(n, t) for n, t in (("cudnn", t_cudnn), ("flash", t_flash)) if t is not None]
+    best_exact, best_exact_ms = min(exact_cands, key=lambda x: x[1]) if exact_cands else ("native", None)
+
+    best_fast = best_exact
+    fp8_speedup: float | None = None
+    if cc >= (8, 9) and best_exact_ms is not None:
+        from .fusion_kernels import triton_sage_fp8_full_attn
+
+        t_fp8 = _time_ms(lambda: triton_sage_fp8_full_attn(q, k, v))
+        if t_fp8 is not None and t_fp8 > 0.0:
+            fp8_speedup = round(best_exact_ms / t_fp8, 3)
+            if fp8_speedup >= 1.15:
+                best_fast = "sage_fp8"
+
+    del q, k, v
+    torch.cuda.empty_cache()
+    return best_exact, best_fast, fp8_speedup
+
+
 def detect_hardware(
     device: torch.device | int = 0,
     *,
     measure_pcie: bool = False,
+    probe_attention: bool = False,
 ) -> HardwareProfile:
     if not torch.cuda.is_available():
         raise RuntimeError("orbit_x2v requires a CUDA GPU.")
@@ -77,8 +193,14 @@ def detect_hardware(
     if idx is None:
         idx = torch.cuda.current_device()
     props = torch.cuda.get_device_properties(idx)
+    cc = tuple(int(v) for v in torch.cuda.get_device_capability(idx)[:2])
     vm = psutil.virtual_memory()
+    cg_avail = read_cgroup_available_mb()
     bw = probe_h2d_bandwidth(idx) if measure_pcie else None
+    if probe_attention:
+        best_exact, best_fast, fp8_sp = probe_attention_backends(idx)
+    else:
+        best_exact, best_fast, fp8_sp = "native", "native", None
     return HardwareProfile(
         gpu_name=props.name,
         gpu_index=idx,
@@ -86,6 +208,11 @@ def detect_hardware(
         host_total_mb=vm.total / (1024.0**2),
         host_available_mb=vm.available / (1024.0**2),
         h2d_pinned_gbps=None if bw is None else round(bw, 2),
+        compute_capability=cc,
+        host_cgroup_available_mb=cg_avail,
+        best_exact_attn_backend=best_exact,
+        best_fast_attn_backend=best_fast,
+        attn_fp8_speedup=fp8_sp,
     )
 
 
@@ -97,15 +224,45 @@ def estimate_activation_workspace_mb(
     top_k: int = 8,
     dequant_chunk_experts: int = 64,
     safety_margin_mb: float = 1250.0,
+    scalar_temb6: bool = True,
 ) -> float:
     """Estimate transient VRAM needed for activations, attention, and micro-chunked dequant."""
-    # Single reusable BF16 dequant buffer (1 projection matrix at a time for `dequant_chunk_experts`)
     per_expert_bf16_mb = (hidden_size * moe_intermediate_size * 2) / (1024.0**2)
     dequant_buf_mb = dequant_chunk_experts * per_expert_bf16_mb
+    # Enabling scalar temb6 (Opt A) removes [S, 6D] mod/temb6 (~4.29 GiB at 73f), lowering slope
+    slope = 0.115 if scalar_temb6 else 0.245
+    floor_mb = 2800.0 if scalar_temb6 else 3850.0
+    return max(dequant_buf_mb + num_tokens * slope + safety_margin_mb, floor_mb)
 
-    # Empirically calibrated Video DiT-MoE transient slope (~0.245 MiB/token across SDPA/QKV/RoPE/MoE splits)
-    token_transient_mb = num_tokens * 0.245
-    return max(dequant_buf_mb + token_transient_mb + safety_margin_mb, 3850.0)
+
+def _resolve_attn_backend(
+    hw: HardwareProfile,
+    *,
+    precision_mode: str,
+    attn_backend: str,
+) -> str:
+    if precision_mode not in ("fast", "exact"):
+        raise ValueError(f"precision_mode must be 'fast' or 'exact', got {precision_mode!r}")
+    if attn_backend not in ("auto", "native", "flash", "cudnn", "sage_fp8"):
+        raise ValueError(
+            f"attn_backend must be one of auto|native|flash|cudnn|sage_fp8, got {attn_backend!r}"
+        )
+    cc = tuple(hw.compute_capability)
+    if precision_mode == "exact":
+        if attn_backend in ("auto", "sage_fp8"):
+            return hw.best_exact_attn_backend
+        return attn_backend
+
+    # fast mode
+    if attn_backend == "auto":
+        if hw.best_fast_attn_backend == "sage_fp8" and (cc == (0, 0) or cc >= (8, 9)):
+            return "sage_fp8"
+        if cc >= (8, 9) and hw.best_fast_attn_backend == "native":
+            return "sage_fp8"
+        return hw.best_exact_attn_backend
+    if attn_backend == "sage_fp8" and cc != (0, 0) and cc < (8, 9):
+        return hw.best_exact_attn_backend
+    return attn_backend
 
 
 def auto_tune_plan(
@@ -125,8 +282,12 @@ def auto_tune_plan(
     pinned_ram_reserve_mb: float = 8192.0,
     safety_margin_mb: float = 1250.0,
     cuda_context_reserve_mb: float = 900.0,
+    scalar_temb6: bool = True,
+    precision_mode: str = "fast",
+    attn_backend: str = "auto",
+    est_block_compute_s: float | None = None,
 ) -> TierPlan:
-    """Compute Strata-style VRAM/Pinned-RAM/Disk slot allocations inside vram_budget_gb."""
+    """Compute Strata-style VRAM/Pinned-RAM/Disk slot allocations and kernel strategy inside budget."""
     total_experts = num_layers * experts_per_layer
     requested_mb = float(vram_budget_gb) * 1024.0
     effective_budget_mb = min(
@@ -142,6 +303,7 @@ def auto_tune_plan(
         top_k=top_k,
         dequant_chunk_experts=dequant_chunk_experts,
         safety_margin_mb=safety_margin_mb,
+        scalar_temb6=scalar_temb6,
     )
     tier1_budget_mb = max(
         0.0,
@@ -149,12 +311,31 @@ def auto_tune_plan(
     )
     gpu_cache_slots = min(total_experts, int(tier1_budget_mb // expert_size_mb))
 
-    # Tier-2 PinnedArena holds experts not statically resident in Tier-1
+    effective_host_avail_mb = hw.host_available_mb
+    if hw.host_cgroup_available_mb is not None:
+        effective_host_avail_mb = min(effective_host_avail_mb, hw.host_cgroup_available_mb)
+
     remaining_experts = max(0, total_experts - gpu_cache_slots)
-    usable_host_mb = max(0.0, hw.host_available_mb - pinned_ram_reserve_mb)
+    usable_host_mb = max(0.0, effective_host_avail_mb - pinned_ram_reserve_mb)
     max_pinned_slots = int(usable_host_mb // expert_size_mb)
     pinned_ram_slots = min(remaining_experts, max_pinned_slots)
     disk_cold_slots = max(0, remaining_experts - pinned_ram_slots)
+
+    resolved_attn = _resolve_attn_backend(hw, precision_mode=precision_mode, attn_backend=attn_backend)
+
+    rho_dma: float | None = None
+    use_strata_hot = False
+    if hw.h2d_pinned_gbps is not None and hw.h2d_pinned_gbps > 0.0:
+        cold_per_layer = remaining_experts / max(1, num_layers)
+        t_cold_dma_s = (cold_per_layer * expert_size_mb / 1024.0) / hw.h2d_pinned_gbps
+        block_s = est_block_compute_s if est_block_compute_s is not None else max(0.05, num_tokens / 120000.0)
+        rho_dma = round(t_cold_dma_s / max(block_s, 1e-6), 3)
+        use_strata_hot = bool(rho_dma >= 0.7)
+
+    cold_total_mb = remaining_experts * expert_size_mb
+    use_exact_page_pinning = bool(
+        effective_host_avail_mb > 0.0 and cold_total_mb > 0.65 * effective_host_avail_mb
+    )
 
     return TierPlan(
         vram_budget_mb=round(effective_budget_mb, 1),
@@ -172,4 +353,11 @@ def auto_tune_plan(
         ring_layers=ring_layers,
         dequant_chunk_experts=dequant_chunk_experts,
         enable_tier3_disk=disk_cold_slots > 0,
+        scalar_temb6=bool(scalar_temb6),
+        effective_host_avail_mb=round(effective_host_avail_mb, 1),
+        attn_backend=resolved_attn,
+        precision_mode=precision_mode,
+        rho_dma=rho_dma,
+        use_strata_hot_placement=use_strata_hot,
+        use_exact_page_pinning=use_exact_page_pinning,
     )

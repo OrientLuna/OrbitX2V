@@ -18,5 +18,9 @@
   "step_cache_max_skips": 2,
   "moe_top_k": 0,
   "pin_layer0_full": true,
-  "vae_tiling": true
+  "vae_tiling": true,
+  "fuse_adaln": true,
+  "fuse_qk_rope": true,
+  "attn_backend": "auto",
+  "precision_mode": "fast"
 }

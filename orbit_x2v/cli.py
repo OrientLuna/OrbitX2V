@@ -44,6 +44,7 @@ def _cmd_info(_args: argparse.Namespace) -> None:
     presets = sorted(p.name for p in cfg_dir.glob("*.json")) if cfg_dir.exists() else []
     payload: dict[str, Any] = {
         "package": "orbit-x2v",
+        "version": "0.3.0",
         "presets": presets,
     }
     try:
@@ -100,6 +101,12 @@ def _cmd_run(args: argparse.Namespace) -> None:
     pin_layer0_full = bool(not args.no_pin_layer0 and cfg.get("pin_layer0_full", True))
     vae_tiling = bool(not args.no_vae_tiling and cfg.get("vae_tiling", True))
     kernel_mode = str(args.kernel_mode if args.kernel_mode is not None else cfg.get("kernel_mode", "fused_w4a16"))
+    precision_mode = str(
+        args.precision_mode if args.precision_mode is not None else cfg.get("precision_mode", "fast")
+    )
+    attn_backend = str(args.attn_backend if args.attn_backend is not None else cfg.get("attn_backend", "auto"))
+    fuse_adaln = bool(not args.no_fuse_adaln and cfg.get("fuse_adaln", True))
+    fuse_qk_rope = bool(not args.no_fuse_qk_rope and cfg.get("fuse_qk_rope", True))
 
     torch.cuda.reset_peak_memory_stats()
     t0 = time.perf_counter()
@@ -135,6 +142,10 @@ def _cmd_run(args: argparse.Namespace) -> None:
         moe_top_k=moe_top_k,
         pin_layer0_full=pin_layer0_full,
         kernel_mode=kernel_mode,
+        fuse_adaln=fuse_adaln,
+        fuse_qk_rope=fuse_qk_rope,
+        attn_backend=attn_backend,
+        precision_mode=precision_mode,
         device="cuda",
     )
     load_s = time.perf_counter() - t0
@@ -186,6 +197,46 @@ def _cmd_run(args: argparse.Namespace) -> None:
     adapter.close()
 
 
+def _cmd_magi2_plan(args: argparse.Namespace) -> None:
+    from .adapters.magi2 import compute_magi2_tier1_slots_per_layer
+
+    if args.paradigm == "single":
+        k, summary = compute_magi2_tier1_slots_per_layer(
+            vram_budget_gb=args.vram_budget_gb,
+            num_moe_layers=36,
+            backbone_gb=9.941,
+            activation_reserve_gb=args.activation_reserve_gb,
+        )
+        out = {"paradigm": "single", "tier1_experts_per_layer": k, "plan": summary}
+    else:
+        split_layer = int(args.split_layer)
+        # MAGI-2 MoE layers are 2..37 across 40 transformer blocks (0,1 and 38,39 are dense).
+        exp0 = max(1, min(36, split_layer - 2))
+        exp1 = max(1, 36 - exp0)
+        b0 = round(9.941 * (split_layer / 40.0), 3)
+        b1 = round(9.941 - b0, 3)
+        budget1 = args.vram_budget_gb_gpu1 if args.vram_budget_gb_gpu1 is not None else args.vram_budget_gb
+        k0, p0 = compute_magi2_tier1_slots_per_layer(
+            vram_budget_gb=args.vram_budget_gb,
+            num_moe_layers=exp0,
+            backbone_gb=b0,
+            activation_reserve_gb=args.activation_reserve_gb,
+        )
+        k1, p1 = compute_magi2_tier1_slots_per_layer(
+            vram_budget_gb=budget1,
+            num_moe_layers=exp1,
+            backbone_gb=b1,
+            activation_reserve_gb=args.activation_reserve_gb,
+        )
+        out = {
+            "paradigm": "dual_pp",
+            "split_layer": split_layer,
+            "stage0": {"moe_layers": exp0, "tier1_experts_per_layer": k0, "plan": p0},
+            "stage1": {"moe_layers": exp1, "tier1_experts_per_layer": k1, "plan": p1},
+        }
+    print(json.dumps(out, indent=2))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="orbit-x2v", description="OrbitX2V Expert-Tiered Streaming CLI (<12G / <16G)")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -209,11 +260,23 @@ def main() -> None:
     p_run.add_argument("--step-cache-thresh", type=float, default=None)
     p_run.add_argument("--moe-top-k", type=int, default=None)
     p_run.add_argument("--kernel-mode", choices=["fused_w4a16", "cublas_exact"], default=None)
+    p_run.add_argument("--precision-mode", choices=["fast", "exact"], default=None)
+    p_run.add_argument("--attn-backend", choices=["auto", "native", "flash", "cudnn", "sage_fp8"], default=None)
+    p_run.add_argument("--no-fuse-adaln", action="store_true")
+    p_run.add_argument("--no-fuse-qk-rope", action="store_true")
     p_run.add_argument("--batch-cfg", action="store_true")
     p_run.add_argument("--no-pin-layer0", action="store_true")
     p_run.add_argument("--no-vae-tiling", action="store_true")
     p_run.add_argument("--output", required=True)
     p_run.set_defaults(func=_cmd_run)
+
+    p_m2 = sub.add_parser("magi2-plan", help="Pure-CPU capacity planning for MAGI-2-preview 114B NVFP4")
+    p_m2.add_argument("--paradigm", choices=["single", "dual_pp"], default="single")
+    p_m2.add_argument("--vram-budget-gb", type=float, default=44.0)
+    p_m2.add_argument("--vram-budget-gb-gpu1", type=float, default=None)
+    p_m2.add_argument("--split-layer", type=int, default=22)
+    p_m2.add_argument("--activation-reserve-gb", type=float, default=12.0)
+    p_m2.set_defaults(func=_cmd_magi2_plan)
 
     args = parser.parse_args()
     args.func(args)

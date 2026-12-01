@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "orbit-x2v"
-version = "0.2.0"
-description = "Expert-granularity tiered VRAM/Host-RAM streaming engine with fused Triton dequantization for generative video and audio-video DiT-MoE models (<12G / <16G VRAM)."
+version = "0.3.0"
+description = "Expert-granularity tiered VRAM/Host-RAM streaming engine for generative video and audio-video DiT-MoE models (LingBot-30B <12G/<16G & MAGI-2-preview-114B NVFP4 48G Single/Dual-GPU)."
 readme = "README.md"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.11"

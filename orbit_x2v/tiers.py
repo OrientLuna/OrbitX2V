@@ -137,6 +137,46 @@ class LayerExpertPayload:
         self.is_resident_list: list[bool] = [False] * num_experts
 
 
+def compute_resident_mask(
+    num_layers: int,
+    experts_per_layer: int,
+    gpu_slots_total: int,
+    *,
+    priority_scores: Optional[torch.Tensor] = None,
+    pin_layer0_full: bool = True,
+) -> torch.Tensor:
+    """Compute the [num_layers, experts_per_layer] boolean mask of Tier-1 GPU-resident experts."""
+    L = int(num_layers)
+    E = int(experts_per_layer)
+    slots = max(0, min(int(gpu_slots_total), L * E))
+    resident_mask = torch.zeros((L, E), dtype=torch.bool)
+    start_layer = 0
+    rem_slots = slots
+    if pin_layer0_full and L > 0 and slots >= E:
+        resident_mask[0, :] = True
+        start_layer = 1
+        rem_slots = slots - E
+
+    rem_layers = L - start_layer
+    if rem_slots > 0 and rem_layers > 0:
+        if priority_scores is not None:
+            flat_scores = priority_scores[start_layer:].reshape(-1)
+            k = min(rem_slots, flat_scores.numel())
+            _, top_flat = torch.topk(flat_scores, k=k)
+            sub_mask = torch.zeros((rem_layers * E,), dtype=torch.bool)
+            sub_mask[top_flat] = True
+            resident_mask[start_layer:] = sub_mask.view(rem_layers, E)
+        else:
+            per_layer = rem_slots // rem_layers
+            rem = rem_slots % rem_layers
+            for offset_li in range(rem_layers):
+                li = start_layer + offset_li
+                cnt = per_layer + (1 if offset_li < rem else 0)
+                if cnt > 0:
+                    resident_mask[li, :cnt] = True
+    return resident_mask
+
+
 class TieredExpertStore:
     """Strata-inspired Tier-1 (GPU VRAM Cache) + Tier-2 (Pinned Host Arena) store."""
 
@@ -146,14 +186,20 @@ class TieredExpertStore:
         *,
         device: torch.device | str = "cuda",
         pin_cold_memory: bool = True,
+        use_exact_page_pinning: bool = True,
+        pinned_pool: Any | None = None,
     ) -> None:
         self.layers = layers
         self.num_layers = len(layers)
         self.experts_per_layer = layers[0].num_experts if layers else 0
         self.device = torch.device(device)
         self.pin_cold_memory = pin_cold_memory
+        self.use_exact_page_pinning = bool(use_exact_page_pinning)
         self.tier1_allocated_bytes = 0
         self.tier2_pinned_bytes = 0
+        from .pinned_memory import ExactPinnedPool
+
+        self._pinned_pool = pinned_pool if pinned_pool is not None else ExactPinnedPool()
 
     @property
     def expert_size_mb(self) -> float:
@@ -171,6 +217,7 @@ class TieredExpertStore:
         device: torch.device | str = "cuda",
         pin_all: bool = False,
         pin_cold_memory: bool = True,
+        use_exact_page_pinning: bool = True,
     ) -> "TieredExpertStore":
         """Extract [E, ...] contiguous per-expert slices from SDNQExpertWeight modules."""
         layers: list[LayerExpertPayload] = []
@@ -228,7 +275,12 @@ class TieredExpertStore:
                     host_zp=host_zp,
                 )
             )
-        return cls(layers, device=device, pin_cold_memory=pin_cold_memory)
+        return cls(
+            layers,
+            device=device,
+            pin_cold_memory=pin_cold_memory,
+            use_exact_page_pinning=use_exact_page_pinning,
+        )
 
     def place_experts(
         self,
@@ -244,35 +296,13 @@ class TieredExpertStore:
         slots are distributed across Layers 1..L-1 via `priority_scores` or uniform allocation.
         """
         self.clear_tier1()
-        L = self.num_layers
-        E = self.experts_per_layer
-        gpu_slots_total = max(0, min(gpu_slots_total, L * E))
-
-        resident_mask = torch.zeros((L, E), dtype=torch.bool)
-        start_layer = 0
-        rem_slots = gpu_slots_total
-        if pin_layer0_full and L > 0 and gpu_slots_total >= E:
-            resident_mask[0, :] = True
-            start_layer = 1
-            rem_slots = gpu_slots_total - E
-
-        rem_layers = L - start_layer
-        if rem_slots > 0 and rem_layers > 0:
-            if priority_scores is not None:
-                flat_scores = priority_scores[start_layer:].reshape(-1)
-                k = min(rem_slots, flat_scores.numel())
-                _, top_flat = torch.topk(flat_scores, k=k)
-                sub_mask = torch.zeros((rem_layers * E,), dtype=torch.bool)
-                sub_mask[top_flat] = True
-                resident_mask[start_layer:] = sub_mask.view(rem_layers, E)
-            else:
-                per_layer = rem_slots // rem_layers
-                rem = rem_slots % rem_layers
-                for offset_li in range(rem_layers):
-                    li = start_layer + offset_li
-                    cnt = per_layer + (1 if offset_li < rem else 0)
-                    if cnt > 0:
-                        resident_mask[li, :cnt] = True
+        resident_mask = compute_resident_mask(
+            self.num_layers,
+            self.experts_per_layer,
+            gpu_slots_total,
+            priority_scores=priority_scores,
+            pin_layer0_full=pin_layer0_full,
+        )
 
         total_gpu_bytes = 0
         total_pinned_bytes = 0
@@ -336,9 +366,11 @@ class TieredExpertStore:
                         s_off, s_len, tuple(cs.shape), cs.dtype,
                         zp_off, zp_len, tuple(czp.shape), czp.dtype,
                     )
-                flat_host = torch.empty((offset,), dtype=torch.uint8)
-                if self.pin_cold_memory:
-                    flat_host = flat_host.pin_memory()
+                if self.use_exact_page_pinning:
+                    flat_host = self._pinned_pool.alloc(offset, pin=self.pin_cold_memory)
+                else:
+                    use_torch_pin = bool(self.pin_cold_memory and torch.cuda.is_available())
+                    flat_host = torch.empty((offset,), dtype=torch.uint8, pin_memory=use_torch_pin)
                 for name, cw, cs, czp in cold_chunks:
                     wo, wl, ws, wd, so, sl, ss, sd, zo, zl, zs, zd = layout[name]
                     flat_host[wo : wo + wl].copy_(cw.reshape(-1).view(torch.uint8))
@@ -363,7 +395,8 @@ class TieredExpertStore:
             total_resident += int(res_ids.numel())
             total_cold += int(cold_ids.numel())
 
-        torch.cuda.synchronize(self.device)
+        if torch.cuda.is_available():
+            torch.cuda.synchronize(self.device)
         self.tier1_allocated_bytes = total_gpu_bytes
         self.tier2_pinned_bytes = total_pinned_bytes
         return {
@@ -374,6 +407,9 @@ class TieredExpertStore:
         }
 
     def clear_tier1(self) -> None:
+        from .pinned_memory import malloc_trim
+
+        self._pinned_pool.unregister_all()
         for layer in self.layers:
             layer.gpu_w.clear()
             layer.gpu_s.clear()
@@ -389,14 +425,24 @@ class TieredExpertStore:
                 delattr(layer, "gpu_pos_dev")
             if hasattr(layer, "cold_pos_dev"):
                 delattr(layer, "cold_pos_dev")
-        torch.cuda.empty_cache()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
         self.tier1_allocated_bytes = 0
         self.tier2_pinned_bytes = 0
+        malloc_trim(0)
 
     def release_full_host_copies(self) -> None:
         """Drop non-pinned full CPU master tensors after Tier-1 & Tier-2 PinnedArena are populated."""
+        from .pinned_memory import malloc_trim
+
         for layer in self.layers:
             layer.host_w.clear()
             layer.host_s.clear()
             layer.host_zp.clear()
+        malloc_trim(0)
+
+    def close(self) -> None:
+        """Unregister exact-pinned host buffers (cudaHostUnregister) and free Tier-1 GPU state."""
+        self.clear_tier1()
+        self.release_full_host_copies()
 
