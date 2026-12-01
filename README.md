@@ -22,16 +22,24 @@ See [`docs/DEMO_ARCHIVE.md`](docs/DEMO_ARCHIVE.md) for the full catalog.
 
 ---
 
-## Why OrbitX2V?
+## Why OrbitX2V? (Measured Head-to-Head on `LingBot-30B`)
 
-Most offloading or MoE runtimes are built for either dense layer-swapping or autoregressive LLM decoding (`1–few` tokens/step). Video DiT-MoE models process **`10k–40k` tokens per step**, routing almost every expert on every layer:
+Controlled RTX 4090 benchmark on identical `LingBot-Video-MoE-30B-A3B` (`SDNQ UINT4`, `832×480`, `20` steps, `CFG=3.0`) comparing **OrbitX2V `v0.3.0`** against **`deepbeepmeep/mmgp` (`3.8.2`)** and **`ModelTC/LightX2V`** (`ContiguousBlockTransfer`):
 
-| Dimension | Layer-Wise Offload (`diffusers` / ComfyUI) | LLM MoE Engines (`vLLM` / `SGLang` / `KTransformers`) | **OrbitX2V** |
-| :--- | :--- | :--- | :--- |
-| **Offload Granularity & Hiding** | Swaps full DiT blocks (`GB`-scale stalls per layer) | Designed around small-batch LLM latency or full-VRAM TP/EP | **Expert-granularity Tier-1 VRAM + Tier-2 RAM ring**; cold PCIe DMA hidden behind Attention (`~0 ms` stall on 4090) |
-| **Video DiT (`10k–40k` tokens/step)** | High layer reload overhead across dozens of steps | CPU expert compute collapses when every expert gets high token load; lacks Diffusion `StepCache` | **Fused GPU Triton W4A16/NVFP4 grouped GEMM** for all routed tokens + CPU-offloaded **Adaptive StepCache** (`1.6–1.9×`) |
-| **Host RAM Efficiency** | Naive `pin_memory()` triggers power-of-2 allocator bloat | Assumes abundant server RAM (`>= 128–512 GB`) | **4 KiB exact `cudaHostRegister` pinning** (`23.5 → 12.3 GiB` on LingBot) + optional **cold-tail pruning** (`-65%` RAM on MAGI-2) |
-| **Deployment Friction** | Fragile custom hooks per pipeline | Often requires CUDA/C++ compilation or weight repacking | **Pure Python + PyTorch + Triton**, works directly on native `UINT4` & `NVFP4` checkpoints |
+| Engine | `25f @ 12G` Denoise | `73f @ 16G` Denoise | `73f` Peak NVML | Host RSS Peak | `30 GiB / 0 swap` RAM Cap (`73f`) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| Full-VRAM Baseline (`48G`) | `85.3 s` | `228.1 s` | `26.1 GiB` | `20.5 GiB` | — |
+| `mmgp` (`pinnedMemory=True`)* | `129.5 s` | `262.0 s` | `19.0 GiB` *(>16G)* | `23.1 GiB` | Pass (`30.0 GiB` ceiling, `255.4 s`) |
+| `LightX2V` (`block` offload)* | `83.0 s` | `223.3 s` | **`9.4 GiB`** | `44.3 GiB` | **OOM Killed (`exit 137`)** |
+| **OrbitX2V (`exact`, no StepCache)** | **`46.1 s` (`1.80×–2.81×`)** | **`160.4 s` (`1.39×–1.63×`)** | **`13.7 GiB`** | **`16.6 GiB`** | **Pass (`20.2 GiB` peak, `9.8 GiB` free)** |
+| **OrbitX2V (`fast` + StepCache)** | — | **`108.4 s` (`2.06×–2.42×`)** | **`14.7 GiB`** | **`16.6 GiB`** | — |
+
+*\*`mmgp` required a `_lock_dtype=None` shim for mixed-dtype SDNQ UINT4; upstream `LightX2V` raises `NotImplementedError` for LingBot CPU offload/SDNQ, so we attached its real `ContiguousBlockTransfer` directly. OrbitX2V's current trade-off is slower cold shard-streaming load (`53–69 s` vs. `10–14 s`). Full methodology & data: [`docs/FRAMEWORK_COMPARISON.md`](docs/FRAMEWORK_COMPARISON.md).*
+
+### When Should You Choose OrbitX2V?
+- **Choose `OrbitX2V`** when running **30B–114B fine-grained Video / Audio-Video MoE models** on **1× `12–48 GB` GPU + `30–64 GB` Host RAM** (native `UINT4`/`NVFP4`, zero C++ build, strict VRAM + Host RAM safety).
+- **Choose `mmgp` (`Wan2GP`)** for one-line drop-in offloading on **general dense Diffusers pipelines** without model-specific MoE adapters.
+- **Choose `LightX2V` / `vLLM-Omni` / `SGLang`** for **multi-GPU serving clusters** (TP/SP/Ulysses) or full-VRAM 4-step distilled dense models.
 
 ---
 
@@ -92,4 +100,6 @@ orbit-x2v magi2-plan --paradigm dual_pp --split-layer 22 --vram-budget-gb 44 --v
 4. **Dynamic Cold-Tail Pruning & Re-routing**: Drop extreme long-tail cold expert routes on the fly and renormalize weights onto resident hot experts for tighter Host RAM budgets and faster MoE steps.
 5. **1080p Stage-2 Refiner Offloading**: Bring MAGI-2 `1920×1088` Stage-2 Refiner within single `48 GB` VRAM and expand unified support to additional Video & Audio-Video MoE architectures.
 
-**Detailed Docs**: [`RELEASE_NOTES_v0.3.0.md`](docs/RELEASE_NOTES_v0.3.0.md) · [`DEMO_ARCHIVE.md`](docs/DEMO_ARCHIVE.md) · [`DENSE_AND_SPARSE_OVERVIEW.md`](docs/DENSE_AND_SPARSE_OVERVIEW.md) · [`CHANGELOG.md`](CHANGELOG.md) · [`v0.3.0_baselines.json`](benchmarks/v0.3.0_baselines.json)
+**Detailed Docs**: [`FRAMEWORK_COMPARISON.md`](docs/FRAMEWORK_COMPARISON.md) · [`RELEASE_NOTES_v0.3.0.md`](docs/RELEASE_NOTES_v0.3.0.md) · [`DEMO_ARCHIVE.md`](docs/DEMO_ARCHIVE.md) · [`DENSE_AND_SPARSE_OVERVIEW.md`](docs/DENSE_AND_SPARSE_OVERVIEW.md) · [`CHANGELOG.md`](CHANGELOG.md) · [`v0.3.0_baselines.json`](benchmarks/v0.3.0_baselines.json)
+
+**License**: Source code is licensed under [Apache-2.0](LICENSE); third-party model weights remain subject to their respective upstream licenses.

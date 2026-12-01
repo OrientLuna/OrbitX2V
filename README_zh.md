@@ -22,16 +22,24 @@
 
 ---
 
-## 相比其他 MoE / 卸载运行时的优势
+## 同口径框架实测对比（`LingBot-30B`）
 
-现有卸载方案与 MoE 引擎主要针对整层稠密模型或自回归 LLM（每步仅 `1~数个` token）；而视频 DiT-MoE 每步多达 **`10k–40k` tokens**，几乎每层所有专家都会被路由触发：
+在 RTX 4090 上使用完全相同的 `LingBot-Video-MoE-30B-A3B`（`SDNQ UINT4`，`832×480`，`20` 步，`CFG=3.0`）实测对比 **OrbitX2V `v0.3.0`**、**`deepbeepmeep/mmgp` (`3.8.2`)** 与 **`ModelTC/LightX2V`**（`ContiguousBlockTransfer`）：
 
-| 对比维度 | 整层卸载 (`diffusers` / ComfyUI) | LLM MoE 引擎 (`vLLM` / `SGLang` / `KTransformers`) | **OrbitX2V** |
-| :--- | :--- | :--- | :--- |
-| **调度粒度与传输掩盖** | 按完整 DiT Block 搬运（每层 `GB` 级换入卡顿） | 面向小 Batch 低延迟或全显存分布式并发设计 | **专家粒度 Tier-1 显存 + Tier-2 内存环**；冷专家 PCIe DMA 完全掩盖在 Attention 计算之后（4090 阻塞 `~0 ms`） |
-| **高 Token 视频 DiT 负载** | 几十个去噪步反复全层换入，IO 开销极高 | 当大量专家高负载激活时 CPU 算力成为瓶颈；缺少 Diffusion `StepCache` | 全路由专家均由 **融合 GPU Triton W4A16/NVFP4 分组算子** 执行 + CPU 卸载 **自适应 StepCache**（提速 `1.6–1.9×`） |
-| **宿主内存（RAM）控制** | PyTorch 默认 `pin_memory()` 2 的幂次对齐严重膨胀内存 | 通常假设服务器具备超大内存（`>= 128–512 GB`） | **4 KiB 精确页对齐 `cudaHostRegister`**（LingBot 从 `23.5 → 12.3 GiB`）+ 可选 **冷尾专家裁剪**（MAGI-2 降 `65%` 内存） |
-| **接入与编译门槛** | 需针对管线编写脆弱的手动 hook | 常依赖 C++/CUDA 本地编译或权重重打包 | **纯 Python + PyTorch + Triton**，直接兼容原生 `UINT4` 与 `NVFP4` 检查点 |
+| 框架方案 | `25f @ 12G` 去噪耗时 | `73f @ 16G` 去噪耗时 | `73f` 峰值 NVML | 宿主 RSS 峰值 | `30 GiB / 0 swap` 内存硬限 (`73f`) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| 全显存基线 (`48G`) | `85.3 s` | `228.1 s` | `26.1 GiB` | `20.5 GiB` | — |
+| `mmgp` (`pinnedMemory=True`)* | `129.5 s` | `262.0 s` | `19.0 GiB` *（超 16G）* | `23.1 GiB` | 通过（`30.0 GiB` 贴顶，`255.4 s`） |
+| `LightX2V` (`block` 卸载)* | `83.0 s` | `223.3 s` | **`9.4 GiB`** | `44.3 GiB` | **OOM 被杀 (`exit 137`)** |
+| **OrbitX2V (`exact`，关 StepCache)** | **`46.1 s` (`1.80×–2.81×`)** | **`160.4 s` (`1.39×–1.63×`)** | **`13.7 GiB`** | **`16.6 GiB`** | **通过（峰值 `20.2 GiB`，余量 `9.8G`）** |
+| **OrbitX2V (`fast` + StepCache)** | — | **`108.4 s` (`2.06×–2.42×`)** | **`14.7 GiB`** | **`16.6 GiB`** | — |
+
+*\*`mmgp` 面对混合精度 SDNQ UINT4 需加 `_lock_dtype=None` 兼容补丁；`LightX2V` 上游对 LingBot CPU offload/SDNQ 抛 `NotImplementedError`，此处直接挂载其原生 `ContiguousBlockTransfer` 测试。OrbitX2V 当前代价是流式分片加载偏慢（`53–69 s` vs `10–14 s`）。完整测试口径与数据见 [`docs/FRAMEWORK_COMPARISON.md`](docs/FRAMEWORK_COMPARISON.md)。*
+
+### 选型建议：什么场景该选 OrbitX2V？
+- **优先选 `OrbitX2V`**：在 **单卡 `12–48 GB` 显存 + `30–64 GB` 有限宿主内存** 上运行 **30B–114B 细粒度视频/音视频 MoE 模型**（原生 `UINT4`/`NVFP4` 零编译，严守显存与内存双预算）。
+- **优先选 `mmgp` (`Wan2GP`)**：需要对**通用稠密 Diffusers 管线**（Flux、Wan、Hunyuan 等）一行代码快速接入卸载、且不想写模型专属 MoE 适配器的场景。
+- **优先选 `LightX2V` / `vLLM-Omni` / `SGLang`**：**多卡集群 Serving**（TP/SP/Ulysses）或全显存运行 4 步蒸馏稠密模型的场景。
 
 ---
 
@@ -92,4 +100,6 @@ orbit-x2v magi2-plan --paradigm dual_pp --split-layer 22 --vram-budget-gb 44 --v
 4. **动态冷尾裁剪与重路由**：在线丢弃极低频长尾冷专家路由并将门控权重重归一化至已驻留热专家，在更严苛的宿主内存预算下兼顾速度与画质。
 5. **1080p Stage-2 精修卸载**：将 MAGI-2 `1920×1088` Stage-2 Refiner 显存峰值压入单卡 `48 GB` 预算内，并持续扩展对更多视频/音视频 MoE 架构的支持。
 
-**详细技术报告与数据**：[`RELEASE_NOTES_v0.3.0.md`](docs/RELEASE_NOTES_v0.3.0.md) · [`DEMO_ARCHIVE.md`](docs/DEMO_ARCHIVE.md) · [`DENSE_AND_SPARSE_OVERVIEW.md`](docs/DENSE_AND_SPARSE_OVERVIEW.md) · [`CHANGELOG.md`](CHANGELOG.md) · [`v0.3.0_baselines.json`](benchmarks/v0.3.0_baselines.json)
+**详细技术报告与数据**：[`FRAMEWORK_COMPARISON.md`](docs/FRAMEWORK_COMPARISON.md) · [`RELEASE_NOTES_v0.3.0.md`](docs/RELEASE_NOTES_v0.3.0.md) · [`DEMO_ARCHIVE.md`](docs/DEMO_ARCHIVE.md) · [`DENSE_AND_SPARSE_OVERVIEW.md`](docs/DENSE_AND_SPARSE_OVERVIEW.md) · [`CHANGELOG.md`](CHANGELOG.md) · [`v0.3.0_baselines.json`](benchmarks/v0.3.0_baselines.json)
+
+**开源协议**：本项目源码基于 [Apache-2.0](LICENSE) 开源；所加载的第三方模型权重须分别遵守各自上游许可证。

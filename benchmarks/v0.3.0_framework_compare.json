@@ -1,0 +1,989 @@
+{
+  "version": "0.3.0",
+  "date": "2026-12-01",
+  "model": "LingBot-Video-MoE-30B-A3B (SDNQ UINT4)",
+  "hardware": "RTX 4090 48GB (PCIe Gen4 x8, ~11.3 GB/s pinned H2D), 125 GiB Host RAM",
+  "settings": {
+    "resolution": "832x480",
+    "fps": 24,
+    "steps": 20,
+    "guidance_scale": 3.0,
+    "shift": 3.0,
+    "seed": 4201,
+    "cross_gpu_calibration_delta_pct": 3.1
+  },
+  "compatibility_notes": {
+    "mmgp_3_8_2": "Native offload.profile() raises AssertionError (model_dtype != dtype) on mixed-dtype SDNQ UINT4 (uint8/bf16/fp32); benchmarked using mmgp native _lock_dtype=None + convertWeightsFloatTo=None shim without modifying mmgp source.",
+    "lightx2v": "Upstream LingBotVideoTransformerModel raises NotImplementedError for cpu_offload and non-BF16 quantization; benchmarked by attaching LightX2V real WeightAsyncStreamManager + ContiguousBlockTransfer (390.7 MB/block) directly to the identical SDNQ UINT4 checkpoint.",
+    "sm89_moe_fallback": "Baseline, mmgp, and LightX2V use upstream SM<9.0 _run_experts_for_loop fallback on RTX 4090 (torch._grouped_mm requires SM 9.0 Hopper)."
+  },
+  "cap30g_status": [
+    {
+      "run_name": "cap30g_lightx2v_block_73f_16g",
+      "exit_code": 137,
+      "oom_or_failed": true,
+      "metrics_exists": false
+    },
+    {
+      "run_name": "cap30g_mmgp_pin_73f_16g",
+      "exit_code": 0,
+      "oom_or_failed": false,
+      "metrics_exists": true
+    },
+    {
+      "run_name": "cap30g_orbitx2v_exact_73f_16g",
+      "exit_code": 0,
+      "oom_or_failed": false,
+      "metrics_exists": true
+    }
+  ],
+  "runs": [
+    {
+      "run_name": "calib_orbitx2v_exact_25f_12g",
+      "backend": "orbitx2v_exact",
+      "vram_budget_gb": 12.0,
+      "num_frames": 25,
+      "resolution": "832x480",
+      "steps": 20,
+      "load_transformer_s": 67.852,
+      "encode_s": 6.322,
+      "denoise_s": 44.665,
+      "step_ms": 2233.26,
+      "vae_s": 4.961,
+      "total_wall_s": 144.099,
+      "peak_alloc_mib": 9743.69,
+      "peak_reserved_mib": 9788.0,
+      "peak_nvml_mib": 10312.0,
+      "peak_rss_mib": 16881.29,
+      "peak_hwm_mib": 17078.5,
+      "peak_lck_mib": 0.0,
+      "peak_swap_mib": 0.0,
+      "cgroup_peak_mb": 122448.84,
+      "quality_vs_ref": {
+        "psnr_db": 22.652,
+        "global_luma_ssim": 0.90508,
+        "frame_cosine": 0.992495,
+        "mae": 0.03987
+      },
+      "finite": true,
+      "extra": {
+        "backend": "orbitx2v_exact",
+        "precision_mode": "exact",
+        "step_cache_thresh": 0.0,
+        "tier_plan": {
+          "vram_budget_mb": 11388.0,
+          "backbone_mb": 757.0,
+          "activation_and_workspace_mb": 2800.0,
+          "ring_staging_mb": 720.0,
+          "tier1_expert_budget_mb": 7110.0,
+          "expert_size_mb": 2.8125,
+          "num_layers": 48,
+          "experts_per_layer": 128,
+          "total_experts": 6144,
+          "gpu_cache_slots": 2528,
+          "pinned_ram_slots": 3616,
+          "disk_cold_slots": 0,
+          "ring_layers": 2,
+          "dequant_chunk_experts": 64,
+          "enable_tier3_disk": false,
+          "scalar_temb6": true,
+          "effective_host_avail_mb": 99999.8,
+          "attn_backend": "cudnn",
+          "precision_mode": "exact",
+          "rho_dma": 0.196,
+          "use_strata_hot_placement": false,
+          "use_exact_page_pinning": false
+        },
+        "hardware": {
+          "gpu_name": "NVIDIA GeForce RTX 4090",
+          "gpu_index": 0,
+          "gpu_total_mb": 48508.0625,
+          "host_total_mb": 128407.19921875,
+          "host_available_mb": 99999.75390625,
+          "h2d_pinned_gbps": 11.36,
+          "compute_capability": [
+            8,
+            9
+          ],
+          "host_cgroup_available_mb": null,
+          "best_exact_attn_backend": "cudnn",
+          "best_fast_attn_backend": "cudnn",
+          "attn_fp8_speedup": 1.093
+        },
+        "step_cache_stats": {
+          "total_passes": 40,
+          "skipped_passes": 0,
+          "computed_passes": 0,
+          "rel_l1_trace": []
+        },
+        "engine_stats": {
+          "moe_calls": 1920,
+          "fused_w4a16_calls": 1920,
+          "active_expert_evals": 0,
+          "total_expert_evals": 245760,
+          "tier1_hits": 0,
+          "tier2_misses": 0,
+          "dma_cold_bytes": 426560716800,
+          "cold_dma_skips": 0,
+          "sparse_dequant_calls": 0,
+          "dequant_experts_total": 0
+        }
+      }
+    },
+    {
+      "run_name": "cap30g_mmgp_pin_73f_16g",
+      "backend": "mmgp_pin",
+      "vram_budget_gb": 16.0,
+      "num_frames": 73,
+      "resolution": "832x480",
+      "steps": 20,
+      "load_transformer_s": 51.731,
+      "encode_s": 6.495,
+      "denoise_s": 255.352,
+      "step_ms": 12767.61,
+      "vae_s": 13.062,
+      "total_wall_s": 346.672,
+      "peak_alloc_mib": 18739.5,
+      "peak_reserved_mib": 18956.0,
+      "peak_nvml_mib": 19478.0,
+      "peak_rss_mib": 23518.16,
+      "peak_hwm_mib": 23608.19,
+      "peak_lck_mib": 0.0,
+      "peak_swap_mib": 0.0,
+      "cgroup_peak_mb": 30720.0,
+      "quality_vs_ref": {
+        "psnr_db": 99.0,
+        "global_luma_ssim": 1.0,
+        "frame_cosine": 1.0,
+        "mae": 0.0
+      },
+      "finite": true,
+      "extra": {
+        "backend": "mmgp_pin",
+        "mmgp_pinned_memory": true,
+        "mmgp_budget_mb": 11468,
+        "mmgp_sdnq_lock_dtype_shim": true
+      }
+    },
+    {
+      "run_name": "cap30g_orbitx2v_exact_73f_16g",
+      "backend": "orbitx2v_exact",
+      "vram_budget_gb": 16.0,
+      "num_frames": 73,
+      "resolution": "832x480",
+      "steps": 20,
+      "load_transformer_s": 68.455,
+      "encode_s": 6.489,
+      "denoise_s": 164.411,
+      "step_ms": 8220.57,
+      "vae_s": 12.929,
+      "total_wall_s": 275.745,
+      "peak_alloc_mib": 13452.04,
+      "peak_reserved_mib": 13490.0,
+      "peak_nvml_mib": 14014.0,
+      "peak_rss_mib": 17029.24,
+      "peak_hwm_mib": 17029.24,
+      "peak_lck_mib": 0.0,
+      "peak_swap_mib": 0.0,
+      "cgroup_peak_mb": 20730.64,
+      "quality_vs_ref": {
+        "psnr_db": 21.078,
+        "global_luma_ssim": 0.91574,
+        "frame_cosine": 0.98962,
+        "mae": 0.03841
+      },
+      "finite": true,
+      "extra": {
+        "backend": "orbitx2v_exact",
+        "precision_mode": "exact",
+        "step_cache_thresh": 0.0,
+        "tier_plan": {
+          "vram_budget_mb": 15484.0,
+          "backbone_mb": 757.0,
+          "activation_and_workspace_mb": 4880.0,
+          "ring_staging_mb": 720.0,
+          "tier1_expert_budget_mb": 9126.6,
+          "expert_size_mb": 2.8125,
+          "num_layers": 48,
+          "experts_per_layer": 128,
+          "total_experts": 6144,
+          "gpu_cache_slots": 3245,
+          "pinned_ram_slots": 2899,
+          "disk_cold_slots": 0,
+          "ring_layers": 2,
+          "dequant_chunk_experts": 64,
+          "enable_tier3_disk": false,
+          "scalar_temb6": true,
+          "effective_host_avail_mb": 29401.8,
+          "attn_backend": "cudnn",
+          "precision_mode": "exact",
+          "rho_dma": 0.059,
+          "use_strata_hot_placement": false,
+          "use_exact_page_pinning": false
+        },
+        "hardware": {
+          "gpu_name": "NVIDIA GeForce RTX 4090",
+          "gpu_index": 0,
+          "gpu_total_mb": 48508.0625,
+          "host_total_mb": 128407.19921875,
+          "host_available_mb": 121473.8671875,
+          "h2d_pinned_gbps": 11.36,
+          "compute_capability": [
+            8,
+            9
+          ],
+          "host_cgroup_available_mb": 29401.8,
+          "best_exact_attn_backend": "cudnn",
+          "best_fast_attn_backend": "cudnn",
+          "attn_fp8_speedup": 1.094
+        },
+        "step_cache_stats": {
+          "total_passes": 40,
+          "skipped_passes": 0,
+          "computed_passes": 0,
+          "rel_l1_trace": []
+        },
+        "engine_stats": {
+          "moe_calls": 1920,
+          "fused_w4a16_calls": 1920,
+          "active_expert_evals": 0,
+          "total_expert_evals": 245760,
+          "tier1_hits": 0,
+          "tier2_misses": 0,
+          "dma_cold_bytes": 341979955200,
+          "cold_dma_skips": 0,
+          "sparse_dequant_calls": 0,
+          "dequant_experts_total": 0
+        }
+      }
+    },
+    {
+      "run_name": "lightx2v_block_25f_12g",
+      "backend": "lightx2v_block",
+      "vram_budget_gb": 12.0,
+      "num_frames": 25,
+      "resolution": "832x480",
+      "steps": 20,
+      "load_transformer_s": 14.158,
+      "encode_s": 6.41,
+      "denoise_s": 83.024,
+      "step_ms": 4151.19,
+      "vae_s": 5.0,
+      "total_wall_s": 129.361,
+      "peak_alloc_mib": 9076.38,
+      "peak_reserved_mib": 9178.0,
+      "peak_nvml_mib": 9642.0,
+      "peak_rss_mib": 45146.11,
+      "peak_hwm_mib": 45146.11,
+      "peak_lck_mib": 0.0,
+      "peak_swap_mib": 0.0,
+      "cgroup_peak_mb": 122448.84,
+      "quality_vs_ref": {
+        "psnr_db": 99.0,
+        "global_luma_ssim": 1.0,
+        "frame_cosine": 1.0,
+        "mae": 0.0
+      },
+      "finite": true,
+      "extra": {
+        "backend": "lightx2v_block",
+        "lightx2v_granularity": "block",
+        "lightx2v_block_mb": 390.71
+      }
+    },
+    {
+      "run_name": "lightx2v_block_73f_16g",
+      "backend": "lightx2v_block",
+      "vram_budget_gb": 16.0,
+      "num_frames": 73,
+      "resolution": "832x480",
+      "steps": 20,
+      "load_transformer_s": 10.965,
+      "encode_s": 6.543,
+      "denoise_s": 223.35,
+      "step_ms": 11167.48,
+      "vae_s": 13.845,
+      "total_wall_s": 275.082,
+      "peak_alloc_mib": 9076.38,
+      "peak_reserved_mib": 9178.0,
+      "peak_nvml_mib": 9642.0,
+      "peak_rss_mib": 45411.07,
+      "peak_hwm_mib": 45411.07,
+      "peak_lck_mib": 0.0,
+      "peak_swap_mib": 0.0,
+      "cgroup_peak_mb": 122448.84,
+      "quality_vs_ref": {
+        "psnr_db": 99.0,
+        "global_luma_ssim": 1.0,
+        "frame_cosine": 1.0,
+        "mae": 0.0
+      },
+      "finite": true,
+      "extra": {
+        "backend": "lightx2v_block",
+        "lightx2v_granularity": "block",
+        "lightx2v_block_mb": 390.71
+      }
+    },
+    {
+      "run_name": "lightx2v_phase_25f_12g",
+      "backend": "lightx2v_phase",
+      "vram_budget_gb": 12.0,
+      "num_frames": 25,
+      "resolution": "832x480",
+      "steps": 20,
+      "load_transformer_s": 52.305,
+      "encode_s": 33.453,
+      "denoise_s": 95.917,
+      "step_ms": 4795.85,
+      "vae_s": 4.982,
+      "total_wall_s": 284.224,
+      "peak_alloc_mib": 9076.38,
+      "peak_reserved_mib": 9178.0,
+      "peak_nvml_mib": 9642.0,
+      "peak_rss_mib": 46085.04,
+      "peak_hwm_mib": 46085.04,
+      "peak_lck_mib": 0.0,
+      "peak_swap_mib": 0.0,
+      "cgroup_peak_mb": 122448.84,
+      "quality_vs_ref": {
+        "psnr_db": 99.0,
+        "global_luma_ssim": 1.0,
+        "frame_cosine": 1.0,
+        "mae": 0.0
+      },
+      "finite": true,
+      "extra": {
+        "backend": "lightx2v_phase",
+        "lightx2v_granularity": "phase",
+        "lightx2v_block_mb": 390.63
+      }
+    },
+    {
+      "run_name": "mmgp_nopin_25f_12g",
+      "backend": "mmgp_nopin",
+      "vram_budget_gb": 12.0,
+      "num_frames": 25,
+      "resolution": "832x480",
+      "steps": 20,
+      "load_transformer_s": 3.806,
+      "encode_s": 6.333,
+      "denoise_s": 221.994,
+      "step_ms": 11099.72,
+      "vae_s": 5.07,
+      "total_wall_s": 257.279,
+      "peak_alloc_mib": 11975.01,
+      "peak_reserved_mib": 12088.0,
+      "peak_nvml_mib": 12610.0,
+      "peak_rss_mib": 20745.06,
+      "peak_hwm_mib": 20745.06,
+      "peak_lck_mib": 0.0,
+      "peak_swap_mib": 0.0,
+      "cgroup_peak_mb": 122448.84,
+      "quality_vs_ref": {
+        "psnr_db": 99.0,
+        "global_luma_ssim": 1.0,
+        "frame_cosine": 1.0,
+        "mae": 0.0
+      },
+      "finite": true,
+      "extra": {
+        "backend": "mmgp_nopin",
+        "mmgp_pinned_memory": false,
+        "mmgp_budget_mb": 8396,
+        "mmgp_sdnq_lock_dtype_shim": true
+      }
+    },
+    {
+      "run_name": "mmgp_pin_25f_12g",
+      "backend": "mmgp_pin",
+      "vram_budget_gb": 12.0,
+      "num_frames": 25,
+      "resolution": "832x480",
+      "steps": 20,
+      "load_transformer_s": 10.233,
+      "encode_s": 6.405,
+      "denoise_s": 129.47,
+      "step_ms": 6473.49,
+      "vae_s": 5.205,
+      "total_wall_s": 171.966,
+      "peak_alloc_mib": 11975.01,
+      "peak_reserved_mib": 12088.0,
+      "peak_nvml_mib": 12610.0,
+      "peak_rss_mib": 23246.12,
+      "peak_hwm_mib": 23611.55,
+      "peak_lck_mib": 0.0,
+      "peak_swap_mib": 0.0,
+      "cgroup_peak_mb": 122448.84,
+      "quality_vs_ref": {
+        "psnr_db": 99.0,
+        "global_luma_ssim": 1.0,
+        "frame_cosine": 1.0,
+        "mae": 0.0
+      },
+      "finite": true,
+      "extra": {
+        "backend": "mmgp_pin",
+        "mmgp_pinned_memory": true,
+        "mmgp_budget_mb": 8396,
+        "mmgp_sdnq_lock_dtype_shim": true
+      }
+    },
+    {
+      "run_name": "mmgp_pin_73f_16g",
+      "backend": "mmgp_pin",
+      "vram_budget_gb": 16.0,
+      "num_frames": 73,
+      "resolution": "832x480",
+      "steps": 20,
+      "load_transformer_s": 11.14,
+      "encode_s": 6.327,
+      "denoise_s": 262.043,
+      "step_ms": 13102.13,
+      "vae_s": 12.998,
+      "total_wall_s": 312.146,
+      "peak_alloc_mib": 18739.5,
+      "peak_reserved_mib": 18956.0,
+      "peak_nvml_mib": 19478.0,
+      "peak_rss_mib": 23459.94,
+      "peak_hwm_mib": 23612.17,
+      "peak_lck_mib": 0.0,
+      "peak_swap_mib": 0.0,
+      "cgroup_peak_mb": 122448.84,
+      "quality_vs_ref": {
+        "psnr_db": 99.0,
+        "global_luma_ssim": 1.0,
+        "frame_cosine": 1.0,
+        "mae": 0.0
+      },
+      "finite": true,
+      "extra": {
+        "backend": "mmgp_pin",
+        "mmgp_pinned_memory": true,
+        "mmgp_budget_mb": 11468,
+        "mmgp_sdnq_lock_dtype_shim": true
+      }
+    },
+    {
+      "run_name": "orbitx2v_exact_25f_12g",
+      "backend": "orbitx2v_exact",
+      "vram_budget_gb": 12.0,
+      "num_frames": 25,
+      "resolution": "832x480",
+      "steps": 20,
+      "load_transformer_s": 69.611,
+      "encode_s": 6.268,
+      "denoise_s": 46.076,
+      "step_ms": 2303.82,
+      "vae_s": 4.986,
+      "total_wall_s": 147.44,
+      "peak_alloc_mib": 9743.69,
+      "peak_reserved_mib": 9788.0,
+      "peak_nvml_mib": 10312.0,
+      "peak_rss_mib": 16883.25,
+      "peak_hwm_mib": 17085.91,
+      "peak_lck_mib": 0.0,
+      "peak_swap_mib": 0.0,
+      "cgroup_peak_mb": 122448.84,
+      "quality_vs_ref": {
+        "psnr_db": 22.652,
+        "global_luma_ssim": 0.90508,
+        "frame_cosine": 0.992495,
+        "mae": 0.03987
+      },
+      "finite": true,
+      "extra": {
+        "backend": "orbitx2v_exact",
+        "precision_mode": "exact",
+        "step_cache_thresh": 0.0,
+        "tier_plan": {
+          "vram_budget_mb": 11388.0,
+          "backbone_mb": 757.0,
+          "activation_and_workspace_mb": 2800.0,
+          "ring_staging_mb": 720.0,
+          "tier1_expert_budget_mb": 7110.0,
+          "expert_size_mb": 2.8125,
+          "num_layers": 48,
+          "experts_per_layer": 128,
+          "total_experts": 6144,
+          "gpu_cache_slots": 2528,
+          "pinned_ram_slots": 3616,
+          "disk_cold_slots": 0,
+          "ring_layers": 2,
+          "dequant_chunk_experts": 64,
+          "enable_tier3_disk": false,
+          "scalar_temb6": true,
+          "effective_host_avail_mb": 107013.7,
+          "attn_backend": "cudnn",
+          "precision_mode": "exact",
+          "rho_dma": 0.196,
+          "use_strata_hot_placement": false,
+          "use_exact_page_pinning": false
+        },
+        "hardware": {
+          "gpu_name": "NVIDIA GeForce RTX 4090",
+          "gpu_index": 0,
+          "gpu_total_mb": 48508.0625,
+          "host_total_mb": 128407.19921875,
+          "host_available_mb": 107013.71484375,
+          "h2d_pinned_gbps": 11.36,
+          "compute_capability": [
+            8,
+            9
+          ],
+          "host_cgroup_available_mb": null,
+          "best_exact_attn_backend": "cudnn",
+          "best_fast_attn_backend": "cudnn",
+          "attn_fp8_speedup": 1.094
+        },
+        "step_cache_stats": {
+          "total_passes": 40,
+          "skipped_passes": 0,
+          "computed_passes": 0,
+          "rel_l1_trace": []
+        },
+        "engine_stats": {
+          "moe_calls": 1920,
+          "fused_w4a16_calls": 1920,
+          "active_expert_evals": 0,
+          "total_expert_evals": 245760,
+          "tier1_hits": 0,
+          "tier2_misses": 0,
+          "dma_cold_bytes": 426560716800,
+          "cold_dma_skips": 0,
+          "sparse_dequant_calls": 0,
+          "dequant_experts_total": 0
+        }
+      }
+    },
+    {
+      "run_name": "orbitx2v_exact_73f_16g",
+      "backend": "orbitx2v_exact",
+      "vram_budget_gb": 16.0,
+      "num_frames": 73,
+      "resolution": "832x480",
+      "steps": 20,
+      "load_transformer_s": 52.994,
+      "encode_s": 33.098,
+      "denoise_s": 160.444,
+      "step_ms": 8022.19,
+      "vae_s": 12.884,
+      "total_wall_s": 400.139,
+      "peak_alloc_mib": 13452.04,
+      "peak_reserved_mib": 13490.0,
+      "peak_nvml_mib": 14014.0,
+      "peak_rss_mib": 16779.45,
+      "peak_hwm_mib": 17026.0,
+      "peak_lck_mib": 0.0,
+      "peak_swap_mib": 0.0,
+      "cgroup_peak_mb": 122448.84,
+      "quality_vs_ref": {
+        "psnr_db": 20.832,
+        "global_luma_ssim": 0.91507,
+        "frame_cosine": 0.989349,
+        "mae": 0.04583
+      },
+      "finite": true,
+      "extra": {
+        "backend": "orbitx2v_exact",
+        "precision_mode": "exact",
+        "step_cache_thresh": 0.0,
+        "tier_plan": {
+          "vram_budget_mb": 15484.0,
+          "backbone_mb": 757.0,
+          "activation_and_workspace_mb": 4880.0,
+          "ring_staging_mb": 720.0,
+          "tier1_expert_budget_mb": 9126.6,
+          "expert_size_mb": 2.8125,
+          "num_layers": 48,
+          "experts_per_layer": 128,
+          "total_experts": 6144,
+          "gpu_cache_slots": 3245,
+          "pinned_ram_slots": 2899,
+          "disk_cold_slots": 0,
+          "ring_layers": 2,
+          "dequant_chunk_experts": 64,
+          "enable_tier3_disk": false,
+          "scalar_temb6": true,
+          "effective_host_avail_mb": 120331.5,
+          "attn_backend": "flash",
+          "precision_mode": "exact",
+          "rho_dma": 0.059,
+          "use_strata_hot_placement": false,
+          "use_exact_page_pinning": false
+        },
+        "hardware": {
+          "gpu_name": "NVIDIA GeForce RTX 4090",
+          "gpu_index": 0,
+          "gpu_total_mb": 48508.0625,
+          "host_total_mb": 128407.19921875,
+          "host_available_mb": 120331.453125,
+          "h2d_pinned_gbps": 11.27,
+          "compute_capability": [
+            8,
+            9
+          ],
+          "host_cgroup_available_mb": null,
+          "best_exact_attn_backend": "flash",
+          "best_fast_attn_backend": "flash",
+          "attn_fp8_speedup": 1.129
+        },
+        "step_cache_stats": {
+          "total_passes": 40,
+          "skipped_passes": 0,
+          "computed_passes": 0,
+          "rel_l1_trace": []
+        },
+        "engine_stats": {
+          "moe_calls": 1920,
+          "fused_w4a16_calls": 1920,
+          "active_expert_evals": 0,
+          "total_expert_evals": 245760,
+          "tier1_hits": 0,
+          "tier2_misses": 0,
+          "dma_cold_bytes": 341979955200,
+          "cold_dma_skips": 0,
+          "sparse_dequant_calls": 0,
+          "dequant_experts_total": 0
+        }
+      }
+    },
+    {
+      "run_name": "orbitx2v_fast_73f_16g",
+      "backend": "orbitx2v_fast",
+      "vram_budget_gb": 16.0,
+      "num_frames": 73,
+      "resolution": "832x480",
+      "steps": 20,
+      "load_transformer_s": 68.373,
+      "encode_s": 6.476,
+      "denoise_s": 108.351,
+      "step_ms": 5417.54,
+      "vae_s": 12.885,
+      "total_wall_s": 216.721,
+      "peak_alloc_mib": 13822.9,
+      "peak_reserved_mib": 14510.0,
+      "peak_nvml_mib": 15034.0,
+      "peak_rss_mib": 17029.92,
+      "peak_hwm_mib": 17029.92,
+      "peak_lck_mib": 0.0,
+      "peak_swap_mib": 0.0,
+      "cgroup_peak_mb": 122448.84,
+      "quality_vs_ref": {
+        "psnr_db": 21.535,
+        "global_luma_ssim": 0.92391,
+        "frame_cosine": 0.99067,
+        "mae": 0.03894
+      },
+      "finite": true,
+      "extra": {
+        "backend": "orbitx2v_fast",
+        "precision_mode": "fast",
+        "step_cache_thresh": 0.1,
+        "tier_plan": {
+          "vram_budget_mb": 15484.0,
+          "backbone_mb": 757.0,
+          "activation_and_workspace_mb": 4880.0,
+          "ring_staging_mb": 720.0,
+          "tier1_expert_budget_mb": 9126.6,
+          "expert_size_mb": 2.8125,
+          "num_layers": 48,
+          "experts_per_layer": 128,
+          "total_experts": 6144,
+          "gpu_cache_slots": 3245,
+          "pinned_ram_slots": 2899,
+          "disk_cold_slots": 0,
+          "ring_layers": 2,
+          "dequant_chunk_experts": 64,
+          "enable_tier3_disk": false,
+          "scalar_temb6": true,
+          "effective_host_avail_mb": 106517.2,
+          "attn_backend": "cudnn",
+          "precision_mode": "fast",
+          "rho_dma": 0.059,
+          "use_strata_hot_placement": false,
+          "use_exact_page_pinning": false
+        },
+        "hardware": {
+          "gpu_name": "NVIDIA GeForce RTX 4090",
+          "gpu_index": 0,
+          "gpu_total_mb": 48508.0625,
+          "host_total_mb": 128407.19921875,
+          "host_available_mb": 106517.15234375,
+          "h2d_pinned_gbps": 11.23,
+          "compute_capability": [
+            8,
+            9
+          ],
+          "host_cgroup_available_mb": null,
+          "best_exact_attn_backend": "cudnn",
+          "best_fast_attn_backend": "cudnn",
+          "attn_fp8_speedup": 1.094
+        },
+        "step_cache_stats": {
+          "total_passes": 40,
+          "skipped_passes": 14,
+          "computed_passes": 26,
+          "rel_l1_trace": [
+            {
+              "step": 1,
+              "branch": 0,
+              "rel_l1": 0.04382
+            },
+            {
+              "step": 1,
+              "branch": 1,
+              "rel_l1": 0.04459
+            },
+            {
+              "step": 2,
+              "branch": 0,
+              "rel_l1": 0.02476
+            },
+            {
+              "step": 2,
+              "branch": 1,
+              "rel_l1": 0.02514
+            },
+            {
+              "step": 3,
+              "branch": 0,
+              "rel_l1": 0.02866
+            },
+            {
+              "step": 3,
+              "branch": 1,
+              "rel_l1": 0.02902
+            },
+            {
+              "step": 4,
+              "branch": 0,
+              "rel_l1": 0.02985
+            },
+            {
+              "step": 4,
+              "branch": 1,
+              "rel_l1": 0.03021
+            },
+            {
+              "step": 5,
+              "branch": 0,
+              "rel_l1": 0.03054
+            },
+            {
+              "step": 5,
+              "branch": 1,
+              "rel_l1": 0.03107
+            },
+            {
+              "step": 6,
+              "branch": 0,
+              "rel_l1": 0.0334
+            },
+            {
+              "step": 6,
+              "branch": 1,
+              "rel_l1": 0.03393
+            },
+            {
+              "step": 7,
+              "branch": 0,
+              "rel_l1": 0.03743
+            },
+            {
+              "step": 7,
+              "branch": 1,
+              "rel_l1": 0.03815
+            },
+            {
+              "step": 8,
+              "branch": 0,
+              "rel_l1": 0.0405
+            },
+            {
+              "step": 8,
+              "branch": 1,
+              "rel_l1": 0.04099
+            },
+            {
+              "step": 9,
+              "branch": 0,
+              "rel_l1": 0.04518
+            },
+            {
+              "step": 9,
+              "branch": 1,
+              "rel_l1": 0.04566
+            },
+            {
+              "step": 10,
+              "branch": 0,
+              "rel_l1": 0.05061
+            },
+            {
+              "step": 10,
+              "branch": 1,
+              "rel_l1": 0.05107
+            },
+            {
+              "step": 11,
+              "branch": 0,
+              "rel_l1": 0.05664
+            },
+            {
+              "step": 11,
+              "branch": 1,
+              "rel_l1": 0.05745
+            },
+            {
+              "step": 12,
+              "branch": 0,
+              "rel_l1": 0.06449
+            },
+            {
+              "step": 12,
+              "branch": 1,
+              "rel_l1": 0.06527
+            },
+            {
+              "step": 13,
+              "branch": 0,
+              "rel_l1": 0.07339
+            },
+            {
+              "step": 13,
+              "branch": 1,
+              "rel_l1": 0.0746
+            },
+            {
+              "step": 14,
+              "branch": 0,
+              "rel_l1": 0.08388
+            },
+            {
+              "step": 14,
+              "branch": 1,
+              "rel_l1": 0.08497
+            },
+            {
+              "step": 15,
+              "branch": 0,
+              "rel_l1": 0.09727
+            },
+            {
+              "step": 15,
+              "branch": 1,
+              "rel_l1": 0.09892
+            },
+            {
+              "step": 16,
+              "branch": 0,
+              "rel_l1": 0.11325
+            },
+            {
+              "step": 16,
+              "branch": 1,
+              "rel_l1": 0.11577
+            },
+            {
+              "step": 17,
+              "branch": 0,
+              "rel_l1": 0.13507
+            },
+            {
+              "step": 17,
+              "branch": 1,
+              "rel_l1": 0.13758
+            },
+            {
+              "step": 18,
+              "branch": 0,
+              "rel_l1": 0.16059
+            },
+            {
+              "step": 18,
+              "branch": 1,
+              "rel_l1": 0.16391
+            },
+            {
+              "step": 19,
+              "branch": 0,
+              "rel_l1": 0.19391
+            },
+            {
+              "step": 19,
+              "branch": 1,
+              "rel_l1": 0.19711
+            }
+          ]
+        },
+        "engine_stats": {
+          "moe_calls": 1262,
+          "fused_w4a16_calls": 1262,
+          "active_expert_evals": 0,
+          "total_expert_evals": 161536,
+          "tier1_hits": 0,
+          "tier2_misses": 0,
+          "dma_cold_bytes": 222286970880,
+          "cold_dma_skips": 0,
+          "sparse_dequant_calls": 0,
+          "dequant_experts_total": 0
+        }
+      }
+    },
+    {
+      "run_name": "ref_baseline_25f",
+      "backend": "baseline",
+      "vram_budget_gb": 48.0,
+      "num_frames": 25,
+      "resolution": "832x480",
+      "steps": 20,
+      "load_transformer_s": 43.627,
+      "encode_s": 6.481,
+      "denoise_s": 85.284,
+      "step_ms": 4264.2,
+      "vae_s": 4.975,
+      "total_wall_s": 160.407,
+      "peak_alloc_mib": 21871.17,
+      "peak_reserved_mib": 21968.0,
+      "peak_nvml_mib": 22470.0,
+      "peak_rss_mib": 20749.38,
+      "peak_hwm_mib": 20749.38,
+      "peak_lck_mib": 0.0,
+      "peak_swap_mib": 0.0,
+      "cgroup_peak_mb": 122448.84,
+      "quality_vs_ref": null,
+      "finite": true,
+      "extra": {
+        "backend": "baseline"
+      }
+    },
+    {
+      "run_name": "ref_baseline_73f",
+      "backend": "baseline",
+      "vram_budget_gb": 48.0,
+      "num_frames": 73,
+      "resolution": "832x480",
+      "steps": 20,
+      "load_transformer_s": 5.219,
+      "encode_s": 6.346,
+      "denoise_s": 228.089,
+      "step_ms": 11404.46,
+      "vae_s": 12.837,
+      "total_wall_s": 272.419,
+      "peak_alloc_mib": 26027.36,
+      "peak_reserved_mib": 26224.0,
+      "peak_nvml_mib": 26726.0,
+      "peak_rss_mib": 20959.12,
+      "peak_hwm_mib": 20959.12,
+      "peak_lck_mib": 0.0,
+      "peak_swap_mib": 0.0,
+      "cgroup_peak_mb": 122448.84,
+      "quality_vs_ref": null,
+      "finite": true,
+      "extra": {
+        "backend": "baseline"
+      }
+    }
+  ]
+}
