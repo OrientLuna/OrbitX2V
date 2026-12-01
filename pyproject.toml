@@ -5,18 +5,70 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "orbit-x2v"
 version = "0.3.0"
-description = "Expert-granularity tiered VRAM/Host-RAM streaming engine for generative video and audio-video DiT-MoE models (LingBot-30B <12G/<16G & MAGI-2-preview-114B NVFP4 48G Single/Dual-GPU)."
+description = "Expert-granularity tiered VRAM/Host-RAM streaming engine for generative video and audio-video DiT-MoE models (LingBot-30B <12G/<16G & MAGI-2-preview-114B NVFP4 Single/Dual-GPU)."
 readme = "README.md"
-license = { text = "Apache-2.0" }
+license = { file = "LICENSE" }
 requires-python = ">=3.11"
+authors = [
+    { name = "OrientLuna" },
+]
+keywords = [
+    "moe",
+    "video-generation",
+    "comfyui",
+    "offloading",
+    "triton",
+    "nvfp4",
+    "vram-optimization",
+    "diffusion",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
 dependencies = [
     "numpy>=1.26",
     "pillow>=10.0",
     "psutil>=5.9",
 ]
 
+[project.optional-dependencies]
+lingbot = [
+    "torch>=2.4",
+    "diffusers>=0.31",
+    "transformers>=4.45",
+    "accelerate>=0.33",
+    "safetensors>=0.4",
+    "huggingface-hub>=0.24",
+    "triton>=3.0",
+]
+comfyui = [
+    "huggingface-hub>=0.24",
+    "diffusers>=0.31",
+    "accelerate>=0.33",
+    "safetensors>=0.4",
+]
+dev = [
+    "pytest>=8.0",
+    "build>=1.2",
+    "twine>=5.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/OrientLuna/OrbitX2V"
+Repository = "https://github.com/OrientLuna/OrbitX2V"
+"ComfyUI Nodes" = "https://github.com/OrientLuna/ComfyUI-OrbitX2V"
+Issues = "https://github.com/OrientLuna/OrbitX2V/issues"
+
 [project.scripts]
 orbit-x2v = "orbit_x2v.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["orbit_x2v*"]
+exclude = ["tests*", "comfyui_orbitx2v*", "blogs*", "benchmarks*", "assets*"]

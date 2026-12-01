@@ -5,8 +5,8 @@
 > Run 30B–114B Video & Audio-Video MoE diffusion models on consumer and single-workstation **GPU + Host RAM** setups via expert-granularity tiered streaming and Triton acceleration.
 
 - **30B Video-MoE (`LingBot-Video-MoE-30B-A3B`) on `12–16 GB GPU + 30–32 GB Host RAM`**: Runs `73f @ 832×480` on a real **RTX 5060 Ti 16GB + 30 GiB RAM** (`284.3 s` denoise, `1.62×` faster in `v0.3.0`) and supports continuous **3-shot storytelling** (`219f`, `9.1 s`).
-- **114B Audio-Video MoE (`MAGI-2-preview` NVFP4) on `1× 24–48 GB GPU + 32–64 GB Host RAM`**: Runs `272p` on **1× 24 GB**, `540p` (`125f` + `44.1 kHz` audio) on **1× 48 GB** (`29.8 s/step`, or **`13.0 GiB` pinned RAM** with `-65%` pruning), and **2× 48 GB `PP=2`** (`23.0 s/step`, `2.41×`) — vs. the `90.2 GiB` community 96 GB baseline.
-- **Zero-Build Runtime**: Pure Python + PyTorch + Triton. No C++/CUDA extension compilation and no checkpoint repacking.
+- **114B Audio-Video MoE (`MAGI-2-preview` NVFP4) on `1× or 2× 48 GB GPU + 32–64 GB Host RAM`**: Practical `540p` (`125f` + `44.1 kHz` audio) on **1× 48 GB** (`29.8 s/step`, or **`13.0 GiB` pinned RAM** with `-65%` pruning) and **2× 48 GB `PP=2`** (`23.0 s/step`, `2.41×`) — vs. the `90.2 GiB` community 96 GB baseline.
+- **Zero-Build Runtime & ComfyUI Integration**: Pure Python + PyTorch + Triton (no C++/CUDA compilation or checkpoint repacking), with standalone ComfyUI nodes at [`OrientLuna/ComfyUI-OrbitX2V`](https://github.com/OrientLuna/ComfyUI-OrbitX2V).
 
 ---
 
@@ -59,14 +59,18 @@ Controlled RTX 4090 benchmark on identical `LingBot-Video-MoE-30B-A3B` (`SDNQ UI
 | `LingBot-30B` · RTX 4090 `<12G` | `25f @ 832×480` | `10.0 GiB` NVML | `~12.3 GiB` pinned | `79.5 s` (`SSIM 0.968`) |
 | `LingBot-30B` · Real `RTX 5060 Ti 16G` (`v0.3.0` fast) | `73f @ 832×480` | `14.6 GiB` NVML | `13.5 GiB` cgroup (`30 GiB` host) | **`284.3 s` denoise** (`1.62×` faster) |
 | `LingBot-30B` · Real `RTX 5060 Ti 16G` (`3-Shot`) | `219f @ 832×480` | `13.7 GiB` NVML | `17.5 GiB` cgroup (`30 GiB` host) | `554.0 s` / shot amortized |
-| `MAGI-2-114B` · Single `24G` Lossless (`272p`) | `448×256` A+V | `20.0 GiB` alloc | `52.9 GiB` pinned | `10.3 s/step` |
+| `MAGI-2-114B` · Single `24G` Probe (`272p`, 4-step VRAM test only)* | `448×256` A+V | `20.0 GiB` alloc | `52.9 GiB` pinned | `10.3 s/step` |
 | `MAGI-2-114B` · Single `48G` StepCache (`540p`) | `896×512` A+V | `43.3 GiB` alloc | `37.2 GiB` pinned | `29.8 s/step` (`1.86×` vs `55.4s` lossless) |
 | `MAGI-2-114B` · Single `48G` Pruned-60% (`540p`) | `896×512` A+V | `43.5 GiB` alloc | **`13.0 GiB` pinned (-65%)** | `29.9 s/step` (`1.85×`) |
 | `MAGI-2-114B` · Dual `48G PP=2` StepCache (`540p`) | `896×512` A+V | `43.2 / 33.9 GiB` | `10.0 GiB` pinned (`5.7 + 4.4 GiB`) | **`23.0 s/step` (`2.41×`)** vs `90.2 GiB` `96G` ref |
 
 **Minimum & Recommended Hardware (`GPU VRAM + System RAM`)**:
-- **LingBot-30B (`<12G / <16G`)**: `12–16 GB VRAM` + **`>= 32 GB` System RAM** (verified on `30 GiB` host with zero swap).
-- **MAGI-2-114B (`Single 24G / 48G`)**: `48 GB VRAM` + **`>= 64 GB` System RAM** for lossless `540p`, or **`>= 32 GB` System RAM** with `Pruned-60%` (`13.0 GiB` pinned Tier-2). `24 GB VRAM` (`272p` lossless) needs **`>= 64 GB` System RAM**.
+- **LingBot-30B (`12–24 GB VRAM + >= 32 GB System RAM`)**: Runs reliably on `12–16 GB` GPUs (`30 GiB` host, zero swap); `24 GB` GPUs (RTX 3090 / 4090) benefit from higher Tier-1 hot-expert residency for faster generation.
+- **MAGI-2-114B (`1× / 2× 48 GB VRAM`)**: Practical `540p` generation needs `48 GB VRAM` + **`>= 64 GB` System RAM** for lossless, or **`>= 32 GB` System RAM** with `Pruned-60%` (`13.0 GiB` pinned Tier-2).
+- **Known Limitations**:
+  - *\*`MAGI-2` `24G / 272p` (`448×256`) is a **4-step VRAM feasibility probe only** — native `MAGI-2-preview` `272p` outputs are dark/blurry and **not suitable for production**; practical `MAGI-2` generation requires **`48 GB` VRAM (`540p`)**.*
+  - *Cold shard-streaming load for LingBot-30B takes `53–69 s` on tight `30 GiB` hosts (slower than high-RAM `mmgp` / `LightX2V` preloads of `10–14 s`).*
+  - *Both LingBot-30B and MAGI-2-114B currently require `>= 32 GB` System RAM (minimum with `Pruned-60%` on MAGI-2) for Tier-2 pinned expert storage.*
 
 ---
 
@@ -81,10 +85,12 @@ orbit-x2v info
 # Run LingBot-30B (<12 GB or <16 GB VRAM)
 orbit-x2v run --preset configs/lingbot_fastcache_16g.json --prompt-file prompt.json --output outputs/out.mp4
 
-# Pure-CPU capacity planning for MAGI-2-114B (single 24G/48G or dual PP=2)
+# Pure-CPU capacity planning for MAGI-2-114B (single 48G or dual PP=2)
 orbit-x2v magi2-plan --paradigm single --vram-budget-gb 44 --activation-reserve-gb 12.0
 orbit-x2v magi2-plan --paradigm dual_pp --split-layer 22 --vram-budget-gb 44 --vram-budget-gb-gpu1 38
 ```
+
+For ComfyUI integration, use the standalone custom node repository: [`OrientLuna/ComfyUI-OrbitX2V`](https://github.com/OrientLuna/ComfyUI-OrbitX2V).
 
 **Third-Party Checkpoints & Extensibility**:
 - **Same-architecture weights**: Community fine-tunes, merged LoRAs, and third-party `safetensors` / `SDNQ-UINT4` / `NVFP4` checkpoints on supported backbones run out of the box with no repacking.

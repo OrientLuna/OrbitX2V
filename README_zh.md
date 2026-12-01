@@ -5,8 +5,8 @@
 > 基于专家级显存/宿主内存分层流式调度与 Triton 融合加速的视频及音视频 DiT-MoE 推理引擎，让 30B–114B 大模型稳定运行在消费级和单卡工作站 **GPU + 内存** 上。
 
 - **30B 视频 MoE（`LingBot-Video-MoE-30B-A3B`）跑在 `12–16 GB 显卡 + 30–32 GB 内存`**：在真实 **RTX 5060 Ti 16GB + 30 GiB RAM** 上跑通 `73f @ 832×480`（`v0.3.0` 去噪耗时 `284.3 s`，提速 `1.62×`），支持 **连续 3 镜头（3-Shot）长视频生成**（`219f`，`9.1 s`）。
-- **114B 音视频 MoE（`MAGI-2-preview` NVFP4）跑在 `单卡 24–48 GB 显卡 + 32–64 GB 内存`**：对比社区 `96 GB` 基线（峰值 `90.2 GiB`），支持 **单卡 24 GB 无损 `272p`**、**单卡 48 GB 完整 `540p` 音画同步**（`29.8 s/step`，启用冷尾裁剪后宿主锁页内存仅需 **`13.0 GiB` / `-65%`**），以及 **双卡 48 GB `PP=2`**（`23.0 s/step`，`2.41×`）。
-- **零编译开箱即用**：纯 Python + PyTorch + Triton 实现，无需编译 C++/CUDA 扩展，也无需重打包原始权重。
+- **114B 音视频 MoE（`MAGI-2-preview` NVFP4）跑在 `单卡/双卡 48 GB 显卡 + 32–64 GB 内存`**：对比社区 `96 GB` 基线（峰值 `90.2 GiB`），支持 **单卡 48 GB 完整 `540p` 音画同步**（`29.8 s/step`，启用冷尾裁剪后宿主锁页内存仅需 **`13.0 GiB` / `-65%`**），以及 **双卡 48 GB `PP=2`**（`23.0 s/step`，`2.41×`）。
+- **零编译开箱即用 & ComfyUI 原生节点**：纯 Python + PyTorch + Triton 实现（免编译 C++/CUDA 扩展与重打包权重），ComfyUI 独立节点仓库见 [`OrientLuna/ComfyUI-OrbitX2V`](https://github.com/OrientLuna/ComfyUI-OrbitX2V)。
 
 ---
 
@@ -59,14 +59,18 @@
 | `LingBot-30B` · RTX 4090 `<12G` | `25f @ 832×480` | `10.0 GiB` NVML | `~12.3 GiB` 锁页 | `79.5 s`（`SSIM 0.968`） |
 | `LingBot-30B` · 真实 `RTX 5060 Ti 16G`（`v0.3.0` fast） | `73f @ 832×480` | `14.6 GiB` NVML | `13.5 GiB` cgroup（`30 GiB` 主机） | **`284.3 s` 去噪**（提速 `1.62×`） |
 | `LingBot-30B` · 真实 `RTX 5060 Ti 16G`（3 镜头） | `219f @ 832×480` | `13.7 GiB` NVML | `17.5 GiB` cgroup（`30 GiB` 主机） | `554.0 s` / 镜头（均摊） |
-| `MAGI-2-114B` · 单卡 `24G` 无损 (`272p`) | `448×256` 音画 | `20.0 GiB` alloc | `52.9 GiB` 锁页 | `10.3 s/step` |
+| `MAGI-2-114B` · 单卡 `24G` 显存探针 (`272p`，仅 4 步显存可行性测试)* | `448×256` 音画 | `20.0 GiB` alloc | `52.9 GiB` 锁页 | `10.3 s/step` |
 | `MAGI-2-114B` · 单卡 `48G` StepCache (`540p`) | `896×512` 音画 | `43.3 GiB` alloc | `37.2 GiB` 锁页 | `29.8 s/step`（相对无损 `1.86×`） |
 | `MAGI-2-114B` · 单卡 `48G` 裁剪 60% (`540p`) | `896×512` 音画 | `43.5 GiB` alloc | **`13.0 GiB` 锁页 (-65%)** | `29.9 s/step`（`1.85×`） |
 | `MAGI-2-114B` · 双卡 `48G PP=2` StepCache (`540p`) | `896×512` 音画 | `43.2 / 33.9 GiB` | `10.0 GiB` 锁页（`5.7 + 4.4 GiB`） | **`23.0 s/step`（`2.41×`）** vs `96G` 基线 |
 
 **推荐硬件配置（`GPU 显存 + 宿主内存 RAM`）**：
-- **LingBot-30B（`<12G / <16G`）**：`12–16 GB 显存` + **`>= 32 GB` 宿主内存**（已在 `30 GiB` 内存机器实现 `0` swap 跑通）。
-- **MAGI-2-114B（`单卡 24G / 48G`）**：无损 `540p` 需 `48 GB 显存` + **`>= 64 GB` 宿主内存**；开启 `Pruned-60%`（`13.0 GiB` Tier-2 锁页）后 **`>= 32 GB` 宿主内存**即可运行；`24 GB 显存`（`272p` 无损）需搭配 **`>= 64 GB` 宿主内存**。
+- **LingBot-30B（`12–24 GB 显存 + >= 32 GB 宿主内存`）**：`12–16 GB` 卡已在 `30 GiB` 内存机器 `0` swap 跑通；`24 GB` 卡（RTX 3090 / 4090）可分配更大 Tier-1 热专家槽位，出片速度更快。
+- **MAGI-2-114B（`单卡 / 双卡 48 GB 显存`）**：无损 `540p` 需 `48 GB 显存` + **`>= 64 GB` 宿主内存**；开启 `Pruned-60%`（`13.0 GiB` Tier-2 锁页）后 **`>= 32 GB` 宿主内存**即可运行。
+- **已知局限性（实事求是说明）**：
+  - *\*`MAGI-2` `24G / 272p`（`448×256`）仅作 **4 步显存边界探针**验证：`MAGI-2-preview` 原生 `272p` 分辨率实片偏暗模糊、**不具备实用出片画质**，因此不推荐 24G 卡强跑 MAGI-2；`114B` 实用画质门限是 **单卡 / 双卡 `48 GB` 跑 `540p`**。*
+  - *`30 GiB` 小内存宿主上，LingBot-30B 的单线程分片流式加载需 `53–69 s`（比高内存机器下 `mmgp` / `LightX2V` 预加载的 `10–14 s` 慢）。*
+  - *目前两个模型均需 `>= 32 GB` 系统内存（MAGI-2 需启用 `Pruned-60%`）以存放 Tier-2 锁页冷专家。*
 
 ---
 
@@ -81,10 +85,12 @@ orbit-x2v info
 # 在 <12 GB 或 <16 GB 显存上运行 LingBot-30B
 orbit-x2v run --preset configs/lingbot_fastcache_16g.json --prompt-file prompt.json --output outputs/out.mp4
 
-# 纯 CPU 规划 MAGI-2-114B 单卡 / 双卡显存与宿主内存预算
+# 纯 CPU 规划 MAGI-2-114B 单卡 48G / 双卡 PP=2 显存与宿主内存预算
 orbit-x2v magi2-plan --paradigm single --vram-budget-gb 44 --activation-reserve-gb 12.0
 orbit-x2v magi2-plan --paradigm dual_pp --split-layer 22 --vram-budget-gb 44 --vram-budget-gb-gpu1 38
 ```
+
+如需在 ComfyUI 中拖拽使用，请安装独立节点仓库：[`OrientLuna/ComfyUI-OrbitX2V`](https://github.com/OrientLuna/ComfyUI-OrbitX2V)。
 
 **第三方权重兼容性与扩展方式**：
 - **同架构第三方权重**：基于已支持底座的社区微调版、LoRA 合并权重及第三方 `safetensors` / `SDNQ-UINT4` / `NVFP4` 权重均可**直接开箱运行**，无需重打包。
