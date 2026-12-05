@@ -1,0 +1,485 @@
+"""Zero-copy mmap host registration, sequence-chunked MLP, and 2-slot fixed-address ring-buffer block streaming."""
+
+from __future__ import annotations
+
+import ctypes
+import ctypes.util
+import dataclasses
+import mmap
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import psutil
+import torch
+
+
+def _align_up(n: int, align: int) -> int:
+    return (n + align - 1) // align * align
+
+
+class SequenceChunkedMLP(torch.nn.Module):
+    """Exact sequence-chunked wrapper around SwiGLU MLP to bound high-res activation VRAM."""
+
+    def __init__(self, mlp: torch.nn.Module, chunk_size: int = 16384) -> None:
+        super().__init__()
+        self.mlp = mlp
+        self.chunk_size = int(chunk_size)
+
+    def __getattr__(self, name: str) -> Any:
+        try:
+            return super().__getattr__(name)
+        except AttributeError:
+            return getattr(self.mlp, name)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        n = x.shape[0]
+        if self.chunk_size <= 0 or n <= self.chunk_size:
+            return self.mlp(x)
+        first = self.mlp(x[: self.chunk_size])
+        out = torch.empty((n, first.shape[-1]), dtype=first.dtype, device=first.device)
+        out[: first.shape[0]].copy_(first)
+        del first
+        for s in range(self.chunk_size, n, self.chunk_size):
+            e = min(s + self.chunk_size, n)
+            out[s:e].copy_(self.mlp(x[s:e]))
+        return out
+
+
+def install_sequence_chunked_mlp(model_patcher: Any, chunk_size: int = 16384) -> int:
+    """Wrap every block MLP in SequenceChunkedMLP (idempotent)."""
+    dm = model_patcher.model.diffusion_model if hasattr(model_patcher, "model") else model_patcher
+    if not hasattr(dm, "blocks"):
+        return 0
+    count = 0
+    for blk in dm.blocks:
+        if isinstance(blk.mlp, SequenceChunkedMLP):
+            blk.mlp.chunk_size = int(chunk_size)
+        else:
+            blk.mlp = SequenceChunkedMLP(blk.mlp, chunk_size=chunk_size)
+            count += 1
+    return count
+
+
+def _load_cudart():
+    lib_name = ctypes.util.find_library("cudart")
+    candidates = [lib_name] if lib_name else []
+    candidates.extend(["libcudart.so", "libcudart.so.12", "libcudart.so.13"])
+    for cand in candidates:
+        if not cand:
+            continue
+        try:
+            return ctypes.CDLL(cand)
+        except OSError:
+            continue
+    return None
+
+
+class MmapHostPinnedRegion:
+    """Memory-maps a file once and optionally pins it via cudaHostRegister when host RAM headroom allows."""
+
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        min_free_ram_gib: float = 8.0,
+        read_only: bool = True,
+        register_cuda: bool = True,
+    ) -> None:
+        self.path = Path(path)
+        self.read_only = bool(read_only)
+        self._fd = open(self.path, "rb" if self.read_only else "r+b")
+        access = mmap.ACCESS_READ if self.read_only else mmap.ACCESS_WRITE
+        self._mm = mmap.mmap(self._fd.fileno(), 0, access=access)
+        self.size = len(self._mm)
+        self._np_view = np.frombuffer(self._mm, dtype=np.uint8)
+        self._ptr = ctypes.c_void_p(int(self._np_view.__array_interface__["data"][0]))
+        import warnings
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            self._base_u8 = torch.frombuffer(self._mm, dtype=torch.uint8)
+        del self._np_view
+        self._cudart = None
+        self.pinned = False
+        self.pin_reason = "disabled"
+
+        avail_bytes = int(psutil.virtual_memory().available)
+        required_headroom = int(min_free_ram_gib * (1024**3))
+        if not register_cuda:
+            self.pin_reason = "register_cuda=False"
+        elif not torch.cuda.is_available():
+            self.pin_reason = "cuda_unavailable"
+        elif avail_bytes < self.size + required_headroom:
+            self.pin_reason = (
+                f"insufficient_ram(avail={avail_bytes / 1024**3:.1f}G < file+headroom={(self.size + required_headroom) / 1024**3:.1f}G)"
+            )
+        else:
+            cudart = _load_cudart()
+            if cudart is None:
+                self.pin_reason = "cudart_not_found"
+            else:
+                # cudaHostRegisterPortable (1) | cudaHostRegisterReadOnly (8 if read_only else 0)
+                flags = 1 | (8 if self.read_only else 0)
+                rc = cudart.cudaHostRegister(self._ptr, ctypes.c_size_t(self.size), ctypes.c_uint(flags))
+                if rc == 0:
+                    self._cudart = cudart
+                    self.pinned = True
+                    self.pin_reason = "cudaHostRegister_ok"
+                else:
+                    self.pin_reason = f"cudaHostRegister_rc={rc}"
+
+    def slice_tensor(self, offset: int, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
+        """Create a zero-copy PyTorch tensor view into the mapped region."""
+        elem_size = torch.empty((), dtype=dtype).element_size()
+        numel = 1
+        for d in shape:
+            numel *= int(d)
+        if offset < 0 or offset + numel * elem_size > self.size:
+            raise ValueError(f"Slice out of range: offset={offset}, bytes={numel * elem_size}, size={self.size}")
+        t_u8 = self._base_u8[offset : offset + numel * elem_size]
+        return t_u8.view(dtype).view(*shape)
+
+    def close(self) -> None:
+        if getattr(self, "_mm", None) is None:
+            return
+        if self.pinned and self._cudart is not None:
+            try:
+                self._cudart.cudaHostUnregister(self._ptr)
+            except Exception:
+                pass
+            self.pinned = False
+        if getattr(self, "_base_u8", None) is not None:
+            del self._base_u8
+        try:
+            self._mm.close()
+        finally:
+            self._mm = None
+            if getattr(self, "_fd", None) is not None:
+                self._fd.close()
+                self._fd = None
+
+    def __enter__(self) -> "MmapHostPinnedRegion":
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        self.close()
+
+
+def _is_quantized_tensor(obj: Any) -> bool:
+    return hasattr(obj, "_qdata") and hasattr(obj, "_layout_cls") and hasattr(obj, "_params")
+
+
+def _move_tensor_obj(obj: Any, device: torch.device) -> Any:
+    if _is_quantized_tensor(obj):
+        from comfy_kitchen.tensor.base import QuantizedTensor
+
+        qd = obj._qdata.to(device=device)
+        pcls = type(obj._params)
+        pkw = {}
+        for f in dataclasses.fields(pcls):
+            v = getattr(obj._params, f.name)
+            pkw[f.name] = v.to(device=device) if torch.is_tensor(v) else v
+        return QuantizedTensor(qd, obj._layout_cls, pcls(**pkw))
+    if torch.is_tensor(obj) and obj.device != device:
+        return obj.to(device=device)
+    return obj
+
+
+def _move_module_to_device(mod: torch.nn.Module, device: torch.device) -> None:
+    for sub in mod.modules():
+        for pname, p in list(sub._parameters.items()):
+            if p is None:
+                continue
+            moved = _move_tensor_obj(p.data, device)
+            if moved is not p.data:
+                sub._parameters[pname] = torch.nn.Parameter(moved, requires_grad=False)
+        for bname, b in list(sub._buffers.items()):
+            if b is None:
+                continue
+            moved = _move_tensor_obj(b, device)
+            if moved is not b:
+                sub._buffers[bname] = moved
+
+
+class FixedSlotBlockStreamer:
+    """2-slot fixed-address arena ring-buffer streamer for homogeneous or heterogeneous DiT blocks.
+
+    Packs each streamed block into one contiguous host buffer (pinned on CUDA) and maintains
+    only two reusable device arena buffers sized for the largest block. Pre-carves aligned
+    tensor/QuantizedTensor views into both arenas so runtime H2D overlap executes with a
+    single non-blocking copy and zero dynamic allocator churn.
+    """
+
+    def __init__(
+        self,
+        dm: torch.nn.Module,
+        *,
+        keep_gpu_blocks: int = 24,
+        align_bytes: int = 256,
+        device: str | torch.device | None = None,
+        pin_host: bool = True,
+        pack_workers: int = 4,
+    ) -> None:
+        self.dm = dm
+        self.keep = max(0, int(keep_gpu_blocks))
+        self.align_bytes = int(align_bytes)
+        self.n_blocks = len(dm.blocks)
+        self.device = torch.device(device if device is not None else ("cuda" if torch.cuda.is_available() else "cpu"))
+        self.is_cuda = self.device.type == "cuda"
+        self.pack_workers = max(1, int(pack_workers))
+
+        # 1. Move non-block modules and resident prefix blocks directly to target device
+        for name, child in dm.named_children():
+            if name != "blocks":
+                _move_module_to_device(child, self.device)
+        for pname, p in list(dm._parameters.items()):
+            if p is not None:
+                moved = _move_tensor_obj(p.data, self.device)
+                if moved is not p.data:
+                    dm._parameters[pname] = torch.nn.Parameter(moved, requires_grad=False)
+        for bname, buf in list(dm._buffers.items()):
+            if buf is not None:
+                moved = _move_tensor_obj(buf, self.device)
+                if moved is not buf:
+                    dm._buffers[bname] = moved
+        for i in range(min(self.keep, self.n_blocks)):
+            _move_module_to_device(dm.blocks[i], self.device)
+
+        # 2. Pack each offloaded block [keep:] into one contiguous CPU arena & record tensor specs
+        self.host_packed: dict[int, torch.Tensor] = {}
+        self.block_nbytes: dict[int, int] = {}
+        self.orig_refs: dict[int, list[tuple[torch.nn.Module, bool, str, Any]]] = {}
+        block_specs: dict[int, list[tuple[torch.nn.Module, bool, str, dict[str, Any]]]] = {}
+        max_bytes = 0
+
+        offload_indices = list(range(self.keep, self.n_blocks))
+        if self.pack_workers > 1 and len(offload_indices) > 1:
+            workers = min(self.pack_workers, len(offload_indices))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                packed_results = list(pool.map(lambda idx: self._pack_single_block(idx, dm.blocks[idx]), offload_indices))
+        else:
+            packed_results = [self._pack_single_block(idx, dm.blocks[idx]) for idx in offload_indices]
+
+        for i, packed, blk_bytes, origs, specs in packed_results:
+            if pin_host and self.is_cuda:
+                packed = packed.pin_memory()
+            self.host_packed[i] = packed
+            self.block_nbytes[i] = blk_bytes
+            self.orig_refs[i] = origs
+            block_specs[i] = specs
+            max_bytes = max(max_bytes, blk_bytes)
+
+        # Restore host detached tensors cleanly first
+        self.restore_host_refs()
+
+        # 3. Allocate 2 fixed-address slot arenas & pre-carve zero-copy view bindings for every streamed block
+        self.slot_bytes = max_bytes
+        self.slot_arenas: list[torch.Tensor] = []
+        self.slot_bindings: dict[int, list[list[tuple[torch.nn.Module, bool, str, Any]]]] = {}
+
+        if self.keep < self.n_blocks and max_bytes > 0:
+            self.slot_arenas = [
+                torch.empty(max_bytes, dtype=torch.uint8, device=self.device),
+                torch.empty(max_bytes, dtype=torch.uint8, device=self.device),
+            ]
+            for i in range(self.keep, self.n_blocks):
+                per_slot = []
+                for s in (0, 1):
+                    arena = self.slot_arenas[s]
+                    bindings = []
+                    for sub, is_param, name, sp in block_specs[i]:
+                        if sp["kind"] == "tensor":
+                            off, shape, dtype, nbytes = sp["t"]
+                            v = arena[off : off + nbytes].view(dtype).view(*shape)
+                            obj = torch.nn.Parameter(v, requires_grad=False) if is_param else v
+                        else:
+                            from comfy_kitchen.tensor.base import QuantizedTensor
+
+                            q_off, q_shape, q_dtype, q_nb = sp["q"]
+                            qv = arena[q_off : q_off + q_nb].view(q_dtype).view(*q_shape)
+                            pkw = dict(sp["pstatic"])
+                            for fn, (poff, pshape, pdtype, pnb) in sp["ptensors"]:
+                                pkw[fn] = arena[poff : poff + pnb].view(pdtype).view(*pshape)
+                            pobj = sp["pcls"](**pkw)
+                            qt = QuantizedTensor(qv, sp["layout_cls"], pobj)
+                            if is_param:
+                                obj = torch.nn.Parameter(qt, requires_grad=False)
+                                # Parameter(qt) calls detach(), which clones _params off-arena;
+                                # re-bind _params so arena H2D copies update weights in-place.
+                                obj._params = pobj
+                            else:
+                                obj = qt
+                        bindings.append((sub, is_param, name, obj))
+                    per_slot.append(bindings)
+                self.slot_bindings[i] = per_slot
+
+        if self.is_cuda:
+            self.copy_stream = torch.cuda.Stream(device=self.device)
+            self.ev_h2d_done = [torch.cuda.Event(), torch.cuda.Event()]
+            self.ev_compute_done = [torch.cuda.Event(), torch.cuda.Event()]
+            # Mark slots initially idle on compute stream
+            cur = torch.cuda.current_stream(self.device)
+            for ev in self.ev_compute_done:
+                ev.record(cur)
+        else:
+            self.copy_stream = None
+            self.ev_h2d_done = []
+            self.ev_compute_done = []
+
+        self._orig_run_blocks = getattr(dm, "_run_blocks", None)
+        if self._orig_run_blocks is not None:
+            dm._run_blocks = self._run_blocks_streamed
+
+    def _pack_single_block(
+        self, blk_idx: int, blk: torch.nn.Module
+    ) -> tuple[
+        int,
+        torch.Tensor,
+        int,
+        list[tuple[torch.nn.Module, bool, str, Any]],
+        list[tuple[torch.nn.Module, bool, str, dict[str, Any]]],
+    ]:
+        cursor = 0
+        entries: list[tuple[torch.Tensor, int, int]] = []
+        specs: list[tuple[torch.nn.Module, bool, str, dict[str, Any]]] = []
+        origs: list[tuple[torch.nn.Module, bool, str, Any]] = []
+
+        def add_tensor(t: torch.Tensor) -> tuple[int, tuple[int, ...], torch.dtype, int]:
+            nonlocal cursor
+            tc = t.detach().cpu().contiguous()
+            nbytes = tc.numel() * tc.element_size()
+            off = _align_up(cursor, self.align_bytes)
+            entries.append((tc, off, nbytes))
+            cursor = off + nbytes
+            return off, tuple(tc.shape), tc.dtype, nbytes
+
+        def collect_spec(sub: torch.nn.Module, is_param: bool, name: str, raw_obj: Any, tensor_obj: Any) -> None:
+            origs.append((sub, is_param, name, raw_obj))
+            if _is_quantized_tensor(tensor_obj):
+                q_off, q_shape, q_dtype, q_nb = add_tensor(tensor_obj._qdata)
+                pcls = type(tensor_obj._params)
+                ptensors = []
+                pstatic = {}
+                for f in dataclasses.fields(pcls):
+                    val = getattr(tensor_obj._params, f.name)
+                    if torch.is_tensor(val):
+                        ptensors.append((f.name, add_tensor(val)))
+                    else:
+                        pstatic[f.name] = val
+                specs.append((sub, is_param, name, {
+                    "kind": "qtensor", "q": (q_off, q_shape, q_dtype, q_nb),
+                    "layout_cls": tensor_obj._layout_cls, "pcls": pcls,
+                    "ptensors": ptensors, "pstatic": pstatic,
+                }))
+            else:
+                t_off, t_shape, t_dtype, t_nb = add_tensor(tensor_obj)
+                specs.append((sub, is_param, name, {
+                    "kind": "tensor", "t": (t_off, t_shape, t_dtype, t_nb),
+                }))
+
+        for sub in blk.modules():
+            for pname, p in list(sub._parameters.items()):
+                if p is not None:
+                    collect_spec(sub, True, pname, p, p.data)
+            for bname, b in list(sub._buffers.items()):
+                if b is not None:
+                    collect_spec(sub, False, bname, b, b)
+
+        blk_bytes = _align_up(max(1, cursor), self.align_bytes)
+        packed = torch.empty(blk_bytes, dtype=torch.uint8, device="cpu")
+        for tc, off, nbytes in entries:
+            if nbytes > 0:
+                packed[off : off + nbytes].copy_(tc.view(torch.uint8).reshape(-1))
+        return blk_idx, packed, blk_bytes, origs, specs
+
+    def _fill_slot(self, blk_idx: int, slot: int) -> None:
+        nb = self.block_nbytes[blk_idx]
+        src = self.host_packed[blk_idx]
+        dst = self.slot_arenas[slot][:nb]
+        if self.is_cuda:
+            assert self.copy_stream is not None
+            self.copy_stream.wait_event(self.ev_compute_done[slot])
+            with torch.cuda.stream(self.copy_stream):
+                dst.copy_(src, non_blocking=True)
+            self.ev_h2d_done[slot].record(self.copy_stream)
+        else:
+            dst.copy_(src)
+
+    def _bind_slot(self, blk_idx: int, slot: int) -> None:
+        for sub, is_param, name, obj in self.slot_bindings[blk_idx][slot]:
+            if is_param:
+                sub._parameters[name] = obj
+            else:
+                sub._buffers[name] = obj
+
+    def restore_host_refs(self) -> None:
+        for _, refs in self.orig_refs.items():
+            for sub, is_param, name, orig_obj in refs:
+                if is_param:
+                    sub._parameters[name] = (
+                        orig_obj if isinstance(orig_obj, torch.nn.Parameter)
+                        else torch.nn.Parameter(orig_obj, requires_grad=False)
+                    )
+                else:
+                    sub._buffers[name] = orig_obj
+
+    def step_blocks(self, run_fn) -> None:
+        """Execute run_fn(block_idx, block) over all blocks with 2-slot double-buffered prefetch."""
+        compute_stream = torch.cuda.current_stream(self.device) if self.is_cuda else None
+        if self.keep < self.n_blocks:
+            self._fill_slot(self.keep, self.keep % 2)
+        for i, block in enumerate(self.dm.blocks):
+            if i >= self.keep:
+                slot = i % 2
+                if self.is_cuda and compute_stream is not None:
+                    compute_stream.wait_event(self.ev_h2d_done[slot])
+                if i + 1 < self.n_blocks:
+                    self._fill_slot(i + 1, (i + 1) % 2)
+                self._bind_slot(i, slot)
+                run_fn(i, block)
+                if self.is_cuda and compute_stream is not None:
+                    self.ev_compute_done[slot].record(compute_stream)
+            else:
+                run_fn(i, block)
+        if self.is_cuda and self.keep < self.n_blocks and compute_stream is not None:
+            compute_stream.wait_stream(self.copy_stream)
+            compute_stream.synchronize()
+
+    def _run_blocks_streamed(self, h, t_emb, mod_segments, layout, transformer_options):
+        import comfy.ldm.minimax.model as mm_model
+
+        rope_freqs = mm_model.rope_rotation_table(self.dm.rope_freqs(layout.position_ids, h.device), h.dtype)
+
+        def run_one(i: int, block: torch.nn.Module) -> None:
+            nonlocal h
+            transformer_options["block_index"] = i
+            h = block(h, t_emb, mod_segments, rope_freqs, transformer_options=transformer_options)
+
+        self.step_blocks(run_one)
+        return h
+
+    def close(self) -> None:
+        if getattr(self, "_orig_run_blocks", None) is not None and getattr(self, "dm", None) is not None:
+            self.dm._run_blocks = self._orig_run_blocks
+            self._orig_run_blocks = None
+        if getattr(self, "is_cuda", False) and self.keep < getattr(self, "n_blocks", 0):
+            try:
+                torch.cuda.current_stream(self.device).synchronize()
+            except Exception:
+                pass
+        self.restore_host_refs()
+        self.slot_bindings.clear()
+        self.slot_arenas.clear()
+        self.host_packed.clear()
+        self.block_nbytes.clear()
+
+    def __enter__(self) -> "FixedSlotBlockStreamer":
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()

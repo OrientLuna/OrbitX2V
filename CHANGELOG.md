@@ -2,6 +2,26 @@
 
 All notable changes to **OrbitX2V (`orbit-x2v`)** are documented in this file.
 
+## [0.4.0] - 2026-12-04
+
+### Added
+- **Dense `MiniMini-H3` Engine (`orbit_x2v/dense/`, `orbit-x2v dense`)**:
+  - `load_pruned_diffusion_model()` & `SVDQuantBypassLinear` (`orbit_x2v/dense/loader.py`) supporting heterogeneous block FFN widths, mixed W3A8/W4A8 layers, and rank-32 SVDQuant bypasses.
+  - `load_safetensors_parallel()` (`orbit_x2v/dense/parallel_loader.py`): multi-threaded `mmap` checkpoint loader (`~9.0 GiB/s`, bit-exact).
+  - `FixedSlotBlockStreamer`, `MmapHostPinnedRegion`, & `SequenceChunkedMLP` (`orbit_x2v/dense/streaming.py`): 2-slot fixed-address async H2D double-buffered block streamer (`rel_l2 = 0.0`, fitting 33B Ref2VA down to `9.02 GiB` / `4.89 GiB` and Regen2K 1080p/2K in `12.92–14.06 GiB`).
+  - Headless 3-stage `MiniMaxH3Runner`, `scripts/verify_16g.py`, and presets `minimini_h3_{fl2va,ref2va,regen2k}_svdq_16g.json` + `dense_h3_ref2va_{16g,12g,8g}.json`.
+- **Unified Memory (`uma_resident`) Support (`orbit_x2v/uma.py`, `orbit_x2v/hardware.py`)**:
+  - Torch-optional UMA hardware detection + `resolve_runtime_policy()` + `auto_tune_plan(..., uma_resident=...)`.
+  - Verified on DGX Spark GB10 (`pin_memory=False` `6.842 s → 1.197 s` / `5.716×`, `-12.407 GiB` RSS; zero-swap `LingBot-30B`; DiT Step-Cache `1.517–1.779×`; untiled 2K Regen2K Hanzi).
+  - Dedicated presets `uma_spark_h3_nvfp4_resident.json`, `uma_spark_moe_zero_swap_cache.json`, and `uma_spark_disagg_hub.json`.
+- **Parallel, Disaggregated RPC & Backend Primitives (`orbit_x2v/parallel/`, `orbit_x2v/backends/`)**:
+  - `SharedWeightInferencePool`, `StageRPCServer`/`StageRPCClient` (HTTP + safetensors wire RPC verified on Spark loopback `K=1/2/4`), `UlyssesSP` primitives, `ExecutionBackend` (`ComfyKitchenBackend`), `orbit-x2v topology`, `DraftGuidedRouterHint`, and experimental `Wan22DualExpertAdapter` (`configs/wan22_a14b_*.json`).
+
+### Changed
+- Consolidated package exports in `orbit_x2v/__init__.py` via PEP 562 lazy loading so CLI inspection works cleanly without eager `torch` import.
+- Removed redundant bundled ComfyUI folders (`comfyui_node/`, `comfyui_orbitx2v/`) in favor of the canonical [`OrientLuna/ComfyUI-OrbitX2V`](https://github.com/OrientLuna/ComfyUI-OrbitX2V) repository (`v0.4.0`).
+- Unified hardware benchmarks and repository documentation under `docs/HARDWARE_MATRIX.md` and `docs/ARCHITECTURE.md` (replacing `docs/DENSE_AND_SPARSE_OVERVIEW.md`).
+
 ## [0.3.0] - 2026-12-01
 
 ### Added

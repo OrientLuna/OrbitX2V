@@ -1,4 +1,4 @@
-"""CLI entrypoint for OrbitX2V."""
+"""Unified CLI entrypoint for OrbitX2V (Dense MiniMini-H3, LingBot-30B, MAGI-2-114B, and UMA)."""
 
 from __future__ import annotations
 
@@ -9,19 +9,33 @@ import argparse
 import json
 import sys
 import time
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-import numpy as np
+
+def _find_configs_dir() -> Path | None:
+    repo_cfg = Path(__file__).resolve().parent.parent / "configs"
+    if repo_cfg.exists():
+        return repo_cfg
+    share_cfg = Path(sys.prefix) / "share/orbit-x2v/configs"
+    if share_cfg.exists():
+        return share_cfg
+    return None
 
 
 def _load_preset(preset_path: str | None) -> dict[str, Any]:
     if not preset_path:
         return {}
     p = Path(preset_path)
-    if not p.exists():
-        raise FileNotFoundError(f"Preset config not found: {p}")
-    return json.loads(p.read_text(encoding="utf-8"))
+    if p.exists():
+        return json.loads(p.read_text(encoding="utf-8"))
+    cfg_dir = _find_configs_dir()
+    if cfg_dir is not None:
+        alt = cfg_dir.parent / p if p.parts[:1] == ("configs",) else cfg_dir / p.name
+        if alt.exists():
+            return json.loads(alt.read_text(encoding="utf-8"))
+    raise FileNotFoundError(f"Preset config not found: {p}")
 
 
 def _resolve_model_root(model_ref: str) -> Path:
@@ -39,29 +53,140 @@ def _resolve_model_root(model_ref: str) -> Path:
 
 
 def _cmd_info(_args: argparse.Namespace) -> None:
-    repo_root = Path(__file__).resolve().parent.parent
-    cfg_dir = repo_root / "configs"
-    presets = sorted(p.name for p in cfg_dir.glob("*.json")) if cfg_dir.exists() else []
+    from . import __version__
+
+    cfg_dir = _find_configs_dir()
+    all_presets = sorted(p.name for p in cfg_dir.glob("*.json")) if cfg_dir is not None else []
+    experimental: list[str] = []
+    presets: list[str] = []
+    for name in all_presets:
+        if name.startswith("wan22_"):
+            experimental.append(name)
+        else:
+            presets.append(name)
+
     payload: dict[str, Any] = {
         "package": "orbit-x2v",
-        "version": "0.3.0",
+        "version": __version__,
         "presets": presets,
+        "experimental_presets": experimental,
     }
     try:
-        from .hardware import detect_hardware
+        from .uma import detect_unified_memory, resolve_runtime_policy
 
-        payload["gpu_hardware"] = detect_hardware(0, measure_pcie=False).to_dict()
+        _, uma_info = detect_unified_memory(0)
+        payload["uma_detection"] = uma_info
+        payload["resolved_policy"] = resolve_runtime_policy(0).to_dict()
+        if uma_info.get("cuda_available"):
+            from .hardware import detect_hardware
+
+            payload["gpu_hardware"] = detect_hardware(0, measure_pcie=False).to_dict()
+        else:
+            payload["gpu_hardware"] = uma_info.get("reason", "CUDA unavailable")
     except Exception as exc:
         payload["gpu_hardware"] = f"unavailable: {exc}"
     print(json.dumps(payload, indent=2))
 
 
+def _cmd_topology(args: argparse.Namespace) -> None:
+    from .backends import recommend_topology
+    from .parallel import estimate_sp_comm_overhead_ms
+
+    topo = recommend_topology(args.profile, workload=args.workload)
+    bw_gbps = 900.0 if "nvlink" in topo.interconnect.lower() and "c2c" not in topo.interconnect.lower() else (
+        273.0 if "273" in topo.interconnect else 64.0
+    )
+    sp_est = estimate_sp_comm_overhead_ms(
+        seq_len=int(args.sp_seq_len),
+        hidden_dim=int(args.hidden_dim),
+        sp_degree=topo.sp_degree,
+        num_blocks=int(args.num_blocks),
+        interconnect_gbps=bw_gbps,
+    )
+    print(json.dumps({"topology": asdict(topo), "sp_comm_estimate": sp_est}, indent=2))
+
+
+def _cmd_dense(args: argparse.Namespace) -> None:
+    from .dense.runner import DEFAULT_COMFYUI_ROOT, DEFAULT_MODELS_DIR, MiniMaxH3Runner
+
+    cfg = _load_preset(args.preset)
+    prompt_val = args.prompt
+    if args.prompt_file:
+        raw = json.loads(Path(args.prompt_file).read_text(encoding="utf-8"))
+        prompt_val = str(raw.get("caption", raw.get("prompt", raw)))
+    if not prompt_val:
+        raise ValueError("Pass --prompt or --prompt-file for dense generation.")
+
+    models_dir = str(args.models_dir or cfg.get("models_dir") or DEFAULT_MODELS_DIR)
+    unet_path = args.unet or cfg.get("unet_path")
+    if not unet_path:
+        raise ValueError("Missing --unet or preset unet_path.")
+    unet_cand = Path(unet_path)
+    if not unet_cand.is_absolute():
+        if unet_cand.exists():
+            unet_path = str(unet_cand.resolve())
+        else:
+            for rel_cand in (
+                Path(models_dir) / unet_cand,
+                Path(models_dir) / "diffusion_models" / unet_cand.name,
+                Path(models_dir) / "diffusion_models_pruned" / unet_cand.name,
+            ):
+                if rel_cand.exists():
+                    unet_path = str(rel_cand.resolve())
+                    break
+
+    raw_keep = args.keep_gpu_blocks if args.keep_gpu_blocks is not None else cfg.get("keep_gpu_blocks")
+    if isinstance(raw_keep, str) and raw_keep.strip().lstrip("+-").isdigit():
+        keep_gpu_blocks: int | str | None = int(raw_keep.strip())
+    else:
+        keep_gpu_blocks = raw_keep
+
+    runner = MiniMaxH3Runner(
+        comfyui_root=args.comfyui_root or cfg.get("comfyui_root") or str(DEFAULT_COMFYUI_ROOT),
+        models_dir=models_dir,
+        vram_budget_gb=float(args.vram_budget_gb if args.vram_budget_gb is not None else cfg.get("vram_budget_gb", 16.0)),
+    )
+    res = runner.generate(
+        unet_path=unet_path,
+        prompt=prompt_val,
+        output_mp4=args.output,
+        first_frame=args.first_frame,
+        last_frame=args.last_frame,
+        width=int(args.width if args.width is not None else cfg.get("width", 1024)),
+        height=int(args.height if args.height is not None else cfg.get("height", 576)),
+        length=int(args.length if args.length is not None else cfg.get("length", 124)),
+        steps=int(args.steps if args.steps is not None else cfg.get("steps", 20)),
+        sampler_name=str(args.sampler or cfg.get("sampler", "euler")),
+        scheduler_name=str(args.scheduler or cfg.get("scheduler", "simple")),
+        seed=int(args.seed if args.seed is not None else cfg.get("seed", 9202)),
+        clip_name=str(args.clip_name or cfg.get("clip_name", "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors")),
+        video_vae_name=str(args.video_vae or cfg.get("video_vae_name", "minimax_h3_video_vae_fp16.safetensors")),
+        audio_vae_name=str(args.audio_vae or cfg.get("audio_vae_name", "minimax_h3_audio_vae_fp32.safetensors")),
+        pruned_loader=bool(not args.no_pruned_loader and cfg.get("pruned_loader", True)),
+        keep_gpu_blocks=keep_gpu_blocks,
+        mlp_chunk_size=(
+            int(args.mlp_chunk_size)
+            if args.mlp_chunk_size is not None
+            else (int(cfg["mlp_chunk_size"]) if cfg.get("mlp_chunk_size") is not None else None)
+        ),
+        runtime_paradigm=cfg.get("runtime_paradigm"),
+    )
+    print(json.dumps(asdict(res), indent=2))
+
+
 def _cmd_run(args: argparse.Namespace) -> None:
+    cfg = _load_preset(args.preset)
+    if cfg.get("adapter") == "wan22":
+        raise NotImplementedError(
+            "Wan2.2-A14B dual-expert handoff is currently exposed via the Python API "
+            "(orbit_x2v.adapters.Wan22DualExpertAdapter) and is not yet wired to `orbit-x2v run`."
+        )
+
+    import numpy as np
     import torch
 
     os.environ.setdefault("LINGBOT_MOE_REORDER_BACKEND", "triton_pack")
     os.environ.setdefault("LINGBOT_MOE_RESTORE_BACKEND", "triton")
-    cfg = _load_preset(args.preset)
 
     model_ref = args.model_root or cfg.get("model_root") or "WaveCut/LingBot-Video-MoE-30B-A3B-SDNQ-uint4-static"
     model_root = _resolve_model_root(str(model_ref))
@@ -238,13 +363,42 @@ def _cmd_magi2_plan(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(prog="orbit-x2v", description="OrbitX2V Expert-Tiered Streaming CLI (<12G / <16G)")
+    parser = argparse.ArgumentParser(
+        prog="orbit-x2v",
+        description="OrbitX2V Unified Engine CLI (Dense MiniMini-H3, LingBot-30B, MAGI-2-114B, and UMA)",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_info = sub.add_parser("info", help="Show presets and local GPU telemetry")
+    p_info = sub.add_parser("info", help="Show presets, UMA detection, and local GPU telemetry")
     p_info.set_defaults(func=_cmd_info)
 
-    p_run = sub.add_parser("run", help="Run OrbitX2V inference")
+    p_dense = sub.add_parser("dense", help="Run Pruned+SVDQuant Dense MiniMax-H3 / MiniMini-H3 inference (<16G or UMA)")
+    p_dense.add_argument("--preset", default=None)
+    p_dense.add_argument("--unet", default=None)
+    p_dense.add_argument("--comfyui-root", default=None)
+    p_dense.add_argument("--models-dir", default=None)
+    p_dense.add_argument("--vram-budget-gb", type=float, default=None)
+    p_dense.add_argument("--prompt", default=None)
+    p_dense.add_argument("--prompt-file", default=None)
+    p_dense.add_argument("--first-frame", default=None)
+    p_dense.add_argument("--last-frame", default=None)
+    p_dense.add_argument("--width", type=int, default=None)
+    p_dense.add_argument("--height", type=int, default=None)
+    p_dense.add_argument("--length", type=int, default=None)
+    p_dense.add_argument("--steps", type=int, default=None)
+    p_dense.add_argument("--sampler", default=None)
+    p_dense.add_argument("--scheduler", default=None)
+    p_dense.add_argument("--seed", type=int, default=None)
+    p_dense.add_argument("--clip-name", default=None)
+    p_dense.add_argument("--video-vae", default=None)
+    p_dense.add_argument("--audio-vae", default=None)
+    p_dense.add_argument("--no-pruned-loader", action="store_true")
+    p_dense.add_argument("--keep-gpu-blocks", type=str, default=None)
+    p_dense.add_argument("--mlp-chunk-size", type=int, default=None)
+    p_dense.add_argument("--output", required=True)
+    p_dense.set_defaults(func=_cmd_dense)
+
+    p_run = sub.add_parser("run", help="Run OrbitX2V Tiered-Streaming MoE inference (<12G / <16G)")
     p_run.add_argument("--preset", default=None)
     p_run.add_argument("--model-root", default=None)
     p_run.add_argument("--prompt", default=None)
@@ -277,6 +431,18 @@ def main() -> None:
     p_m2.add_argument("--split-layer", type=int, default=22)
     p_m2.add_argument("--activation-reserve-gb", type=float, default=12.0)
     p_m2.set_defaults(func=_cmd_magi2_plan)
+
+    p_topo = sub.add_parser("topology", help="Recommend cluster/GPU parallel & concurrency topology (OrbitX2V v0.4.0)")
+    p_topo.add_argument(
+        "--profile",
+        required=True,
+        help="Hardware profile (e.g. rtx5090_32g_pcie, pro6000_96g_pcie, h100_nvlink, dgx_spark_unified)",
+    )
+    p_topo.add_argument("--workload", default="h3_576p", choices=("h3_576p", "h3_1080p", "h3_2k"))
+    p_topo.add_argument("--sp-seq-len", type=int, default=133000)
+    p_topo.add_argument("--hidden-dim", type=int, default=5376)
+    p_topo.add_argument("--num-blocks", type=int, default=50)
+    p_topo.set_defaults(func=_cmd_topology)
 
     args = parser.parse_args()
     args.func(args)

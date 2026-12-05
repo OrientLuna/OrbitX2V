@@ -1,0 +1,20 @@
+{
+  "route": "moe",
+  "adapter": "wan22",
+  "experimental": true,
+  "name": "wan22_a14b_12g",
+  "description": "Wan2.2-A14B dual-expert T2V preset (<12 GiB via 2-slot FixedSlotBlockStreamer)",
+  "boundary_ratio": 0.875,
+  "num_train_timesteps": 1000,
+  "vram_budget_gb": 12.0,
+  "keep_gpu_blocks": 16,
+  "mlp_chunk_size": 16384,
+  "pack_workers": 4,
+  "prefetch_lead_steps": 1,
+  "width": 832,
+  "height": 480,
+  "num_frames": 81,
+  "steps": 40,
+  "guidance_scale": 4.0,
+  "shift": 5.0
+}

@@ -1,0 +1,49 @@
+# OrbitX2V `v0.4.0` 演示素材与校验归档
+
+[English](DEMO_ARCHIVE.md) | **简体中文**
+
+本归档中的全部对比视频（`assets/demos/`）与关键帧预览图（`assets/grids/`）均在消费级显卡（`RTX 5060 Ti 16GB`、RTX 4090 `<16G` 预算）与工作站（`RTX 4090 48GB`）实机生成并经逐帧与音频人工检查。
+
+---
+
+## 1. 演示视频（`assets/demos/`，共 9 条）
+
+### A. `MiniMini-H3 v1.0` 稠密音视频系列（`FL2VA` / `Ref2VA` / `Regen2K`）
+
+| 文件 | 分辨率 / 规格 | 帧数与音频 | 体积 | 实测配置与看点 |
+| :--- | :---: | :---: | :---: | :--- |
+| [`minimini_h3_fl2va_blacksmith_compare.mp4`](../assets/demos/minimini_h3_fl2va_blacksmith_compare.mp4) | 并排对比（基准 `1024×576`） | `124f` + `32 kHz` AAC | `2.4 MiB` | **原版 INT8 vs `MiniMini-H3-FL2VA v1.0`**：全块常驻 `12.12 GiB` 显存，动作比 `1.099×`，`21.38 dB` PSNR，打铁锤击与火星飞溅完整保留 |
+| [`minimini_h3_ref2va_speech_compare.mp4`](../assets/demos/minimini_h3_ref2va_speech_compare.mp4) | 并排对比（基准 `1024×576`） | `124f` + `32 kHz` AAC | `1.4 MiB` | **原版 INT8 vs `MiniMini-H3-Ref2VA v1.0`**：`11.52 GiB` 常驻运行 33B 多图参考，英文对话清晰且口型匹配 |
+| [`minimini_h3_regen2k_hanzi_compare.mp4`](../assets/demos/minimini_h3_regen2k_hanzi_compare.mp4) | 三路 `1080p` 对比 | `124f` / `3 步` | `3.8 MiB` | **Regen2K 调度对比**：`creative t=0.909` vs `balanced t=0.500` vs `text_preserve t=0.300`，清晰保留 `居酒屋 / ラーメン / RAMEN` |
+
+### B. `LingBot-Video-MoE-30B-A3B`（`832×480 @ 24fps`）
+
+| 文件 | 分辨率 / 帧率 | 帧数 / 时长 | 体积 | 实测配置与看点 |
+| :--- | :---: | :---: | :---: | :--- |
+| [`lingbot_5060ti_16g_3shot_lighthouse.mp4`](../assets/demos/lingbot_5060ti_16g_3shot_lighthouse.mp4) | `832×480 @ 24fps` | `219f` / `9.125s` | `2.59 MiB` | 物理 `RTX 5060 Ti 16GB` 连续 3 镜头（熄灯 → 菲涅尔点亮 → 扫描海面）；`14,038 MiB` NVML，均摊 `553.98 s`/镜头 |
+| [`arctic_73f_3way_vs_orig.mp4`](../assets/demos/arctic_73f_3way_vs_orig.mp4) | `1664×540 @ 24fps` | `73f` / `3.04s` | `1.23 MiB` | 全显存原版 vs `16G` 无损 vs `StepCache 16G` 三路对比 |
+| [`lanterns_73f_vs_orig.mp4`](../assets/demos/lanterns_73f_vs_orig.mp4) | `1664×540 @ 24fps` | `73f` / `3.04s` | `3.02 MiB` | 高动态花灯密集运动对比 |
+| [`arctic_25f_12g_vs_orig.mp4`](../assets/demos/arctic_25f_12g_vs_orig.mp4) | `1664×540 @ 24fps` | `25f` / `1.04s` | `0.58 MiB` | `<12 GiB` 消费级显存预算对比（`10,230 MiB` NVML，`SSIM 0.9682`） |
+
+### C. `MAGI-2-preview-114B NVFP4`（`896×512 @ 12.5fps` 音画一体，`RTX 4090 48GB`）
+
+| 文件 | 分辨率 / 帧率 | 帧数与音频 | 体积 | 实测配置与看点 |
+| :--- | :---: | :---: | :---: | :--- |
+| [`magi2_540p_single48g_3way_compare.mp4`](../assets/demos/magi2_540p_single48g_3way_compare.mp4) | `1920×366 @ 12.5fps` | `125f` + `AAC` | `1.90 MiB` | **单卡 48G 三路对比**：`s1` 无损（`55.4s/step`）vs `s2` StepCache（`29.8s/step`，`24.84 dB`）vs `s4` 裁剪 60%（`29.9s/step`，`13.0G` RAM） |
+| [`magi2_540p_dual48g_pp2_stepcache_50s.mp4`](../assets/demos/magi2_540p_dual48g_pp2_stepcache_50s.mp4) | `896×512 @ 12.5fps` | `125f` + `AAC` | `7.68 MiB` | 双卡 `PP=2` + 重叠 CFG（`50` 步 `23.01 s/step`，`2.41×` 提速） |
+
+> 注：为控制 Git 仓库体积，单条未拼接成片的原始独立 MP4 分别存放在对应 HuggingFace / ModelScope 模型仓与 `v0.4.0` GitHub Release 附件中。
+
+---
+
+## 2. 关键帧预览网格图（`assets/grids/`，共 9 张）
+
+- **`MiniMini-H3 v1.0`**：
+  - [`minimini_h3_fl2va_blacksmith_strip.jpg`](../assets/grids/minimini_h3_fl2va_blacksmith_strip.jpg)（`368 KB`）— 打铁场景（`FL2VA v1.0` vs 原版 INT8）
+  - [`minimini_h3_ref2va_speech_strip.jpg`](../assets/grids/minimini_h3_ref2va_speech_strip.jpg)（`205 KB`）— 多图人声参考对比（`Ref2VA v1.0` vs 原版 INT8）
+  - [`minimini_h3_regen2k_hanzi_strip.jpg`](../assets/grids/minimini_h3_regen2k_hanzi_strip.jpg)（`813 KB`）— 2× 放大中日英招牌对比（`creative` vs `balanced` vs `text_preserve`）
+- **`LingBot-30B`**：
+  - [`lingbot_5060ti_16g_3shot_storyboard.jpg`](../assets/grids/lingbot_5060ti_16g_3shot_storyboard.jpg)（`159 KB`）
+  - [`arctic_73f_lossless_16g_vs_orig.png`](../assets/grids/arctic_73f_lossless_16g_vs_orig.png) · [`lanterns_73f_fastcache_16g_vs_orig.png`](../assets/grids/lanterns_73f_fastcache_16g_vs_orig.png) · [`arctic_25f_lossless_12g_vs_orig.png`](../assets/grids/arctic_25f_lossless_12g_vs_orig.png)
+- **`MAGI-2-114B`**：
+  - [`magi2_540p_single48g_stepcache_30s.jpg`](../assets/grids/magi2_540p_single48g_stepcache_30s.jpg) · [`magi2_540p_dual48g_pp2_stepcache_50s.jpg`](../assets/grids/magi2_540p_dual48g_pp2_stepcache_50s.jpg)

@@ -286,16 +286,30 @@ def auto_tune_plan(
     precision_mode: str = "fast",
     attn_backend: str = "auto",
     est_block_compute_s: float | None = None,
+    uma_resident: bool | None = None,
 ) -> TierPlan:
     """Compute Strata-style VRAM/Pinned-RAM/Disk slot allocations and kernel strategy inside budget."""
+    from .uma import classify_uma_hardware
+
     total_experts = num_layers * experts_per_layer
+    if uma_resident is None:
+        is_uma, _ = classify_uma_hardware(
+            gpu_name=hw.gpu_name,
+            is_integrated=False,
+            gpu_total_bytes=int(hw.gpu_total_mb * (1024.0**2)),
+            host_total_bytes=int(hw.host_total_mb * (1024.0**2)),
+        )
+    else:
+        is_uma = bool(uma_resident)
+
     requested_mb = float(vram_budget_gb) * 1024.0
     effective_budget_mb = min(
         max(0.0, requested_mb - cuda_context_reserve_mb),
         hw.gpu_total_mb * 0.94,
     )
 
-    ring_staging_mb = ring_layers * experts_per_layer * expert_size_mb
+    eff_ring_layers = 0 if is_uma else ring_layers
+    ring_staging_mb = eff_ring_layers * experts_per_layer * expert_size_mb
     act_ws_mb = estimate_activation_workspace_mb(
         num_tokens=num_tokens,
         hidden_size=hidden_size,
@@ -315,17 +329,22 @@ def auto_tune_plan(
     if hw.host_cgroup_available_mb is not None:
         effective_host_avail_mb = min(effective_host_avail_mb, hw.host_cgroup_available_mb)
 
-    remaining_experts = max(0, total_experts - gpu_cache_slots)
-    usable_host_mb = max(0.0, effective_host_avail_mb - pinned_ram_reserve_mb)
-    max_pinned_slots = int(usable_host_mb // expert_size_mb)
-    pinned_ram_slots = min(remaining_experts, max_pinned_slots)
-    disk_cold_slots = max(0, remaining_experts - pinned_ram_slots)
+    if is_uma:
+        remaining_experts = 0
+        pinned_ram_slots = 0
+        disk_cold_slots = 0
+    else:
+        remaining_experts = max(0, total_experts - gpu_cache_slots)
+        usable_host_mb = max(0.0, effective_host_avail_mb - pinned_ram_reserve_mb)
+        max_pinned_slots = int(usable_host_mb // expert_size_mb)
+        pinned_ram_slots = min(remaining_experts, max_pinned_slots)
+        disk_cold_slots = max(0, remaining_experts - pinned_ram_slots)
 
     resolved_attn = _resolve_attn_backend(hw, precision_mode=precision_mode, attn_backend=attn_backend)
 
     rho_dma: float | None = None
     use_strata_hot = False
-    if hw.h2d_pinned_gbps is not None and hw.h2d_pinned_gbps > 0.0:
+    if not is_uma and hw.h2d_pinned_gbps is not None and hw.h2d_pinned_gbps > 0.0:
         cold_per_layer = remaining_experts / max(1, num_layers)
         t_cold_dma_s = (cold_per_layer * expert_size_mb / 1024.0) / hw.h2d_pinned_gbps
         block_s = est_block_compute_s if est_block_compute_s is not None else max(0.05, num_tokens / 120000.0)
@@ -334,7 +353,7 @@ def auto_tune_plan(
 
     cold_total_mb = remaining_experts * expert_size_mb
     use_exact_page_pinning = bool(
-        effective_host_avail_mb > 0.0 and cold_total_mb > 0.65 * effective_host_avail_mb
+        not is_uma and effective_host_avail_mb > 0.0 and cold_total_mb > 0.65 * effective_host_avail_mb
     )
 
     return TierPlan(
@@ -350,7 +369,7 @@ def auto_tune_plan(
         gpu_cache_slots=gpu_cache_slots,
         pinned_ram_slots=pinned_ram_slots,
         disk_cold_slots=disk_cold_slots,
-        ring_layers=ring_layers,
+        ring_layers=eff_ring_layers,
         dequant_chunk_experts=dequant_chunk_experts,
         enable_tier3_disk=disk_cold_slots > 0,
         scalar_temb6=bool(scalar_temb6),

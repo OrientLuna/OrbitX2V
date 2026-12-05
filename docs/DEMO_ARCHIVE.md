@@ -1,12 +1,22 @@
-# OrbitX2V `v0.3.0` Demo Showcase & Verification Archive
+# OrbitX2V `v0.4.0` Demo Showcase & Verification Archive
 
-All archived demo videos (`assets/demos/`) and keyframe contact-sheet grids (`assets/grids/`) below were generated on verified consumer (`RTX 5060 Ti 16GB`) and workstation (`RTX 4090 48GB`) hardware and inspected frame-by-frame for visual integrity.
+**English** | [简体中文](DEMO_ARCHIVE_zh.md)
+
+All archived demo videos (`assets/demos/`) and keyframe contact-sheet grids (`assets/grids/`) below were generated on verified consumer (`RTX 5060 Ti 16GB`, RTX 4090 `<16G` budget) and workstation (`RTX 4090 48GB`) hardware and inspected frame-by-frame for visual and audio integrity.
 
 ---
 
-## 1. Demo Videos (`assets/demos/`, 6 core clips)
+## 1. Demo Videos (`assets/demos/`, 9 core clips)
 
-### A. LingBot-Video-MoE-30B-A3B (`832×480 @ 24fps`)
+### A. `MiniMini-H3 v1.0` Dense Audio-Video (`FL2VA` / `Ref2VA` / `Regen2K`)
+
+| File | Resolution / FPS | Frames / Audio | Size | Config & Verified Highlight |
+| :--- | :---: | :---: | :---: | :--- |
+| [`minimini_h3_fl2va_blacksmith_compare.mp4`](../assets/demos/minimini_h3_fl2va_blacksmith_compare.mp4) | Side-by-side (`1024×576` base) | `124f` + `32 kHz` AAC | `2.4 MiB` | **Official INT8 vs `MiniMini-H3-FL2VA v1.0`**: `12.12 GiB` full-block resident VRAM, `1.099×` motion ratio, `21.38 dB` PSNR with intact anvil sparks |
+| [`minimini_h3_ref2va_speech_compare.mp4`](../assets/demos/minimini_h3_ref2va_speech_compare.mp4) | Side-by-side (`1024×576` base) | `124f` + `32 kHz` AAC | `1.4 MiB` | **Official INT8 vs `MiniMini-H3-Ref2VA v1.0`**: `11.52 GiB` resident 33B multimodal reference with clear spoken English & matching lip sync |
+| [`minimini_h3_regen2k_hanzi_compare.mp4`](../assets/demos/minimini_h3_regen2k_hanzi_compare.mp4) | 3-way `1080p` comparison | `124f` / `3 steps` | `3.8 MiB` | **Regen2K Signage Schedule Comparison**: `creative t=0.909` vs `balanced t=0.500` vs `text_preserve t=0.300` preserving `居酒屋 / ラーメン / RAMEN` |
+
+### B. LingBot-Video-MoE-30B-A3B (`832×480 @ 24fps`)
 
 | File | Resolution / FPS | Frames / Duration | Size | Config & Verified Highlight |
 | :--- | :---: | :---: | :---: | :--- |
@@ -15,19 +25,23 @@ All archived demo videos (`assets/demos/`) and keyframe contact-sheet grids (`as
 | [`lanterns_73f_vs_orig.mp4`](../assets/demos/lanterns_73f_vs_orig.mp4) | `1664×540 @ 24fps` | `73f` / `3.04s` | `3.02 MiB` | Legacy `v0.2.0` side-by-side dense/fast-motion lantern scene (`167.9s`, `14,592 MiB` NVML) |
 | [`arctic_25f_12g_vs_orig.mp4`](../assets/demos/arctic_25f_12g_vs_orig.mp4) | `1664×540 @ 24fps` | `25f` / `1.04s` | `0.58 MiB` | Legacy `v0.2.0` `<12 GiB` consumer budget (`10,230 MiB` NVML peak, `SSIM 0.9682`) |
 
-### B. MAGI-2-preview-114B NVFP4 (`896×512 @ 12.5fps` Audio+Video, `RTX 4090 48GB`)
+### C. MAGI-2-preview-114B NVFP4 (`896×512 @ 12.5fps` Audio+Video, `RTX 4090 48GB`)
 
 | File | Resolution / FPS | Frames / Duration | Audio | Size | Config & Verified Highlight |
 | :--- | :---: | :---: | :---: | :---: | :--- |
 | [`magi2_540p_single48g_3way_compare.mp4`](../assets/demos/magi2_540p_single48g_3way_compare.mp4) | `1920×366 @ 12.5fps` | `125f` / `10.00s` | `AAC` | `1.90 MiB` | **3-Way Single-GPU 48G Comparison**: `s1` Lossless (`55.4s/step`, `33.8G` RAM) vs `s2` StepCache (`29.8s/step`, `24.84 dB` PSNR) vs `s4` Pruned-60% + StepCache (`29.9s/step`, **`13.0G` RAM `-65%`**) |
 | [`magi2_540p_dual48g_pp2_stepcache_50s.mp4`](../assets/demos/magi2_540p_dual48g_pp2_stepcache_50s.mp4) | `896×512 @ 12.5fps` | `125f` / `10.00s` | `AAC` | `7.68 MiB` | Dual-GPU `PP=2` + Overlapped CFG (`50` steps at **`23.01 s/step`**, **`2.41×` speedup**, `audio_rms=0.000921`) |
 
-> Note: To keep the Git repository lean (`~12 MiB` new assets for `v0.3.0`), individual standalone single-GPU MP4s (`s1` / `s2` / `s3` / `s4` / `lingbot_5060ti_16g_arctic_73f`) are consolidated into `magi2_540p_single48g_3way_compare.mp4` inside Git, while full standalone MP4 files can be uploaded as **GitHub Release assets** on the `v0.3.0` tag.
+> Note: To keep the Git repository lean, individual uncombined single-GPU MP4s (`s1` / `s2` / `s3` / `s4` / `lingbot_5060ti_16g_arctic_73f` / uncropped single `MiniMini-H3` clips) are summarized via comparison videos inside Git (`assets/demos/`), while standalone clips are hosted in the HuggingFace model repos and GitHub Release assets for `v0.4.0`.
 
 ---
 
-## 2. Keyframe Contact Sheets (`assets/grids/`, 6 sheets)
+## 2. Keyframe Contact Sheets (`assets/grids/`, 9 sheets)
 
+- **`MiniMini-H3 v1.0`**:
+  - [`minimini_h3_fl2va_blacksmith_strip.jpg`](../assets/grids/minimini_h3_fl2va_blacksmith_strip.jpg) (`368 KB`) — Blacksmith forge comparison (`FL2VA v1.0` vs Official INT8)
+  - [`minimini_h3_ref2va_speech_strip.jpg`](../assets/grids/minimini_h3_ref2va_speech_strip.jpg) (`205 KB`) — Multi-image dialogue comparison (`Ref2VA v1.0` vs Official INT8)
+  - [`minimini_h3_regen2k_hanzi_strip.jpg`](../assets/grids/minimini_h3_regen2k_hanzi_strip.jpg) (`813 KB`) — 2× zoomed CJK/English signage crop (`creative` vs `balanced` vs `text_preserve`)
 - **LingBot-30B**:
   - [`lingbot_5060ti_16g_3shot_storyboard.jpg`](../assets/grids/lingbot_5060ti_16g_3shot_storyboard.jpg) (`159 KB`) — 3-shot Lighthouse storyboards on real `RTX 5060 Ti 16GB`
   - [`arctic_73f_lossless_16g_vs_orig.png`](../assets/grids/arctic_73f_lossless_16g_vs_orig.png) (`882 KB`) · [`lanterns_73f_fastcache_16g_vs_orig.png`](../assets/grids/lanterns_73f_fastcache_16g_vs_orig.png) (`1.7 MiB`) · [`arctic_25f_lossless_12g_vs_orig.png`](../assets/grids/arctic_25f_lossless_12g_vs_orig.png) (`1.1 MiB`)

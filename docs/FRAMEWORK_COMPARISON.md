@@ -1,6 +1,6 @@
-# Head-to-Head Framework Comparison (`OrbitX2V v0.3.0` vs. `mmgp` & `LightX2V`)
+# Head-to-Head Framework Comparison (`LingBot-30B` Controlled Benchmark)
 
-This report documents controlled apples-to-apples benchmarks on **`LingBot-Video-MoE-30B-A3B` (`SDNQ UINT4`, `48 × 128 = 6,144` experts)** comparing **OrbitX2V `v0.3.0`** against **`deepbeepmeep/mmgp` (`3.8.2`)** and **`ModelTC/LightX2V`** (`WeightAsyncStreamManager` + `ContiguousBlockTransfer`).
+This archived benchmark report documents controlled apples-to-apples comparisons on **`LingBot-Video-MoE-30B-A3B` (`SDNQ UINT4`, `48 × 128 = 6,144` experts)** comparing **OrbitX2V** (first introduced in `v0.3.0`) against **`deepbeepmeep/mmgp` (`3.8.2`)** and **`ModelTC/LightX2V`** (`WeightAsyncStreamManager` + `ContiguousBlockTransfer`).
 
 Full machine-readable records are archived in [`benchmarks/v0.3.0_framework_compare.json`](../benchmarks/v0.3.0_framework_compare.json).
 
@@ -59,7 +59,7 @@ Full machine-readable records are archived in [`benchmarks/v0.3.0_framework_comp
 2. **Where competitors shine (and OrbitX2V's current trade-off)**:
    - **`LightX2V` (`ContiguousBlockTransfer`)** achieves the lowest raw weight VRAM (`9.4 GiB` NVML) and clean overlap when compute dominates, but hits `45.4 GiB` Host RAM (OOM under `30 GiB`) and currently lacks upstream `LingBot-Video` offload/SDNQ support.
    - **`mmgp`** offers unmatched plug-and-play breadth across arbitrary dense Diffusers pipelines and fast `10 s` loads, but its per-block `torch.cuda.synchronize()` + dynamic tensor unload slows MoE execution, and `73f @ 16G` spiked to `19.0 GiB` NVML.
-   - **OrbitX2V's current trade-off**: Cold shard-streaming load currently takes `53–69 s` (vs. `10–14 s` cached bulk load in `mmgp`/`LightX2V`) to guarantee minimal Host RAM peaks; multi-threaded shard prefetching for mid/high-RAM hosts is planned for `v0.4.0`.
+   - **OrbitX2V's tight-RAM streaming trade-off**: Cold shard-streaming load on MoE takes `53–69 s` (vs. `10–14 s` cached bulk load in `mmgp`/`LightX2V`) to guarantee minimal Host RAM peaks on `30 GiB` systems; for dense safetensors checkpoints in `v0.4.0`, `orbit_x2v.dense.parallel_loader` adds multi-threaded read-only mmap loading at `~9.0 GiB/s`.
 
 ---
 

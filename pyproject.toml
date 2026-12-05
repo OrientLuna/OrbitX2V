@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "orbit-x2v"
-version = "0.3.0"
-description = "Expert-granularity tiered VRAM/Host-RAM streaming engine for generative video and audio-video DiT-MoE models (LingBot-30B <12G/<16G & MAGI-2-preview-114B NVFP4 Single/Dual-GPU)."
+version = "0.4.0"
+description = "Finite-VRAM and Unified-Memory streaming engine for generative video and audio-video models (MiniMini-H3, LingBot-30B, MAGI-2-114B NVFP4, DGX Spark UMA)."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.11"
@@ -15,10 +15,13 @@ authors = [
 keywords = [
     "moe",
     "video-generation",
+    "audio-video",
     "comfyui",
     "offloading",
     "triton",
     "nvfp4",
+    "svdquant",
+    "unified-memory",
     "vram-optimization",
     "diffusion",
 ]
@@ -39,6 +42,11 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+dense = [
+    "torch>=2.4",
+    "safetensors>=0.4",
+    "huggingface-hub>=0.24",
+]
 lingbot = [
     "torch>=2.4",
     "diffusers>=0.31",
@@ -71,4 +79,7 @@ orbit-x2v = "orbit_x2v.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["orbit_x2v*"]
-exclude = ["tests*", "comfyui_orbitx2v*", "blogs*", "benchmarks*", "assets*"]
+exclude = ["tests*", "blogs*", "benchmarks*", "assets*"]
+
+[tool.setuptools.data-files]
+"share/orbit-x2v/configs" = ["configs/*.json"]

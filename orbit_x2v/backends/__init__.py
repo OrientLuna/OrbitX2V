@@ -1,0 +1,54 @@
+"""Backend plugin registry for OrbitX2V execution engines."""
+
+from __future__ import annotations
+
+from typing import Type
+
+from .base import (
+    BackendCapabilities,
+    ExecutionBackend,
+    ParallelTopology,
+    RuntimeParadigm,
+    SharedWeightWorkerPool,
+    UMARuntimePolicy,
+    detect_unified_memory,
+    recommend_topology,
+    resolve_runtime_policy,
+)
+from .comfy_kitchen_backend import ComfyKitchenBackend
+
+_BACKENDS: dict[str, Type[ExecutionBackend]] = {}
+
+
+def register_backend(name: str, cls: Type[ExecutionBackend]) -> None:
+    _BACKENDS[name.strip().lower()] = cls
+
+
+def get_backend(name: str) -> ExecutionBackend:
+    key = name.strip().lower()
+    if key not in _BACKENDS:
+        raise KeyError(f"Unknown ExecutionBackend {name!r}; registered: {sorted(_BACKENDS)}")
+    return _BACKENDS[key]()
+
+
+def list_backends() -> dict[str, BackendCapabilities]:
+    return {k: cls.capabilities for k, cls in sorted(_BACKENDS.items())}
+
+
+register_backend("comfy_kitchen", ComfyKitchenBackend)
+
+__all__ = [
+    "BackendCapabilities",
+    "ExecutionBackend",
+    "ParallelTopology",
+    "RuntimeParadigm",
+    "SharedWeightWorkerPool",
+    "UMARuntimePolicy",
+    "detect_unified_memory",
+    "recommend_topology",
+    "resolve_runtime_policy",
+    "ComfyKitchenBackend",
+    "register_backend",
+    "get_backend",
+    "list_backends",
+]

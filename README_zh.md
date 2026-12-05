@@ -1,111 +1,94 @@
-# OrbitX2V (`orbit-x2v`) · `v0.3.0`
+# OrbitX2V (`orbit-x2v`) · `v0.4.0`
 
 [English](README.md) | **简体中文**
 
-> 基于专家级显存/宿主内存分层流式调度与 Triton 融合加速的视频及音视频 DiT-MoE 推理引擎，让 30B–114B 大模型稳定运行在消费级和单卡工作站 **GPU + 内存** 上。
+> 面向消费级显卡、桌面工作站、大容量统一内存设备以及多卡部署的视频与音视频扩散推理引擎。
 
-- **30B 视频 MoE（`LingBot-Video-MoE-30B-A3B`）跑在 `12–16 GB 显卡 + 30–32 GB 内存`**：在真实 **RTX 5060 Ti 16GB + 30 GiB RAM** 上跑通 `73f @ 832×480`（`v0.3.0` 去噪耗时 `284.3 s`，提速 `1.62×`），支持 **连续 3 镜头（3-Shot）长视频生成**（`219f`，`9.1 s`）。
-- **114B 音视频 MoE（`MAGI-2-preview` NVFP4）跑在 `单卡/双卡 48 GB 显卡 + 32–64 GB 内存`**：对比社区 `96 GB` 基线（峰值 `90.2 GiB`），支持 **单卡 48 GB 完整 `540p` 音画同步**（`29.8 s/step`，启用冷尾裁剪后宿主锁页内存仅需 **`13.0 GiB` / `-65%`**），以及 **双卡 48 GB `PP=2`**（`23.0 s/step`，`2.41×`）。
-- **零编译开箱即用 & ComfyUI 原生节点**：纯 Python + PyTorch + Triton 实现（免编译 C++/CUDA 扩展与重打包权重），ComfyUI 独立节点仓库见 [`OrientLuna/ComfyUI-OrbitX2V`](https://github.com/OrientLuna/ComfyUI-OrbitX2V)。
+- **联合压缩与零解包量化**：结合引擎联合定制的 `MiniMini-H3`（`W3A8/W4A8 + SVDQuant`）权重与零解包 Triton `UINT4`/`NVFP4` 融合算子，免 C++ 编译开箱即用。
+- **专家/块级异步流式调度 + 精确锁页内存池**：后台固定双缓冲环与自注意力计算重叠预取，配合 4 KiB 精确锁页分配在 `30–32 GB` 主机上实现零 swap 稳定运行。
+- **离散显卡 / 统一内存双范式自动切换**：一套运行时自动适配离线卸载与统一内存常驻（DGX Spark 实测冷加载提速 `5.7×`、RSS 降低 `12.4 GiB`）。
+- **扩散原生加速与弹性扩展**：提供零显存增量 `StepCache`、汉字保真精修、单卡共享权重并发与多机分离调度，配套 ComfyUI 原生节点见 [`OrientLuna/ComfyUI-OrbitX2V`](https://github.com/OrientLuna/ComfyUI-OrbitX2V)。
+
+---
+
+## 支持的模型列表
+
+OrbitX2V 支持与已适配架构同构的官方原生权重、社区微调/合并 LoRA 权重，以及与引擎联合定制的轻量化衍生权重：
+
+| 架构家族 | 代表权重与兼容范围 | 支持任务 | 使用方式 |
+| :--- | :--- | :--- | :--- |
+| **`MiniMax-H3` 系列** *(稠密音视频)* | **引擎联合定制权重**（HuggingFace + 魔搭 ModelScope 双托管）：**`MiniMini-H3-FL2VA`**（[HF](https://huggingface.co/OrientLuna/MiniMini-H3-FL2VA) / [魔搭](https://modelscope.cn/models/OrientLuna/MiniMini-H3-FL2VA)）、**`MiniMini-H3-Ref2VA`**（[HF](https://huggingface.co/OrientLuna/MiniMini-H3-Ref2VA) / [魔搭](https://modelscope.cn/models/OrientLuna/MiniMini-H3-Ref2VA)）、**`MiniMini-H3-Regen2K`**（[HF](https://huggingface.co/OrientLuna/MiniMini-H3-Regen2K) / [魔搭](https://modelscope.cn/models/OrientLuna/MiniMini-H3-Regen2K)）<br>**兼容原生与同构权重**：官方 `MiniMax-H3`（`FL2VA` / `Ref2VA` INT8）、`Open-H3-Regenerate-2K` 及同架构微调衍生版本 | 文生 / 图生 / 首尾帧生成、多图/音视频全参考、1080p/2K 二阶段精修（均含 32 kHz 立体声） | `orbit-x2v dense` · [`ComfyUI-OrbitX2V`](https://github.com/OrientLuna/ComfyUI-OrbitX2V)（`OrbitX2VLoadH3UNET`） |
+| **`LingBot-Video-MoE` 系列** *(稀疏视频 MoE)* | `WaveCut/LingBot-Video-MoE-30B-A3B-SDNQ-uint4-static` 及同架构社区微调 / 合并 LoRA 权重 | 文生视频与连续多镜头（3-Shot）生成（`832×480`，支持长达 `219` 帧） | `orbit-x2v run` · [`ComfyUI-OrbitX2V`](https://github.com/OrientLuna/ComfyUI-OrbitX2V)（`OrbitX2VLingBotLoader`） |
+| **`MAGI-2` 系列** *(音视频 MoE)* | `MAGI-2-preview`（`NVFP4`）及同架构音视频 MoE 权重 | 单卡 / 双卡 `540p` 音画同步生成（`125` 帧 + 44.1 kHz 音频） | `Magi2MoEAdapter`、`orbit-x2v magi2-plan` · [`ComfyUI-OrbitX2V`](https://github.com/OrientLuna/ComfyUI-OrbitX2V)（`OrbitX2VMagi2Planner`） |
+| **`Wan2.2` 系列** *(双专家 MoE，实验性)* | 高/低噪声双专家权重（`configs/wan22_a14b_*.json`） | 按时间步边界自动切换单专家常驻 | Python API（`orbit_x2v.adapters.Wan22DualExpertAdapter`） |
+
+---
+
+## 支持的硬件类型与推荐搭配
+
+| 硬件类型 | 推荐模型与适用场景 |
+| :--- | :--- |
+| **消费级显卡（`8–16 GB` 显存 + `32 GB` 内存）**<br>*（如 RTX 4060 Ti 16G / 5060 Ti 16G / 4070 12G）* | 优先推荐 **引擎联合定制的 `MiniMini-H3`（`FL2VA` / `Ref2VA` / `Regen2K`）**（16G 流畅运行 `576p` 音画与 `1080p` 精修，并可向下兼容至 8–12G）以及 **`LingBot-Video-MoE`**（`480p` 单镜头与多镜头故事板） |
+| **桌面工作站单卡 / 多卡（`24–48 GB+` 显存）**<br>*（如 RTX 3090 / 4090 / 5090、双卡工作站）* | 推荐运行 **官方 `MiniMax-H3`**、全常驻 **`MiniMini-H3`**（`1080p/2K` 精修与多流并发）以及 **`LingBot-Video-MoE`**（单/双 `48 GB` 环境亦可选跑 **`MAGI-2`** `540p`） |
+| **大容量统一内存设备**<br>*（如 NVIDIA DGX Spark 等共享内存主机）* | 直接全量常驻运行 **`MiniMax-H3` / `MiniMini-H3`**（含原生 `2K` Regen2K）与 **`LingBot-Video-MoE`**，免除冗余卸载与拷贝开销 |
+| **异构多机 / 集群部署** | 由大内存节点统一常驻编码器与 VAE，向离散显卡算力节点按阶段分发去噪任务（可用 `orbit-x2v topology` 规划） |
+
+完整硬件实测数据、显存/内存分档表与底层调度技术细节见 [`docs/HARDWARE_MATRIX_zh.md`](docs/HARDWARE_MATRIX_zh.md)（[English](docs/HARDWARE_MATRIX.md)）与 [`docs/ARCHITECTURE_zh.md`](docs/ARCHITECTURE_zh.md)（[English](docs/ARCHITECTURE.md)）。
+
+---
+
+## 快速上手
+
+```bash
+# 安装核心包（按需选择 dense 或完整 lingbot 依赖）
+pip install -e ".[dense]"
+# 如需完整 LingBot MoE Triton 算子栈：
+# pip install -e ".[lingbot]"
+
+# 1. 查看本机硬件探测策略与全部内置预设
+orbit-x2v info
+
+# 2. 运行 MiniMini-H3 / 同构 MiniMax-H3 稠密权重
+orbit-x2v dense \
+  --preset configs/minimini_h3_fl2va_svdq_16g.json \
+  --models-dir /path/to/models/minimax-h3 \
+  --comfyui-root /path/to/ComfyUI \
+  --first-frame keyframe.png \
+  --prompt "Steady medium cinematic shot inside a dimly lit blacksmith forge." \
+  --output outputs/fl2va_out.mp4
+
+# 3. 运行 LingBot-Video-MoE
+orbit-x2v run --preset configs/lingbot_fastcache_16g.json --prompt-file prompt.json --output outputs/lingbot_out.mp4
+
+# 4. 纯 CPU 容量规划与多卡拓扑推荐
+orbit-x2v magi2-plan --paradigm single --vram-budget-gb 44 --activation-reserve-gb 12.0
+orbit-x2v topology --profile dgx_spark_unified --workload h3_576p
+```
+
+ComfyUI 画布节点与预设工作流（含 `MiniMini-H3 FL2VA / Ref2VA / Regen2K` 与 `LingBot-30B`）请安装：[`OrientLuna/ComfyUI-OrbitX2V`](https://github.com/OrientLuna/ComfyUI-OrbitX2V)。
 
 ---
 
 ## 效果演示
 
-| 模型与实测硬件（`GPU 显存 + 宿主内存`） | 关键帧预览 | 演示视频与亮点 |
+| 模型与场景 | 预览图 | 对比视频与亮点 |
 | :--- | :---: | :--- |
-| **LingBot-30B** · `RTX 5060 Ti 16GB + 30 GiB RAM` (`3-Shot`, `219f`) | ![3-Shot 灯塔故事板](assets/grids/lingbot_5060ti_16g_3shot_storyboard.jpg) | [3 镜头灯塔长演示 MP4](assets/demos/lingbot_5060ti_16g_3shot_lighthouse.mp4) (`2.6 MB`) · [Arctic 73f](assets/demos/arctic_73f_3way_vs_orig.mp4) · [Arctic 25f `<12G`](assets/demos/arctic_25f_12g_vs_orig.mp4) |
-| **MAGI-2-114B** · `单卡 RTX 4090 48GB + 64 GiB+ RAM` (`540p` 音画) | ![单卡 48G StepCache 网格](assets/grids/magi2_540p_single48g_stepcache_30s.jpg) | [单卡 48G 三路对比 MP4](assets/demos/magi2_540p_single48g_3way_compare.mp4)（`s1` 无损 vs `s2` StepCache vs `s4` `-65%` 内存） |
-| **MAGI-2-114B** · `双卡 RTX 4090 48GB PP=2 + 64 GiB+ RAM` (`540p` 音画) | ![双卡 PP=2 StepCache 网格](assets/grids/magi2_540p_dual48g_pp2_stepcache_50s.jpg) | [双卡 PP=2 StepCache MP4](assets/demos/magi2_540p_dual48g_pp2_stepcache_50s.mp4)（`50` 步 `23.0 s/step`，`2.41×` 提速） |
+| **`MiniMini-H3-FL2VA`**（`1024×576 × 124f` 音画，`<16G`） | ![MiniMini-H3-FL2VA 打铁场景](assets/grids/minimini_h3_fl2va_blacksmith_strip.jpg) | [FL2VA vs 原版对比 MP4](assets/demos/minimini_h3_fl2va_blacksmith_compare.mp4)（`2.4 MB`）— `12.1 GiB` 显存保真锤击与火星飞溅 |
+| **`MiniMini-H3-Ref2VA`**（`1024×576 × 124f` 多图参考人声） | ![MiniMini-H3-Ref2VA 多图人声](assets/grids/minimini_h3_ref2va_speech_strip.jpg) | [Ref2VA vs 原版对比 MP4](assets/demos/minimini_h3_ref2va_speech_compare.mp4)（`1.4 MB`）— `11.5 GiB` 显存运行 33B 多图音画参考 |
+| **`MiniMini-H3-Regen2K`**（`1080p` 汉字招牌保真精修） | ![MiniMini-H3-Regen2K 汉字对比](assets/grids/minimini_h3_regen2k_hanzi_strip.jpg) | [Regen2K 三档调度对比 MP4](assets/demos/minimini_h3_regen2k_hanzi_compare.mp4)（`3.8 MB`）— 清晰保留 `居酒屋 / ラーメン / RAMEN` |
+| **`LingBot-30B`**（`RTX 5060 Ti 16G + 30 GiB 内存`，3 镜头） | ![LingBot 3 镜头灯塔](assets/grids/lingbot_5060ti_16g_3shot_storyboard.jpg) | [3 镜头灯塔 MP4](assets/demos/lingbot_5060ti_16g_3shot_lighthouse.mp4)（`2.6 MB`）· [Arctic 73f](assets/demos/arctic_73f_3way_vs_orig.mp4) · [Arctic 25f](assets/demos/arctic_25f_12g_vs_orig.mp4) |
+| **`MAGI-2-114B`**（`单卡 / 双卡 RTX 4090 48G`，`540p` 音画） | ![MAGI-2 双卡 PP=2 网格](assets/grids/magi2_540p_dual48g_pp2_stepcache_50s.jpg) | [单卡 48G 三路对比 MP4](assets/demos/magi2_540p_single48g_3way_compare.mp4) · [双卡 PP=2 StepCache MP4](assets/demos/magi2_540p_dual48g_pp2_stepcache_50s.mp4) |
 
-完整演示归档见 [`docs/DEMO_ARCHIVE.md`](docs/DEMO_ARCHIVE.md)。
-
----
-
-## 同口径框架实测对比（`LingBot-30B`）
-
-在 RTX 4090 上使用完全相同的 `LingBot-Video-MoE-30B-A3B`（`SDNQ UINT4`，`832×480`，`20` 步，`CFG=3.0`）实测对比 **OrbitX2V `v0.3.0`**、**`deepbeepmeep/mmgp` (`3.8.2`)** 与 **`ModelTC/LightX2V`**（`ContiguousBlockTransfer`）：
-
-| 框架方案 | `25f @ 12G` 去噪耗时 | `73f @ 16G` 去噪耗时 | `73f` 峰值 NVML | 宿主 RSS 峰值 | `30 GiB / 0 swap` 内存硬限 (`73f`) |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| 全显存基线 (`48G`) | `85.3 s` | `228.1 s` | `26.1 GiB` | `20.5 GiB` | — |
-| `mmgp` (`pinnedMemory=True`)* | `129.5 s` | `262.0 s` | `19.0 GiB` *（超 16G）* | `23.1 GiB` | 通过（`30.0 GiB` 贴顶，`255.4 s`） |
-| `LightX2V` (`block` 卸载)* | `83.0 s` | `223.3 s` | **`9.4 GiB`** | `44.3 GiB` | **OOM 被杀 (`exit 137`)** |
-| **OrbitX2V (`exact`，关 StepCache)** | **`46.1 s` (`1.80×–2.81×`)** | **`160.4 s` (`1.39×–1.63×`)** | **`13.7 GiB`** | **`16.6 GiB`** | **通过（峰值 `20.2 GiB`，余量 `9.8G`）** |
-| **OrbitX2V (`fast` + StepCache)** | — | **`108.4 s` (`2.06×–2.42×`)** | **`14.7 GiB`** | **`16.6 GiB`** | — |
-
-*\*`mmgp` 面对混合精度 SDNQ UINT4 需加 `_lock_dtype=None` 兼容补丁；`LightX2V` 上游对 LingBot CPU offload/SDNQ 抛 `NotImplementedError`，此处直接挂载其原生 `ContiguousBlockTransfer` 测试。OrbitX2V 当前代价是流式分片加载偏慢（`53–69 s` vs `10–14 s`）。完整测试口径与数据见 [`docs/FRAMEWORK_COMPARISON.md`](docs/FRAMEWORK_COMPARISON.md)。*
-
-### 选型建议：什么场景该选 OrbitX2V？
-- **优先选 `OrbitX2V`**：在 **单卡 `12–48 GB` 显存 + `30–64 GB` 有限宿主内存** 上运行 **30B–114B 细粒度视频/音视频 MoE 模型**（原生 `UINT4`/`NVFP4` 零编译，严守显存与内存双预算）。
-- **优先选 `mmgp` (`Wan2GP`)**：需要对**通用稠密 Diffusers 管线**（Flux、Wan、Hunyuan 等）一行代码快速接入卸载、且不想写模型专属 MoE 适配器的场景。
-- **优先选 `LightX2V` / `vLLM-Omni` / `SGLang`**：**多卡集群 Serving**（TP/SP/Ulysses）或全显存运行 4 步蒸馏稠密模型的场景。
+完整演示素材归档见 [`docs/DEMO_ARCHIVE_zh.md`](docs/DEMO_ARCHIVE_zh.md)（[English](docs/DEMO_ARCHIVE.md)）。
 
 ---
 
-## 核心技术点
+## 技术文档与开源协议
 
-1. **专家粒度分层流式与延迟 DMA 等待**：热专家常驻 GPU Tier-1 显存，冷专家通过双缓冲 Tier-2 锁页内存环异步预取，并将拷贝同步点后移至 Attention 之后、MoE 之前（单卡 RTX 4090 `540p` 下 H2D 等待仅 `0.001 ms`）。
-2. **零解包原生量化 Triton 算子栈与硬件自适应融合**：无需预先反量化即可直接执行 `UINT4` / `NVFP4` 分组矩阵乘；启动时自动探测显卡算力、cgroup 内存上限与注意力后端速度（支持完全无损 `exact` 与条件 FP8 `fast` 模式），并将融合算子省下的 DiT 激活显存直接回补给 Tier-1 专家缓存槽（`RTX 5060 Ti 16GB` 上槽位翻倍 `2.0×`）。
-3. **精确 4 KiB 页对齐锁页内存池**：绕开 PyTorch 锁页分配器的 2 的幂次向上取整膨胀，直接调用 `cudaHostRegister` 锁定精确大小的 4 KiB 对齐内存页块，防止 `30–32 GiB` 小内存机器在模型加载或运行期 OOM。
-4. **Diffusion 原生 StepCache 与轨迹感知冷尾裁剪**：将 StepCache 历史状态卸载至宿主内存实现零显存增量跳步（`1.6–1.9×` 加速），并支持按路由热力分布裁剪极低频冷专家，将 MAGI-2 宿主锁页内存压低 `65%`。
+- [`docs/HARDWARE_MATRIX_zh.md`](docs/HARDWARE_MATRIX_zh.md)（[EN](docs/HARDWARE_MATRIX.md)）— 完整硬件兼容性与实测性能矩阵
+- [`docs/ARCHITECTURE_zh.md`](docs/ARCHITECTURE_zh.md)（[EN](docs/ARCHITECTURE.md)）— 仓库架构、执行范式与核心调度设计说明
+- [`docs/RELEASE_NOTES_v0.4.0_zh.md`](docs/RELEASE_NOTES_v0.4.0_zh.md)（[EN](docs/RELEASE_NOTES_v0.4.0.md)）· [`CHANGELOG.md`](CHANGELOG.md) — `v0.4.0` 发布说明与更新日志
+- [`docs/FRAMEWORK_COMPARISON.md`](docs/FRAMEWORK_COMPARISON.md) — 第三方推理框架同口径对标测试报告
+- [`docs/DEMO_ARCHIVE_zh.md`](docs/DEMO_ARCHIVE_zh.md)（[EN](docs/DEMO_ARCHIVE.md)）· [`benchmarks/v0.3.0_baselines.json`](benchmarks/v0.3.0_baselines.json)
 
----
-
-## 核心性能指标与硬件需求
-
-| 模型与配置 | 分辨率 | GPU 峰值显存 | 宿主内存（锁页 / Cgroup 峰值） | 推理速度 |
-| :--- | :---: | :---: | :---: | :--- |
-| `LingBot-30B` · RTX 4090 `<12G` | `25f @ 832×480` | `10.0 GiB` NVML | `~12.3 GiB` 锁页 | `79.5 s`（`SSIM 0.968`） |
-| `LingBot-30B` · 真实 `RTX 5060 Ti 16G`（`v0.3.0` fast） | `73f @ 832×480` | `14.6 GiB` NVML | `13.5 GiB` cgroup（`30 GiB` 主机） | **`284.3 s` 去噪**（提速 `1.62×`） |
-| `LingBot-30B` · 真实 `RTX 5060 Ti 16G`（3 镜头） | `219f @ 832×480` | `13.7 GiB` NVML | `17.5 GiB` cgroup（`30 GiB` 主机） | `554.0 s` / 镜头（均摊） |
-| `MAGI-2-114B` · 单卡 `24G` 显存探针 (`272p`，仅 4 步显存可行性测试)* | `448×256` 音画 | `20.0 GiB` alloc | `52.9 GiB` 锁页 | `10.3 s/step` |
-| `MAGI-2-114B` · 单卡 `48G` StepCache (`540p`) | `896×512` 音画 | `43.3 GiB` alloc | `37.2 GiB` 锁页 | `29.8 s/step`（相对无损 `1.86×`） |
-| `MAGI-2-114B` · 单卡 `48G` 裁剪 60% (`540p`) | `896×512` 音画 | `43.5 GiB` alloc | **`13.0 GiB` 锁页 (-65%)** | `29.9 s/step`（`1.85×`） |
-| `MAGI-2-114B` · 双卡 `48G PP=2` StepCache (`540p`) | `896×512` 音画 | `43.2 / 33.9 GiB` | `10.0 GiB` 锁页（`5.7 + 4.4 GiB`） | **`23.0 s/step`（`2.41×`）** vs `96G` 基线 |
-
-**推荐硬件配置（`GPU 显存 + 宿主内存 RAM`）**：
-- **LingBot-30B（`12–24 GB 显存 + >= 32 GB 宿主内存`）**：`12–16 GB` 卡已在 `30 GiB` 内存机器 `0` swap 跑通；`24 GB` 卡（RTX 3090 / 4090）可分配更大 Tier-1 热专家槽位，出片速度更快。
-- **MAGI-2-114B（`单卡 / 双卡 48 GB 显存`）**：无损 `540p` 需 `48 GB 显存` + **`>= 64 GB` 宿主内存**；开启 `Pruned-60%`（`13.0 GiB` Tier-2 锁页）后 **`>= 32 GB` 宿主内存**即可运行。
-- **已知局限性（实事求是说明）**：
-  - *\*`MAGI-2` `24G / 272p`（`448×256`）仅作 **4 步显存边界探针**验证：`MAGI-2-preview` 原生 `272p` 分辨率实片偏暗模糊、**不具备实用出片画质**，因此不推荐 24G 卡强跑 MAGI-2；`114B` 实用画质门限是 **单卡 / 双卡 `48 GB` 跑 `540p`**。*
-  - *`30 GiB` 小内存宿主上，LingBot-30B 的单线程分片流式加载需 `53–69 s`（比高内存机器下 `mmgp` / `LightX2V` 预加载的 `10–14 s` 慢）。*
-  - *目前两个模型均需 `>= 32 GB` 系统内存（MAGI-2 需启用 `Pruned-60%`）以存放 Tier-2 锁页冷专家。*
-
----
-
-## 快速开始
-
-```bash
-pip install -e .
-
-# 查看内置预设与本机 GPU + 宿主内存容量探测
-orbit-x2v info
-
-# 在 <12 GB 或 <16 GB 显存上运行 LingBot-30B
-orbit-x2v run --preset configs/lingbot_fastcache_16g.json --prompt-file prompt.json --output outputs/out.mp4
-
-# 纯 CPU 规划 MAGI-2-114B 单卡 48G / 双卡 PP=2 显存与宿主内存预算
-orbit-x2v magi2-plan --paradigm single --vram-budget-gb 44 --activation-reserve-gb 12.0
-orbit-x2v magi2-plan --paradigm dual_pp --split-layer 22 --vram-budget-gb 44 --vram-budget-gb-gpu1 38
-```
-
-如需在 ComfyUI 中拖拽使用，请安装独立节点仓库：[`OrientLuna/ComfyUI-OrbitX2V`](https://github.com/OrientLuna/ComfyUI-OrbitX2V)。
-
-**第三方权重兼容性与扩展方式**：
-- **同架构第三方权重**：基于已支持底座的社区微调版、LoRA 合并权重及第三方 `safetensors` / `SDNQ-UINT4` / `NVFP4` 权重均可**直接开箱运行**，无需重打包。
-- **新 MoE 架构接入**：可直接复用 `orbit_x2v` 导出的通用运行时原语（`TieredExpertStore`、`LayerStreamingEngine`、`ExactPinnedPool`、`AdaptiveStepCache` 及 Triton 融合算子），仅需编写轻量 Adapter（约 `150–300` 行）即可接入。
-
----
-
-## 后续优化计划与路线图（`v0.4.0+`）
-
-1. **声明式通用 `GenericSafetensorsMoEAdapter`**：通过配置文件模板直接映射第三方 BF16/FP8/INT4/NVFP4 `safetensors` MoE 权重与 Router，做到新模型免写 Python 适配代码即可接入分层卸载。
-2. **在线动态热点专家重排**：基于运行时实时路由统计动态调整各层 Tier-1 显存驻留专家，无需离线跑轨迹画像即可消除时间步/提示词漂移带来的命中率下降。
-3. **按需冷专家 DMA**：在发起 PCIe H2D 传输前动态过滤本层/本步 `0`-token 冷专家，进一步降低总线传输流量。
-4. **动态冷尾裁剪与重路由**：在线丢弃极低频长尾冷专家路由并将门控权重重归一化至已驻留热专家，在更严苛的宿主内存预算下兼顾速度与画质。
-5. **1080p Stage-2 精修卸载**：将 MAGI-2 `1920×1088` Stage-2 Refiner 显存峰值压入单卡 `48 GB` 预算内，并持续扩展对更多视频/音视频 MoE 架构的支持。
-
-**详细技术报告与数据**：[`FRAMEWORK_COMPARISON.md`](docs/FRAMEWORK_COMPARISON.md) · [`RELEASE_NOTES_v0.3.0.md`](docs/RELEASE_NOTES_v0.3.0.md) · [`DEMO_ARCHIVE.md`](docs/DEMO_ARCHIVE.md) · [`DENSE_AND_SPARSE_OVERVIEW.md`](docs/DENSE_AND_SPARSE_OVERVIEW.md) · [`CHANGELOG.md`](CHANGELOG.md) · [`v0.3.0_baselines.json`](benchmarks/v0.3.0_baselines.json)
-
-**开源协议**：本项目源码基于 [Apache-2.0](LICENSE) 开源；所加载的第三方模型权重须分别遵守各自上游许可证。
+**开源协议**：本项目源码基于 [Apache-2.0](LICENSE) 开源；所加载的原版及社区衍生模型权重须分别遵守各自上游许可证。

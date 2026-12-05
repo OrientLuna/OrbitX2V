@@ -4,10 +4,10 @@ include README_zh.md
 include pyproject.toml
 recursive-include orbit_x2v *.py
 recursive-include configs *.json
+recursive-include scripts *.py
 prune assets
 prune blogs
 prune benchmarks
-prune comfyui_orbitx2v
 prune tests
 prune dist
 prune build

@@ -3,16 +3,10 @@
 from __future__ import annotations
 
 import gc
+from dataclasses import dataclass
 from typing import Any, Optional
 
 import torch
-
-from lingbot_video.pipeline_lingbot_video import (
-    DEFAULT_NEGATIVE_PROMPT,
-    _module_dtype,
-    _transformer_autocast,
-    _transformer_timestep,
-)
 
 
 def _release_cuda_cache() -> None:
@@ -45,12 +39,16 @@ class StageIsolatedPipeline:
     def encode_prompts(
         self,
         prompt: str,
-        negative_prompt: str = DEFAULT_NEGATIVE_PROMPT,
+        negative_prompt: str | None = None,
         *,
         keep_text_encoder_on_cpu: bool = True,
         free_text_encoder: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Stage 1: Run text encoder on GPU, cache embeddings to CPU, and vacate GPU."""
+        if negative_prompt is None:
+            from lingbot_video.pipeline_lingbot_video import DEFAULT_NEGATIVE_PROMPT
+
+            negative_prompt = DEFAULT_NEGATIVE_PROMPT
         self.pipe.text_encoder.to(self.device)
         prompt_embeds, prompt_mask = self.pipe.encode_prompt(prompt, device=self.device)
         neg_embeds, neg_mask = self.pipe.encode_prompt(negative_prompt, device=self.device)
@@ -113,6 +111,12 @@ class MoEDenoiseRunner:
         batch_cfg: bool,
         device: torch.device,
     ) -> torch.Tensor:
+        from lingbot_video.pipeline_lingbot_video import (
+            _module_dtype,
+            _transformer_autocast,
+            _transformer_timestep,
+        )
+
         t_dtype = _module_dtype(transformer)
         do_cfg = guidance_scale > 1.0
         p_t = p_in.to(dtype=t_dtype)
@@ -195,3 +199,54 @@ class MoEDenoiseRunner:
             moe_adapter.deactivate_gpu(release_backbone=True, release_ring=True)
 
         return latents, {"moe_steps": len(timesteps)}
+
+
+@dataclass(frozen=True)
+class DraftGuidedRouterHint:
+    """Routing and step-cache budget hint derived from 1.3B draft anchor agreement."""
+
+    anchor_cos: float
+    anchor_rel_err: float
+    suggested_min_k: int
+    suggested_max_k: int
+    suggested_step_cache_thresh: float
+    mode: str
+
+
+def recommend_router_hint(
+    anchor_cos: float,
+    anchor_rel_err: float,
+    *,
+    base_min_k: int = 2,
+    base_max_k: int = 8,
+) -> DraftGuidedRouterHint:
+    """Adapt MoE active-expert bounds & step-cache tolerance using draft anchor calibration."""
+    lo = max(1, int(base_min_k))
+    hi = max(lo, int(base_max_k))
+    cos = float(anchor_cos)
+    rel = float(anchor_rel_err)
+
+    if cos >= 0.94 and rel <= 0.25:
+        s_min = lo
+        s_max = max(s_min, (lo + hi) // 2)
+        cache_t = 0.08
+        mode = "draft_tight"
+    elif cos >= 0.85 and rel <= 0.45:
+        s_min = lo
+        s_max = hi
+        cache_t = 0.05
+        mode = "balanced"
+    else:
+        s_min = min(hi, max(lo + 2, (lo + hi + 1) // 2))
+        s_max = hi
+        cache_t = 0.0
+        mode = "moe_conservative"
+
+    return DraftGuidedRouterHint(
+        anchor_cos=cos,
+        anchor_rel_err=rel,
+        suggested_min_k=s_min,
+        suggested_max_k=s_max,
+        suggested_step_cache_thresh=cache_t,
+        mode=mode,
+    )

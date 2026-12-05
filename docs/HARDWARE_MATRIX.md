@@ -1,0 +1,96 @@
+# OrbitX2V Hardware Compatibility & Benchmark Matrix (`v0.4.0`)
+
+**English** | [简体中文](HARDWARE_MATRIX_zh.md)
+
+This document records verified hardware measurements and target deployment presets across **Dense (`MiniMini-H3`)**, **Sparse MoE (`LingBot-30B`, `MAGI-2-114B`)**, and **Unified Memory (`DGX Spark GB10`)** workloads.
+
+---
+
+## 1. Consumer Discrete GPUs (`8–16 GB VRAM` + `>= 32 GB System RAM`)
+
+### 1.1 Real Physical `RTX 5060 Ti 16GB` (`sm_120`, `30 GiB` Host RAM, `0` Swap)
+
+| Model & Preset | Workload | Peak VRAM (`NVML`) | Host Memory (`Cgroup / RSS`) | Measured Speed |
+| :--- | :--- | :---: | :---: | :--- |
+| **`LingBot-30B`** (`configs/lingbot_lossless_16g.json`, exact) | `832×480 × 73f`, 20 steps | `12.5 GiB` | `17.8 GiB` cgroup peak (`4.1 GiB` min free) | `685.5 s` denoise (`100%` lossless vs orig) |
+| **`LingBot-30B`** (`configs/lingbot_fastcache_16g.json`, fast) | `832×480 × 73f`, 20 steps (`sage_fp8`) | `14.6 GiB` | `13.5 GiB` cgroup peak | **`284.3 s`** denoise (`1.62×` faster) |
+| **`LingBot-30B`** (3-Shot Storyboard) | `832×480 × 219f` (`9.125 s`) | `13.7 GiB` | `17.5 GiB` cgroup peak | `554.0 s` / shot amortized (`44/120` skipped) |
+
+### 1.2 Budget-Simulated `8–16 GB` Runs on `RTX 4090` (`--vram-budget-gb` / `FixedSlotBlockStreamer`)
+
+Note: `--vram-budget-gb` tunes ComfyUI `reserve_vram` and `keep_gpu_blocks` to match 8G/12G/16G VRAM allocations on test hardware; run `python scripts/verify_16g.py --run-fl2va` to validate on physical 16G cards directly.
+
+#### A. End-to-End Generation (`1024×576 × 124f` 20 steps `FL2VA`/`Ref2VA`; `1080p`/`2K` 3 steps `Regen2K`; `832×480` `LingBot-30B`)
+
+| Model & Preset | Block / Stream Strategy | Peak VRAM | Host / Pinned RAM | Denoise Time | Notes |
+| :--- | :--- | :---: | :---: | :---: | :--- |
+| **`MiniMini-H3-FL2VA v1.0`** (`minimini_h3_fl2va_svdq_16g.json`) | All `50` blocks resident | **`12.10–12.16 GiB`** `nvidia-smi` | Standard load | `147.4–161.3 s` | `5–15%` single-stream delta vs `20 GiB` W4A8 (`keep=24`, `140–152 s`); 4 scenes verified |
+| **`MiniMini-H3-Ref2VA v1.0`** (`minimini_h3_ref2va_svdq_16g.json`) | All `50` blocks resident | **`11.50–11.52 GiB`** `nvidia-smi` | Standard load | `144.3–153.9 s` | 33B multimodal base; ambient & English speech checked across 3 scenes |
+| **`MiniMini-H3-Regen2K v1.0`** (`creative t=0.909`, `1080p`) | Streaming `keep=32` | **`12.92 GiB`** `nvidia-smi` | Host offloaded tail | `175.8 s` (+`9.7 s` decode) | Under `16 GiB` budget (`regen2k_benchmark_summary.json`) |
+| **`MiniMini-H3-Regen2K v1.0`** (`balanced t=0.50` / `text_preserve t=0.30`, `1080p`) | All `50` blocks resident | **`18.07 GiB`** `nvidia-smi` | Resident | `176.0 s` (+`10.5 s` decode) | Keeps CJK/English signage crisp (`b2_hanzi_ablation_summary.json`) |
+| **`MiniMini-H3-Regen2K v1.0`** (`2560×1440` `2K`) | Streaming `keep=8` / `window3 keep=36` | **`14.06 GiB`** / **`13.08 GiB`** | Host offloaded tail | `514.8 s` / `308.4 s` | `regen2k_benchmark_summary.json` |
+| **`LingBot-30B`** (`lingbot_lossless_12g.json`) | Tiered async DMA (`exact`) | **`10.0 GiB`** NVML | `~12.3 GiB` pinned | `46.1 s` (`25f`) | `SSIM 0.968` |
+| **`LingBot-30B`** (`lingbot_fastcache_16g.json`, 4090 budget `16G`) | Tiered DMA + StepCache (`fast`) | **`14.7 GiB`** NVML | `16.6 GiB` RSS | `108.4 s` (`73f`) | `20.2 GiB` peak under `30 GiB / 0 swap` cgroup |
+
+#### B. `FixedSlotBlockStreamer` Single-Step Sweep (`MiniMini-H3-Ref2VA`, heavy RefVideo+Audio payload, `~10.8–11.0 s/step`)
+
+| Weights | `keep_gpu_blocks` | Peak VRAM (`nvidia-smi`) | PyTorch Peak Alloc |
+| :--- | :--- | :---: | :---: |
+| **`MiniMini-H3-Ref2VA v1.0`** (`8.8 GiB` SVDQ) | `keep=50` (Resident) | `11.84 GiB` | `10.99 GiB` |
+| **`MiniMini-H3-Ref2VA v1.0`** (`8.8 GiB` SVDQ) | `keep=0` (Full 2-slot ring) | **`3.89 GiB`** | `3.12 GiB` |
+| **`Ref2VA W4A8 Control`** (`dense_h3_ref2va_*.json`) | `keep=50` / `20` / `0` | `14.70 GiB` / **`9.02 GiB`** / **`4.89 GiB`** | `13.92` / `8.22` / `4.14 GiB` |
+
+#### C. Few-Step LoRA Compatibility Note (`lightx2v/Minimax-H3-Turbo-Fusion` `pruned lite_r32`)
+
+- Verified locally on RTX 4090 GPU 1 against `ref2va_ctrl_w4a8.safetensors`: all `310/310` LoRA keys attach directly, achieving **`34.90 s`** warm 4-step (`4.35×` speedup vs 20-step teacher, `16.92 GiB`) and **`77.77 s`** warm 8-step (`1.95×`, `17.38 GiB`) with clear English dialogue and ambient preservation.
+- Against `MiniMini-H3-* v1.0` SVDQuant checkpoints, stock ComfyUI `load_lora_for_models` matches `210/310` keys directly because `100` `qkv_proj`/`mlp.fc1` layers are wrapped by `SVDQuantBypassLinear` (`.base.weight`); wrapping SVDQuant base linear paths for full 310/310 LoRA merge is deferred to `v1.1`.
+
+---
+
+## 2. Workstation Discrete GPUs (`24–48 GB VRAM` / Dual-GPU `PP=2`)
+
+| Model & Setup | Resolution & Audio | GPU Peak Alloc (`VRAM`) | Host Pinned RAM | Speed |
+| :--- | :--- | :---: | :---: | :--- |
+| **`MAGI-2-114B NVFP4`** · Single `24G` Probe (`magi2_single_24g_272p_lossless.json`)* | `448×256` A+V | `20.0 GiB` | `52.9 GiB` | `10.3 s/step` |
+| **`MAGI-2-114B NVFP4`** · Single `48G` Lossless (`magi2_single_48g_lossless.json`) | `896×512` (`125f`) A+V | `46.5 GiB` | `37.2 GiB` | `43.9 s/step` (`p1` deferred DMA) / `55.4 s/step` (`s1`) |
+| **`MAGI-2-114B NVFP4`** · Single `48G` StepCache (`magi2_single_48g_stepcache.json`) | `896×512` (`125f`) A+V | `43.3 GiB` | `37.2 GiB` | **`29.8 s/step` (`1.86×` vs `s1`)**, `24.84 dB / SSIM 0.976` |
+| **`MAGI-2-114B NVFP4`** · Single `48G` Pruned-60% (`magi2_single_48g_pruned60_stepcache.json`) | `896×512` (`125f`) A+V | `43.5 GiB` | **`13.0 GiB` (-65%)** | `29.9 s/step` (`1.85×`) |
+| **`MAGI-2-114B NVFP4`** · Dual `48G PP=2` StepCache (`magi2_dual_pp2_48g_stepcache.json`) | `896×512` (`125f`) A+V | `43.2 / 33.9 GiB` | `10.0 GiB` (`5.7 + 4.4`) | **`23.0 s/step` (`2.41×`)** vs `90.2 GiB` `96G` ref |
+| **`SharedWeightInferencePool`** (`33B` H3 base, `K=2` streams on `48G`) | Concurrent DiT forward | `-43%` vs serial duplicate | Shared read-only | Functional multi-stream parity verified |
+
+*\*Note: `MAGI-2` `24G / 272p` (`448×256`) is a VRAM boundary probe only; practical `114B` audio-video generation starts at `48 GB` (`540p`).*
+
+---
+
+## 3. Unified Memory Architecture (`NVIDIA DGX Spark GB10 SM_121`, `121.63 GiB` UMA)
+
+`orbit_x2v.uma` automatically detects integrated/unified memory and activates **`uma_resident`** (offloading off, `pin_memory=False`, all blocks/experts resident, `SequenceChunkedMLP` & `Tiled VAE` disabled).
+
+| Verified Benchmark | Preset / Module | Measured Spark GB10 Result |
+| :--- | :--- | :--- |
+| **`uma_resident` (`pin_memory=False`)** | `orbit_x2v/uma.py` | `9.29 GiB` FL2VA cold load **`6.842 s → 1.197 s` (`5.716×`)**, **`-12.407 GiB`** RSS, **`-5.056 GiB`** sys peak |
+| **`LingBot-30B` Zero-Swap Resident** | `configs/uma_spark_moe_zero_swap_cache.json` | All `6,144` experts resident (`0` swap); FastCache yields `32.6%` denoise speedup |
+| **DiT First-Block Residual Step-Cache** | `MiniMini-H3-FL2VA` (`1024×576×124f`, 20 steps) | `th=0.08` skips `7/20` steps → **`1.517×`** (`248.6 s`, `30.48 dB`, `MR=0.983`); `th=0.12` skips `9/20` → **`1.779×`** (`211.9 s`, `27.83 dB`, `MR=0.989`) |
+| **Native `2K` (`2560×1440`) Regen2K Hanzi** | `MiniMini-H3-Regen2K` (`balanced` / `text_preserve`) | Untiled 2K 3-step refine succeeds (`70.73 GiB` sys peak) with crisp `居酒屋 / RAMEN / ラーメン` signage |
+| **`StageRPCServer` Loopback Stress** | `configs/uma_spark_disagg_hub.json` (`127.0.0.1:18920`) | 4 companion models resident in `23.07 GiB` (`38.22 GiB` sys peak); `qwen3vl_encode` P50 **`1502 / 2895 / 5913 ms`** (`K=1/2/4`, `1.29 ms` loopback wire overhead); `fast_vae_decode` P50 **`7532 / 10648 / 18189 ms`** |
+| **Blackwell `SM_121` NVFP4 Hybrid Edge** *(R&D)* | Experimental `nvfp4_hybrid_edge_w4a8` | **`300.4–301.4 s`** vs `362.0–364.7 s` W4A8 (`1.20–1.21×`, `14.84 GiB`), sharp Hanzi, retained for future Blackwell distilled release |
+
+---
+
+## 4. Target Presets & Experimental Scope
+
+### Target Hardware Presets (Pending Dedicated Card Acceptance on Physical Target SKUs)
+
+| Target Hardware | Recommended Preset / Flags | Expected Behavior |
+| :--- | :--- | :--- |
+| **RTX 5060 Ti 16G / 4060 Ti 16G** | `minimini_h3_fl2va_svdq_16g.json` (`keep_gpu_blocks: "auto"`) | All 50 FL2VA blocks resident on GPU; verify via `python scripts/verify_16g.py --run-fl2va` |
+| **RTX 3060 12G / 4070 12G** | `minimini_h3_fl2va_svdq_16g.json --vram-budget-gb 12.0` or `lingbot_lossless_12g.json` | Auto-resolves `keep_gpu_blocks=20` with 2-slot `FixedSlotBlockStreamer` (`dense_h3_ref2va_12g.json` peaked at `9.02 GiB`) |
+| **8G Entry GPUs** | `minimini_h3_fl2va_svdq_16g.json --vram-budget-gb 8.0` | Auto-resolves `keep_gpu_blocks=0` full streaming (`dense_h3_ref2va_8g.json` peaked at `4.89 GiB`) |
+| **RTX 5090 32G / Pro 5500 / 6000** | `minimini_h3_*_svdq_16g.json` + `orbit-x2v topology` | Full resident pipeline + `SharedWeightInferencePool` multi-stream concurrency |
+
+### Experimental Module Status
+
+| Module | Location | Verified | Pending |
+| :--- | :--- | :--- | :--- |
+| **`Wan22DualExpertAdapter`** | `orbit_x2v/adapters/wan22.py` | CPU boundary switching (`max_abs_diff = 0.0`) & config presets (`wan22_a14b_*.json`) | End-to-end 14B weight CLI wiring & timing (`orbit-x2v run` guards against direct invocation) |
+| **`UlyssesSP` (`SP=2/4`)** | `orbit_x2v/parallel/ulysses.py` | Single-process All-to-All SDPA functional parity on arbitrary sequence lengths (`test_engine_core.py`) | Multi-node physical NVLink/PCIe All-to-All wall-clock scaling |

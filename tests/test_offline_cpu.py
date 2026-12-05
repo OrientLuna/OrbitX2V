@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Portable CPU-only unit tests for OrbitX2V v0.3.0 (zero GPU / zero local weights required)."""
+"""Portable CPU-only unit tests for OrbitX2V v0.4.0 (zero GPU / zero local weights required)."""
 
 from __future__ import annotations
 
@@ -232,8 +232,11 @@ def test_cli_and_compile() -> None:
         check=True,
     )
     info = json.loads(res_info.stdout)
-    assert info["version"] == "0.3.0"
+    assert info["package"] == "orbit-x2v"
+    assert info["version"] == "0.4.0"
+    assert "uma_detection" in info and "resolved_policy" in info
     assert "magi2_single_48g_stepcache.json" in info["presets"]
+    assert "minimini_h3_fl2va_svdq_16g.json" in info["presets"]
 
     res_plan = subprocess.run(
         [

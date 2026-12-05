@@ -1,0 +1,107 @@
+"""Intra-GPU SharedWeightInferencePool using multi-CUDA-stream concurrent execution."""
+
+from __future__ import annotations
+
+import queue
+import threading
+import time
+from concurrent.futures import Future, ThreadPoolExecutor
+from typing import Any, Callable, Iterable
+
+import torch
+
+from ..backends.base import SharedWeightWorkerPool
+
+
+class SharedWeightInferencePool:
+    """Serve multiple concurrent requests against one read-only resident model on dedicated CUDA streams."""
+
+    def __init__(
+        self,
+        model: Any,
+        *,
+        max_workers: int = 2,
+        device: str | torch.device | None = None,
+        capacity_spec: SharedWeightWorkerPool | None = None,
+    ) -> None:
+        self.model = model
+        self.device = torch.device(
+            device if device is not None else ("cuda" if torch.cuda.is_available() else "cpu")
+        )
+        self.is_cuda = self.device.type == "cuda"
+        cap = capacity_spec.max_concurrent_workers if capacity_spec is not None else int(max_workers)
+        self.max_workers = max(1, min(int(max_workers), int(cap)))
+
+        self._streams: list[Any] = (
+            [torch.cuda.Stream(device=self.device) for _ in range(self.max_workers)]
+            if self.is_cuda
+            else [None] * self.max_workers
+        )
+        self._slot_q: queue.Queue[int] = queue.Queue()
+        for idx in range(self.max_workers):
+            self._slot_q.put(idx)
+
+        self._pool = ThreadPoolExecutor(max_workers=self.max_workers, thread_name_prefix="orbit-sw-pool")
+        self._lock = threading.Lock()
+        self._completed = 0
+        self._total_worker_ms = 0.0
+        self._peak_alloc_bytes = 0
+        self._closed = False
+
+    @property
+    def stats(self) -> dict[str, Any]:
+        with self._lock:
+            avg_ms = (self._total_worker_ms / self._completed) if self._completed > 0 else 0.0
+            return {
+                "max_workers": self.max_workers,
+                "device": str(self.device),
+                "completed_requests": self._completed,
+                "avg_worker_ms": round(avg_ms, 3),
+                "peak_allocated_mib": round(self._peak_alloc_bytes / (1024.0**2), 2),
+            }
+
+    def submit(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Future[Any]:
+        if self._closed:
+            raise RuntimeError("SharedWeightInferencePool has been closed")
+
+        def _task() -> Any:
+            slot = self._slot_q.get()
+            t0 = time.perf_counter()
+            try:
+                stream = self._streams[slot]
+                if self.is_cuda and stream is not None:
+                    with torch.cuda.stream(stream):
+                        with torch.inference_mode():
+                            res = fn(self.model, *args, **kwargs)
+                    stream.synchronize()
+                    alloc = torch.cuda.max_memory_allocated(self.device)
+                else:
+                    with torch.inference_mode():
+                        res = fn(self.model, *args, **kwargs)
+                    alloc = 0
+                dt_ms = (time.perf_counter() - t0) * 1000.0
+                with self._lock:
+                    self._completed += 1
+                    self._total_worker_ms += dt_ms
+                    self._peak_alloc_bytes = max(self._peak_alloc_bytes, alloc)
+                return res
+            finally:
+                self._slot_q.put(slot)
+
+        return self._pool.submit(_task)
+
+    def map_concurrent(self, fn: Callable[[Any, Any], Any], payloads: Iterable[Any]) -> list[Any]:
+        futures = [self.submit(fn, payload) for payload in payloads]
+        return [f.result() for f in futures]
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            self._pool.shutdown(wait=True)
+            self._streams.clear()
+
+    def __enter__(self) -> "SharedWeightInferencePool":
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()

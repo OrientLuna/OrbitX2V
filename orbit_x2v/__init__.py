@@ -1,59 +1,66 @@
-"""OrbitX2V: Expert-Granularity Tiered Streaming Engine for Fine-Grained Video DiT-MoE Models."""
+"""OrbitX2V: Finite-VRAM & Unified-Memory Streaming Engine for Dense & MoE Video DiT Models."""
 
-from .adapters.magi2 import (
-    Magi2DualGPUPipelineAdapter,
-    Magi2MoEAdapter,
-    Magi2NVFP4Store,
-    Magi2StreamingEngine,
-    allocate_magi2_tier1_from_priority,
-    compute_magi2_tier1_slots_per_layer,
-    plan_magi2_pruned_placement,
-)
-from .fusion_kernels import (
-    triton_residual_gate_rmsnorm_,
-    triton_rmsnorm_adaln_to_bf16,
-    triton_rmsnorm_rope_inplace,
-    triton_sage_fp8_full_attn,
-)
-from .hardware import (
-    HardwareProfile,
-    TierPlan,
-    auto_tune_plan,
-    detect_hardware,
-    probe_attention_backends,
-    read_cgroup_available_mb,
-)
-from .kernels_nvfp4 import triton_tiered_nvfp4_mh_moe_fwd, unswizzle_nvfp4_to_device_layout
-from .pinned_memory import ExactPinnedPool, align_page, fadvise_dontneed, malloc_trim
-from .step_cache import AdaptiveStepCache
-from .streamer import LayerStreamingEngine
-from .tiers import TieredExpertStore
+from __future__ import annotations
 
-__all__ = [
-    "HardwareProfile",
-    "TierPlan",
-    "auto_tune_plan",
-    "detect_hardware",
-    "probe_attention_backends",
-    "read_cgroup_available_mb",
-    "triton_rmsnorm_adaln_to_bf16",
-    "triton_residual_gate_rmsnorm_",
-    "triton_rmsnorm_rope_inplace",
-    "triton_sage_fp8_full_attn",
-    "ExactPinnedPool",
-    "align_page",
-    "fadvise_dontneed",
-    "malloc_trim",
-    "AdaptiveStepCache",
-    "LayerStreamingEngine",
-    "TieredExpertStore",
-    "Magi2DualGPUPipelineAdapter",
-    "Magi2MoEAdapter",
-    "Magi2NVFP4Store",
-    "Magi2StreamingEngine",
-    "allocate_magi2_tier1_from_priority",
-    "compute_magi2_tier1_slots_per_layer",
-    "plan_magi2_pruned_placement",
-    "triton_tiered_nvfp4_mh_moe_fwd",
-    "unswizzle_nvfp4_to_device_layout",
-]
+import importlib
+from typing import Any
+
+__version__ = "0.4.0"
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    # UMA hardware detection & resident policy (v0.4.0)
+    "UMARuntimePolicy": (".uma", "UMARuntimePolicy"),
+    "classify_uma_hardware": (".uma", "classify_uma_hardware"),
+    "detect_unified_memory": (".uma", "detect_unified_memory"),
+    "resolve_runtime_policy": (".uma", "resolve_runtime_policy"),
+    "effective_uma_free_bytes": (".uma", "effective_uma_free_bytes"),
+    # Hardware detection & auto-tuner
+    "HardwareProfile": (".hardware", "HardwareProfile"),
+    "TierPlan": (".hardware", "TierPlan"),
+    "auto_tune_plan": (".hardware", "auto_tune_plan"),
+    "detect_hardware": (".hardware", "detect_hardware"),
+    "probe_attention_backends": (".hardware", "probe_attention_backends"),
+    "read_cgroup_available_mb": (".hardware", "read_cgroup_available_mb"),
+    # General Triton fusion stack
+    "triton_rmsnorm_adaln_to_bf16": (".fusion_kernels", "triton_rmsnorm_adaln_to_bf16"),
+    "triton_residual_gate_rmsnorm_": (".fusion_kernels", "triton_residual_gate_rmsnorm_"),
+    "triton_rmsnorm_rope_inplace": (".fusion_kernels", "triton_rmsnorm_rope_inplace"),
+    "triton_sage_fp8_full_attn": (".fusion_kernels", "triton_sage_fp8_full_attn"),
+    # Pinned memory & expert-tiered streaming core
+    "ExactPinnedPool": (".pinned_memory", "ExactPinnedPool"),
+    "align_page": (".pinned_memory", "align_page"),
+    "fadvise_dontneed": (".pinned_memory", "fadvise_dontneed"),
+    "malloc_trim": (".pinned_memory", "malloc_trim"),
+    "AdaptiveStepCache": (".step_cache", "AdaptiveStepCache"),
+    "LayerStreamingEngine": (".streamer", "LayerStreamingEngine"),
+    "TieredExpertStore": (".tiers", "TieredExpertStore"),
+    # Adapters & NVFP4 kernels
+    "Magi2DualGPUPipelineAdapter": (".adapters.magi2", "Magi2DualGPUPipelineAdapter"),
+    "Magi2MoEAdapter": (".adapters.magi2", "Magi2MoEAdapter"),
+    "Magi2NVFP4Store": (".adapters.magi2", "Magi2NVFP4Store"),
+    "Magi2StreamingEngine": (".adapters.magi2", "Magi2StreamingEngine"),
+    "allocate_magi2_tier1_from_priority": (".adapters.magi2", "allocate_magi2_tier1_from_priority"),
+    "compute_magi2_tier1_slots_per_layer": (".adapters.magi2", "compute_magi2_tier1_slots_per_layer"),
+    "plan_magi2_pruned_placement": (".adapters.magi2", "plan_magi2_pruned_placement"),
+    "Wan22DualExpertAdapter": (".adapters.wan22", "Wan22DualExpertAdapter"),
+    "triton_tiered_nvfp4_mh_moe_fwd": (".kernels_nvfp4", "triton_tiered_nvfp4_mh_moe_fwd"),
+    "unswizzle_nvfp4_to_device_layout": (".kernels_nvfp4", "unswizzle_nvfp4_to_device_layout"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    target = _LAZY_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    mod_name, attr_name = target
+    mod = importlib.import_module(mod_name, __name__)
+    val = getattr(mod, attr_name)
+    globals()[name] = val
+    return val
+
+
+def __dir__() -> list[str]:
+    return sorted([*globals().keys(), *_LAZY_EXPORTS.keys()])
+
+
+__all__ = ["__version__", *_LAZY_EXPORTS.keys()]
