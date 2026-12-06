@@ -2,12 +2,92 @@
 
 from __future__ import annotations
 
+import importlib.metadata
 import json
 import logging
+import re
 from pathlib import Path
 from typing import Any
 
 import torch
+
+
+MIN_COMFY_KITCHEN_W3A8_VERSION = (0, 2, 42)
+
+
+def _parse_version_tuple(ver: str) -> tuple[int, ...]:
+    nums = [int(m) for m in re.findall(r"\d+", ver.split("+", 1)[0].split("-", 1)[0])]
+    return tuple(nums[:3]) if nums else (0, 0, 0)
+
+
+def _metadata_uses_w3a8_int8(metadata: dict[str, Any] | None) -> bool:
+    if not metadata:
+        return False
+    qmeta_raw = metadata.get("_quantization_metadata")
+    if isinstance(qmeta_raw, str):
+        try:
+            qmeta = json.loads(qmeta_raw)
+        except Exception:
+            qmeta = None
+        if isinstance(qmeta, dict):
+            layers = qmeta.get("layers", {})
+            if isinstance(layers, dict) and any(
+                isinstance(spec, dict) and spec.get("format") == "w3a8_int8"
+                for spec in layers.values()
+            ):
+                return True
+    elif isinstance(qmeta_raw, dict):
+        layers = qmeta_raw.get("layers", {})
+        if isinstance(layers, dict) and any(
+            isinstance(spec, dict) and spec.get("format") == "w3a8_int8"
+            for spec in layers.values()
+        ):
+            return True
+
+    quant_raw = metadata.get("quantization")
+    if isinstance(quant_raw, str) and "w3a8_int8" in quant_raw:
+        return True
+    return False
+
+
+def validate_w3a8_int8_runtime(metadata: dict[str, Any] | None, unet_path: str = "") -> None:
+    """Fail fast with a bilingual upgrade hint when a checkpoint uses `w3a8_int8` on an older ComfyUI/comfy-kitchen."""
+    if not _metadata_uses_w3a8_int8(metadata):
+        return
+
+    has_comfy_algo = False
+    try:
+        import comfy.quant_ops
+
+        has_comfy_algo = "w3a8_int8" in getattr(comfy.quant_ops, "QUANT_ALGOS", {})
+    except Exception:
+        has_comfy_algo = False
+
+    ck_ver_str = None
+    ck_ok = False
+    try:
+        ck_ver_str = importlib.metadata.version("comfy-kitchen")
+        ck_ok = _parse_version_tuple(ck_ver_str) >= MIN_COMFY_KITCHEN_W3A8_VERSION
+    except Exception:
+        ck_ok = False
+
+    if has_comfy_algo and ck_ok:
+        return
+
+    min_ver = ".".join(str(x) for x in MIN_COMFY_KITCHEN_W3A8_VERSION)
+    ckpt_label = Path(unet_path).name if unet_path else "checkpoint"
+    raise RuntimeError(
+        f"[{ckpt_label}] This checkpoint contains `w3a8_int8` (8-entry codebook) quantized layers, "
+        f"which require ComfyUI supporting `w3a8_int8` AND `comfy-kitchen>={min_ver}`.\n"
+        f"Detected runtime: comfy.quant_ops.QUANT_ALGOS['w3a8_int8']={has_comfy_algo}, "
+        f"comfy-kitchen={ck_ver_str or 'not installed'}.\n"
+        f"[中文提示] 该权重包含 128 层 `w3a8_int8`（8 项 codebook）量化层，旧版 ComfyUI 与 comfy-kitchen<=0.2.40 "
+        f"不支持并会在后续报 `Unsupported quantization format: w3a8_int8` 或 `codebook must have shape (16,), got (8,)`。\n"
+        f"请先升级后重试：\n"
+        f"  1) 将 ComfyUI 更新至支持 `w3a8_int8` 的版本；\n"
+        f"  2) 执行 `pip install -U \"comfy-kitchen>={min_ver}\"`"
+        f"（Windows 整合包：`python_embeded\\\\python.exe -m pip install -U \"comfy-kitchen>={min_ver}\"`）。"
+    )
 
 
 class SVDQuantBypassLinear(torch.nn.Module):
@@ -75,14 +155,22 @@ def load_pruned_diffusion_model(
     import comfy.ops
     import comfy.storage
     import comfy.utils
-    from .parallel_loader import load_safetensors_parallel
+    from .parallel_loader import load_safetensors_parallel, read_safetensors_header
 
     unet_path = str(unet_path)
     model_options = dict(model_options or {})
+    if unet_path.endswith(".safetensors"):
+        try:
+            header_meta = read_safetensors_header(unet_path).get("__metadata__")
+        except Exception:
+            header_meta = None
+        validate_w3a8_int8_runtime(header_meta, unet_path)
+
     if unet_path.endswith(".safetensors") and int(parallel_workers) > 1:
         sd, metadata = load_safetensors_parallel(unet_path, max_workers=int(parallel_workers))
     else:
         sd, metadata = comfy.utils.load_torch_file(unet_path, return_metadata=True)
+    validate_w3a8_int8_runtime(metadata, unet_path)
 
     dtype = model_options.get("dtype", None)
     custom_operations = model_options.get("custom_operations", None)

@@ -2,6 +2,21 @@
 
 All notable changes to **OrbitX2V (`orbit-x2v`)** are documented in this file.
 
+## [0.4.1] - 2026-12-06
+
+### Added
+- **Dense Throughput & Dual-GPU Data-Parallel Stack (`orbit_x2v/dense/`, `orbit_x2v/parallel/`)**:
+  - Upgraded `triton_sage_fp8_full_attn` in `orbit_x2v/fusion_kernels.py` with zero-copy strided QKV quantization and `mean(dim=1, dtype=torch.float32)` (`1.507×–1.559×` kernel speedup with `>50%` lower extra workspace VRAM) + `install_dense_sage_fp8` (`orbit_x2v/dense/fast_attention.py`).
+  - Added `DenseStepCache` (`orbit_x2v/dense/step_cache.py`) with explicit `b0_out.detach().clone()` anti-`_mod_gate`-aliasing guard (`1.49×–1.52×` standalone DiT speedup; `1.95×–2.30×` stacked with SageFP8).
+  - Extended `MiniMaxH3Runner` & `orbit-x2v dense` with persistent `resident=True`, Fast 24L BF16 VAE decode (`--fast-vae`), `--sage-fp8`, `--step-cache-thresh`, and `--ffmpeg-preset`.
+  - Added `MultiGPUDenseWorkerPool` (`orbit_x2v/parallel/multi_gpu_pool.py`), reaching **`89.64 videos/hr`** (`3.088 effective fps`, `1.994×` DP scaling, **`4.356×`** vs `v0.4.0` steady-state) across `2× RTX 4090 48 GiB`.
+- **Native `Ref2VA` CLI Routing**:
+  - Added `--task {auto,fl2va,ref2va}`, repeatable `--ref-image` / `--ref-audio`, and `--ref-image-size` to `orbit-x2v dense` and `MiniMaxH3Runner`, and updated `configs/*ref2va*.json` presets with `"task": "ref2va"`.
+
+### Fixed
+- **Pre-load `w3a8_int8` Dependency Guard (`orbit_x2v/dense/loader.py`)**: Fails fast with bilingual upgrade guidance before tensor loading when `MiniMini-H3-Ref2VA` (`w3a8_int8`) is loaded without `comfy-kitchen>=0.2.42` or a `w3a8_int8`-capable ComfyUI release; declared `comfy-kitchen>=0.2.42` under `[project.optional-dependencies].dense`.
+- **Physical `16 GB` GPU Stage-1 (`Qwen3-VL 32B`) Headroom (`orbit_x2v/dense/runner.py`)**: Automatically reserves `>= 3.5 GiB` during Stage 1 on physical 16G cards, enables `--fast-disk` on `<= 20 GiB` devices, and trims freed host heap pages via Linux `malloc_trim(0)`.
+
 ## [0.4.0] - 2026-12-04
 
 ### Added

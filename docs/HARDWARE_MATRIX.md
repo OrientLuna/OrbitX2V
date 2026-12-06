@@ -10,8 +10,9 @@ This document records verified hardware measurements and target deployment prese
 
 ### 1.1 Real Physical `RTX 5060 Ti 16GB` (`sm_120`, `30 GiB` Host RAM, `0` Swap)
 
-| Model & Preset | Workload | Peak VRAM (`NVML`) | Host Memory (`Cgroup / RSS`) | Measured Speed |
+| Model & Preset | Workload | Peak VRAM (`NVML`) | Host Memory (`Cgroup / RSS`) | Measured Speed / Runtime Note |
 | :--- | :--- | :---: | :---: | :--- |
+| **`MiniMini-H3-Ref2VA v1.0`** (`multi-image Ref2VA`) | `1024×576 × 124f`, 20 steps | `10.93 GiB` Stage-1 peak | Requires `comfy-kitchen>=0.2.42` (`w3a8_int8`) | Physical `15.48 GiB` CUDA GPU needs `reserve_vram >= 3.5 GiB` in Stage 1 (`orbit-x2v` auto-sets; ComfyUI users pass `--reserve-vram 3.5` when `comfy_aimdo` is off) |
 | **`LingBot-30B`** (`configs/lingbot_lossless_16g.json`, exact) | `832×480 × 73f`, 20 steps | `12.5 GiB` | `17.8 GiB` cgroup peak (`4.1 GiB` min free) | `685.5 s` denoise (`100%` lossless vs orig) |
 | **`LingBot-30B`** (`configs/lingbot_fastcache_16g.json`, fast) | `832×480 × 73f`, 20 steps (`sage_fp8`) | `14.6 GiB` | `13.5 GiB` cgroup peak | **`284.3 s`** denoise (`1.62×` faster) |
 | **`LingBot-30B`** (3-Shot Storyboard) | `832×480 × 219f` (`9.125 s`) | `13.7 GiB` | `17.5 GiB` cgroup peak | `554.0 s` / shot amortized (`44/120` skipped) |
@@ -56,9 +57,12 @@ Note: `--vram-budget-gb` tunes ComfyUI `reserve_vram` and `keep_gpu_blocks` to m
 | **`MAGI-2-114B NVFP4`** · Single `48G` StepCache (`magi2_single_48g_stepcache.json`) | `896×512` (`125f`) A+V | `43.3 GiB` | `37.2 GiB` | **`29.8 s/step` (`1.86×` vs `s1`)**, `24.84 dB / SSIM 0.976` |
 | **`MAGI-2-114B NVFP4`** · Single `48G` Pruned-60% (`magi2_single_48g_pruned60_stepcache.json`) | `896×512` (`125f`) A+V | `43.5 GiB` | **`13.0 GiB` (-65%)** | `29.9 s/step` (`1.85×`) |
 | **`MAGI-2-114B NVFP4`** · Dual `48G PP=2` StepCache (`magi2_dual_pp2_48g_stepcache.json`) | `896×512` (`125f`) A+V | `43.2 / 33.9 GiB` | `10.0 GiB` (`5.7 + 4.4`) | **`23.0 s/step` (`2.41×`)** vs `90.2 GiB` `96G` ref |
-| **`SharedWeightInferencePool`** (`33B` H3 base, `K=2` streams on `48G`) | Concurrent DiT forward | `-43%` vs serial duplicate | Shared read-only | Functional multi-stream parity verified |
+| **`SharedWeightInferencePool`** (`33B` H3 base, `K=2` streams on `48G`) | Concurrent DiT forward | `-43%` vs serial duplicate | Shared read-only | Functional multi-stream parity verified (`1.007×` on SM-saturated 4090) |
+| **`MiniMini-H3-FL2VA` End-to-End** (`1× 4090`, `v0.4.0` baseline) | `1024×576 × 124f` A+V (20 steps) | `19.53 GiB` | Stage-isolated reload | `174.94 s` (`20.58 videos/hr`) |
+| **`MiniMini-H3-FL2VA` End-to-End** (`1× 4090` Optimized Resident) | `resident` + Fast 24L VAE + Zero-Copy SageFP8 + StepCache(`0.08`) | `35.71 GiB` | Resident zero-reload | **`80.10 s`** (`44.95 videos/hr`, **`2.184×`** vs `v0.4.0`) |
+| **`MiniMini-H3-FL2VA` End-to-End** (`2× 4090 DP=2`, `MultiGPUDenseWorkerPool`) | 4 distinct `1024×576×124f` A+V jobs (`160.64 s` wall) | `35.71 / 35.70 GiB` | Resident per-GPU (optional CPU affinity) | **`89.64 videos/hr`** (`3.088 fps`, **`1.994×`** DP scaling, **`4.356×`** vs `v0.4.0`) |
 
-*\*Note: `MAGI-2` `24G / 272p` (`448×256`) is a VRAM boundary probe only; practical `114B` audio-video generation starts at `48 GB` (`540p`).*
+*\*Notes: `MAGI-2` `24G / 272p` (`448×256`) is a VRAM boundary probe only (practical `114B` A+V generation starts at `48 GB` `540p`). The RTX 4090 `MiniMini-H3-FL2VA` throughput ladder uses warm OS page-cache steady-state timing (excluding one-time cold disk reads); `SageFP8 + StepCache(0.08)` targets maximum throughput, whereas `StepCache(0.08)` alone preserves higher pixel-trajectory fidelity (~`1.5×` DiT speedup).*
 
 ---
 

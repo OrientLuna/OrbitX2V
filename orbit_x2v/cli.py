@@ -141,36 +141,84 @@ def _cmd_dense(args: argparse.Namespace) -> None:
     else:
         keep_gpu_blocks = raw_keep
 
+    fast_vae_path = args.fast_vae if args.fast_vae is not None else cfg.get("fast_video_vae_path")
+    if fast_vae_path and not Path(fast_vae_path).is_absolute():
+        cand = Path(fast_vae_path)
+        if cand.exists():
+            fast_vae_path = str(cand.resolve())
+        else:
+            for rel_vae in (
+                Path(models_dir) / cand,
+                Path(models_dir) / "vae" / cand.name,
+                Path(models_dir) / "regen_2k/vae_fast" / cand.name,
+            ):
+                if rel_vae.exists():
+                    fast_vae_path = str(rel_vae.resolve())
+                    break
+
+    resident_mode = bool(args.resident or cfg.get("resident", False))
+    stage1_budget = (
+        float(args.stage1_vram_budget_gb)
+        if args.stage1_vram_budget_gb is not None
+        else (float(cfg["stage1_vram_budget_gb"]) if cfg.get("stage1_vram_budget_gb") is not None else None)
+    )
+    fast_disk_opt = True if args.fast_disk else cfg.get("fast_disk")
+    ref_images = args.ref_image if args.ref_image else cfg.get("ref_images")
+    ref_audios = args.ref_audio if args.ref_audio else cfg.get("ref_audios")
+    if args.task and args.task != "auto":
+        eff_task = str(args.task)
+    elif ref_images or ref_audios:
+        eff_task = "ref2va"
+    else:
+        eff_task = str(cfg.get("task", "fl2va"))
+    ref_image_size = str(args.ref_image_size or cfg.get("ref_image_size", "match"))
+
     runner = MiniMaxH3Runner(
         comfyui_root=args.comfyui_root or cfg.get("comfyui_root") or str(DEFAULT_COMFYUI_ROOT),
         models_dir=models_dir,
         vram_budget_gb=float(args.vram_budget_gb if args.vram_budget_gb is not None else cfg.get("vram_budget_gb", 16.0)),
+        resident=resident_mode,
+        stage1_vram_budget_gb=stage1_budget,
+        fast_disk=fast_disk_opt,
     )
-    res = runner.generate(
-        unet_path=unet_path,
-        prompt=prompt_val,
-        output_mp4=args.output,
-        first_frame=args.first_frame,
-        last_frame=args.last_frame,
-        width=int(args.width if args.width is not None else cfg.get("width", 1024)),
-        height=int(args.height if args.height is not None else cfg.get("height", 576)),
-        length=int(args.length if args.length is not None else cfg.get("length", 124)),
-        steps=int(args.steps if args.steps is not None else cfg.get("steps", 20)),
-        sampler_name=str(args.sampler or cfg.get("sampler", "euler")),
-        scheduler_name=str(args.scheduler or cfg.get("scheduler", "simple")),
-        seed=int(args.seed if args.seed is not None else cfg.get("seed", 9202)),
-        clip_name=str(args.clip_name or cfg.get("clip_name", "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors")),
-        video_vae_name=str(args.video_vae or cfg.get("video_vae_name", "minimax_h3_video_vae_fp16.safetensors")),
-        audio_vae_name=str(args.audio_vae or cfg.get("audio_vae_name", "minimax_h3_audio_vae_fp32.safetensors")),
-        pruned_loader=bool(not args.no_pruned_loader and cfg.get("pruned_loader", True)),
-        keep_gpu_blocks=keep_gpu_blocks,
-        mlp_chunk_size=(
-            int(args.mlp_chunk_size)
-            if args.mlp_chunk_size is not None
-            else (int(cfg["mlp_chunk_size"]) if cfg.get("mlp_chunk_size") is not None else None)
-        ),
-        runtime_paradigm=cfg.get("runtime_paradigm"),
-    )
+    try:
+        res = runner.generate(
+            unet_path=unet_path,
+            prompt=prompt_val,
+            output_mp4=args.output,
+            first_frame=args.first_frame,
+            last_frame=args.last_frame,
+            task=eff_task,
+            ref_images=ref_images,
+            ref_audios=ref_audios,
+            ref_image_size=ref_image_size,
+            width=int(args.width if args.width is not None else cfg.get("width", 1024)),
+            height=int(args.height if args.height is not None else cfg.get("height", 576)),
+            length=int(args.length if args.length is not None else cfg.get("length", 124)),
+            steps=int(args.steps if args.steps is not None else cfg.get("steps", 20)),
+            sampler_name=str(args.sampler or cfg.get("sampler", "euler")),
+            scheduler_name=str(args.scheduler or cfg.get("scheduler", "simple")),
+            seed=int(args.seed if args.seed is not None else cfg.get("seed", 9202)),
+            clip_name=str(args.clip_name or cfg.get("clip_name", "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors")),
+            video_vae_name=str(args.video_vae or cfg.get("video_vae_name", "minimax_h3_video_vae_fp16.safetensors")),
+            audio_vae_name=str(args.audio_vae or cfg.get("audio_vae_name", "minimax_h3_audio_vae_fp32.safetensors")),
+            fast_video_vae_path=fast_vae_path,
+            pruned_loader=bool(not args.no_pruned_loader and cfg.get("pruned_loader", True)),
+            keep_gpu_blocks=keep_gpu_blocks,
+            mlp_chunk_size=(
+                int(args.mlp_chunk_size)
+                if args.mlp_chunk_size is not None
+                else (int(cfg["mlp_chunk_size"]) if cfg.get("mlp_chunk_size") is not None else None)
+            ),
+            runtime_paradigm=cfg.get("runtime_paradigm"),
+            sage_fp8_attention=bool(args.sage_fp8 or cfg.get("sage_fp8_attention", False)),
+            step_cache_thresh=float(
+                args.step_cache_thresh if args.step_cache_thresh is not None else cfg.get("step_cache_thresh", 0.0)
+            ),
+            ffmpeg_preset=str(args.ffmpeg_preset or cfg.get("ffmpeg_preset", "slow")),
+        )
+    finally:
+        runner.close()
     print(json.dumps(asdict(res), indent=2))
 
 
@@ -382,6 +430,12 @@ def main() -> None:
     p_dense.add_argument("--prompt-file", default=None)
     p_dense.add_argument("--first-frame", default=None)
     p_dense.add_argument("--last-frame", default=None)
+    p_dense.add_argument("--task", choices=["auto", "fl2va", "ref2va"], default=None)
+    p_dense.add_argument("--ref-image", action="append", default=None, help="Repeatable reference image (<Picture 1..N>)")
+    p_dense.add_argument("--ref-audio", action="append", default=None, help="Repeatable reference audio (<Audio 1..N>)")
+    p_dense.add_argument("--ref-image-size", choices=["match", "max"], default=None)
+    p_dense.add_argument("--stage1-vram-budget-gb", type=float, default=None)
+    p_dense.add_argument("--fast-disk", action="store_true")
     p_dense.add_argument("--width", type=int, default=None)
     p_dense.add_argument("--height", type=int, default=None)
     p_dense.add_argument("--length", type=int, default=None)
@@ -395,6 +449,11 @@ def main() -> None:
     p_dense.add_argument("--no-pruned-loader", action="store_true")
     p_dense.add_argument("--keep-gpu-blocks", type=str, default=None)
     p_dense.add_argument("--mlp-chunk-size", type=int, default=None)
+    p_dense.add_argument("--resident", action="store_true")
+    p_dense.add_argument("--sage-fp8", action="store_true")
+    p_dense.add_argument("--step-cache-thresh", type=float, default=None)
+    p_dense.add_argument("--fast-vae", default=None)
+    p_dense.add_argument("--ffmpeg-preset", default=None)
     p_dense.add_argument("--output", required=True)
     p_dense.set_defaults(func=_cmd_dense)
 

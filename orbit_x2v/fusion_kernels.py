@@ -119,12 +119,15 @@ if HAS_TRITON:
     # -----------------------------------------------------------------------
     @triton.jit
     def _quant_bshd_to_bhsd_fp8_blk64_kernel(
-        src_ptr,        # [B, S, H, D] bf16
+        src_ptr,        # [B, S, H, D] bf16 (may be strided along B, S, H; D stride == 1)
         mean_ptr,       # [B, H, D] fp32 (used when SUB_MEAN=True)
         dst_ptr,        # [B, H, S_pad, D] fp8e4nv
         scale_ptr,      # [B, H, N_BLK] fp32
         S: tl.int32,
         S_pad: tl.int32,
+        stride_b: tl.int64,
+        stride_s: tl.int64,
+        stride_h: tl.int64,
         H: tl.constexpr,
         D: tl.constexpr,
         SCALE_MULT: tl.constexpr,
@@ -139,7 +142,7 @@ if HAS_TRITON:
         offs_d = tl.arange(0, D)
         s_mask = offs_s < S
 
-        src_offs = ((b * S + offs_s[:, None]) * H + h) * D + offs_d[None, :]
+        src_offs = b * stride_b + offs_s[:, None] * stride_s + h * stride_h + offs_d[None, :]
         x = tl.load(src_ptr + src_offs, mask=s_mask[:, None], other=0.0).to(tl.float32)
         if SUB_MEAN:
             mu = tl.load(mean_ptr + bh * D + offs_d).to(tl.float32)
@@ -156,12 +159,15 @@ if HAS_TRITON:
 
     @triton.jit
     def _quant_v_per_channel_fp8_kernel(
-        v_ptr,          # [B, S, H, D] bf16
+        v_ptr,          # [B, S, H, D] bf16 (may be strided along B, S, H; D stride == 1)
         v_mean_ptr,     # [B, H, D] fp32
         v_fp8_ptr,      # [B, H, S_pad, D] fp8e4nv
         v_scale_ptr,    # [B, H, D] fp32
         S: tl.int32,
         S_pad: tl.int32,
+        stride_b: tl.int64,
+        stride_s: tl.int64,
+        stride_h: tl.int64,
         H: tl.constexpr,
         D: tl.constexpr,
         BLOCK_S: tl.constexpr = 128,
@@ -176,7 +182,7 @@ if HAS_TRITON:
         for s0 in range(0, S, BLOCK_S):
             offs_s = s0 + tl.arange(0, BLOCK_S)
             s_mask = offs_s < S
-            src_offs = ((b * S + offs_s[:, None]) * H + h) * D + offs_d[None, :]
+            src_offs = b * stride_b + offs_s[:, None] * stride_s + h * stride_h + offs_d[None, :]
             x = tl.load(v_ptr + src_offs, mask=s_mask[:, None], other=0.0).to(tl.float32)
             x = tl.where(s_mask[:, None], x - mu[None, :], 0.0)
             amax = tl.maximum(amax, tl.max(tl.abs(x), axis=0))
@@ -187,7 +193,7 @@ if HAS_TRITON:
         for s0 in range(0, S_pad, BLOCK_S):
             offs_s = s0 + tl.arange(0, BLOCK_S)
             s_mask = offs_s < S
-            src_offs = ((b * S + offs_s[:, None]) * H + h) * D + offs_d[None, :]
+            src_offs = b * stride_b + offs_s[:, None] * stride_s + h * stride_h + offs_d[None, :]
             x = tl.load(v_ptr + src_offs, mask=s_mask[:, None], other=0.0).to(tl.float32)
             x = tl.where(s_mask[:, None], (x - mu[None, :]) / v_sc[None, :], 0.0)
             q = x.to(tl.float8e4nv)
@@ -383,19 +389,23 @@ def triton_rmsnorm_rope_inplace(
 
 
 def triton_sage_fp8_full_attn(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
-    """sm_89+ SageAttention-FP8 Full: Smooth-K + Smooth-V, FP8 QK^T & FP8 PV for `(B, S, H, D)` BF16."""
+    """sm_89+ SageAttention-FP8 Full: Smooth-K + Smooth-V, FP8 QK^T & FP8 PV for `(B, S, H, D)` BF16 (strided-safe)."""
     _require_triton()
     b, s, h, d = (int(v) for v in q.shape)
     _check_pow2(d, "head_dim")
     if s == 0:
         return torch.empty_like(q)
+    # Only enforce innermost dim contiguous; strided split-QKV views avoid 3 extra copies & 2x VRAM.
+    q_s = q if q.stride(-1) == 1 else q.contiguous()
+    k_s = k if k.stride(-1) == 1 else k.contiguous()
+    v_s = v if v.stride(-1) == 1 else v.contiguous()
+
     s_pad = ((s + 127) // 128) * 128
     n_blk_64 = s_pad // 64
     sm_scale_log2e = float((d**-0.5) * 1.4426950408889634)
 
-    q_c, k_c, v_c = q.contiguous(), k.contiguous(), v.contiguous()
-    k_mean = k_c.float().mean(dim=1).contiguous()
-    v_mean = v_c.float().mean(dim=1).contiguous()
+    k_mean = k_s.mean(dim=1, dtype=torch.float32).contiguous()
+    v_mean = v_s.mean(dim=1, dtype=torch.float32).contiguous()
 
     q_fp8 = torch.empty((b, h, s_pad, d), dtype=torch.float8_e4m3fn, device=q.device)
     k_fp8 = torch.empty((b, h, s_pad, d), dtype=torch.float8_e4m3fn, device=q.device)
@@ -405,16 +415,22 @@ def triton_sage_fp8_full_attn(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor)
     v_sc = torch.empty((b, h, d), dtype=torch.float32, device=q.device)
 
     _quant_bshd_to_bhsd_fp8_blk64_kernel[(b * h, n_blk_64)](
-        q_c, k_mean, q_fp8, q_sc, s, s_pad, H=h, D=d, SCALE_MULT=sm_scale_log2e, SUB_MEAN=False, num_warps=4,
+        q_s, k_mean, q_fp8, q_sc, s, s_pad,
+        q_s.stride(0), q_s.stride(1), q_s.stride(2),
+        H=h, D=d, SCALE_MULT=sm_scale_log2e, SUB_MEAN=False, num_warps=4,
     )
     _quant_bshd_to_bhsd_fp8_blk64_kernel[(b * h, n_blk_64)](
-        k_c, k_mean, k_fp8, k_sc, s, s_pad, H=h, D=d, SCALE_MULT=1.0, SUB_MEAN=True, num_warps=4,
+        k_s, k_mean, k_fp8, k_sc, s, s_pad,
+        k_s.stride(0), k_s.stride(1), k_s.stride(2),
+        H=h, D=d, SCALE_MULT=1.0, SUB_MEAN=True, num_warps=4,
     )
     _quant_v_per_channel_fp8_kernel[(b * h,)](
-        v_c, v_mean, v_fp8, v_sc, s, s_pad, H=h, D=d, num_warps=4,
+        v_s, v_mean, v_fp8, v_sc, s, s_pad,
+        v_s.stride(0), v_s.stride(1), v_s.stride(2),
+        H=h, D=d, num_warps=4,
     )
 
-    out = torch.empty_like(q_c)
+    out = torch.empty((b, s, h, d), dtype=q.dtype, device=q.device)
     grid = lambda meta: (triton.cdiv(s, meta["BLOCK_M"]), b * h)
     _sage_fp8_full_fwd_kernel[grid](
         q_fp8, q_sc, k_fp8, k_sc, v_fp8, v_sc, v_mean, out, s, s_pad, H=h, D=d,

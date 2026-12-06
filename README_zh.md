@@ -1,4 +1,4 @@
-# OrbitX2V (`orbit-x2v`) · `v0.4.0`
+# OrbitX2V (`orbit-x2v`) · `v0.4.1`
 
 [English](README.md) | **简体中文**
 
@@ -40,7 +40,7 @@ OrbitX2V 支持与已适配架构同构的官方原生权重、社区微调/合�
 ## 快速上手
 
 ```bash
-# 安装核心包（按需选择 dense 或完整 lingbot 依赖）
+# 安装核心包（Ref2VA 的 8 项 codebook `w3a8_int8` 需搭配支持 `w3a8_int8` 的 ComfyUI 与 `comfy-kitchen>=0.2.42`）
 pip install -e ".[dense]"
 # 如需完整 LingBot MoE Triton 算子栈：
 # pip install -e ".[lingbot]"
@@ -48,7 +48,7 @@ pip install -e ".[dense]"
 # 1. 查看本机硬件探测策略与全部内置预设
 orbit-x2v info
 
-# 2. 运行 MiniMini-H3 / 同构 MiniMax-H3 稠密权重
+# 2. 运行 MiniMini-H3 / 同构 MiniMax-H3 稠密权重（>=32G 显卡可加 --resident --sage-fp8 --step-cache-thresh 0.08 加速）
 orbit-x2v dense \
   --preset configs/minimini_h3_fl2va_svdq_16g.json \
   --models-dir /path/to/models/minimax-h3 \
@@ -56,6 +56,9 @@ orbit-x2v dense \
   --first-frame keyframe.png \
   --prompt "Steady medium cinematic shot inside a dimly lit blacksmith forge." \
   --output outputs/fl2va_out.mp4
+
+# 原生多图/音频参考 Ref2VA 命令行（可重复传入 --ref-image 映射 <Picture 1..N> 与 --ref-audio 映射 <Audio 1..N>）：
+# orbit-x2v dense --preset configs/minimini_h3_ref2va_svdq_16g.json --models-dir /path/to/models/minimax-h3 --comfyui-root /path/to/ComfyUI --ref-image char.png --ref-image scene.png --prompt "<Picture 1> enters <Picture 2>..." --output outputs/ref2va_out.mp4
 
 # 3. 运行 LingBot-Video-MoE
 orbit-x2v run --preset configs/lingbot_fastcache_16g.json --prompt-file prompt.json --output outputs/lingbot_out.mp4

@@ -1,5 +1,6 @@
 {
   "route": "dense",
+  "task": "fl2va",
   "name": "minimini_h3_fl2va_svdq_16g",
   "release_version": "v1.0",
   "description": "MiniMini-H3-FL2VA-SVDQ v1.0 (motion-preserving <16 GiB resident preset)",

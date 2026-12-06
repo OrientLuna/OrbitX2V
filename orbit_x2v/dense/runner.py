@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import gc
 import os
 import subprocess
@@ -11,7 +12,7 @@ import time
 import wave
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 import torch
@@ -45,6 +46,81 @@ def _prepare_image_tensor(path: str | Path, width: int, height: int) -> torch.Te
     return torch.from_numpy(arr).unsqueeze(0).contiguous()
 
 
+def _load_image_tensor_raw(path: str | Path) -> torch.Tensor:
+    """Load RGB image as `[1, H, W, 3]` float32 `[0, 1]` without forcing aspect crop (for Ref2VA)."""
+    im = Image.open(path).convert("RGB")
+    arr = np.asarray(im, dtype=np.float32) / 255.0
+    return torch.from_numpy(arr).unsqueeze(0).contiguous()
+
+
+def _load_audio_tensor_dict(path: str | Path, *, target_sr: int = 32000) -> dict[str, Any]:
+    """Decode any ffmpeg-supported audio/video file into ComfyUI AUDIO dict `[1, 2, N]` float32."""
+    cmd = [
+        "ffmpeg", "-y", "-nostdin", "-v", "error",
+        "-i", str(path),
+        "-f", "f32le", "-acodec", "pcm_f32le",
+        "-ac", "2", "-ar", str(int(target_sr)),
+        "pipe:1",
+    ]
+    pcm_bytes = subprocess.check_output(cmd)
+    arr = np.frombuffer(pcm_bytes, dtype=np.float32).copy()
+    n_samples = len(arr) // 2
+    wav = torch.from_numpy(arr[: n_samples * 2].reshape(n_samples, 2).T).unsqueeze(0).contiguous()
+    return {"waveform": wav, "sample_rate": int(target_sr)}
+
+
+def _malloc_trim_linux() -> None:
+    """Return freed glibc heap arenas (after unloading 15G CLIP / 8.8G UNET) back to Linux OS."""
+    if not sys.platform.startswith("linux"):
+        return
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
+
+def resolve_stage_reserve_vram_gb(
+    total_vram_gb: float,
+    vram_budget_gb: float,
+    *,
+    stage: int = 2,
+    stage1_vram_budget_gb: float | None = None,
+) -> float:
+    """Compute ComfyUI `reserve_vram` in GiB, giving Stage-1 32B Qwen3-VL extra headroom on physical 16G GPUs."""
+    total = float(total_vram_gb)
+    budget = float(vram_budget_gb)
+    if total <= 0.0:
+        return 0.0
+
+    if stage == 1:
+        if stage1_vram_budget_gb is not None:
+            effective = max(8.0, float(stage1_vram_budget_gb) - 0.5)
+            return round(max(0.0, total - effective), 3)
+        if budget >= 40.0 and total <= budget + 1.0:
+            return 0.0
+        effective = max(8.0, budget - 0.8) if budget > 0 else total
+        if total <= 20.0 or budget <= 18.0:
+            # Physical 16G cards (~15.48 GiB CUDA visible) need >= 3.5 GiB headroom so 32B Qwen3-VL + multi-ref VAE don't OOM.
+            effective = min(effective, max(8.0, total - 3.5))
+        return round(max(0.0, total - effective), 3)
+
+    if budget >= 40.0 and total <= budget + 1.0:
+        return 0.0
+    if budget <= 0.0:
+        return 0.0
+    effective = max(8.0, budget - 0.8)
+    return round(max(0.0, total - effective), 3)
+
+
+def _apply_comfy_reserve_vram_gb(reserve_gb: float) -> None:
+    import comfy.cli_args
+    import comfy.model_management
+
+    res_val = round(max(0.0, float(reserve_gb)), 3)
+    comfy.cli_args.args.reserve_vram = res_val
+    comfy.model_management.EXTRA_RESERVED_VRAM = int(res_val * (1024**3))
+
+
 def _write_wav_pcm16(path: Path, waveform: np.ndarray, sample_rate: int) -> None:
     """Write [C, N] float32 [-1, 1] waveform to 16-bit PCM WAV using stdlib wave."""
     pcm = np.clip(waveform, -1.0, 1.0)
@@ -59,7 +135,14 @@ def _write_wav_pcm16(path: Path, waveform: np.ndarray, sample_rate: int) -> None
         wf.writeframes(interleaved.tobytes())
 
 
-def _mux_mp4(frames_u8: np.ndarray, waveform: np.ndarray, sample_rate: int, out_mp4: Path, fps: int = 24) -> None:
+def _mux_mp4(
+    frames_u8: np.ndarray,
+    waveform: np.ndarray,
+    sample_rate: int,
+    out_mp4: Path,
+    fps: int = 24,
+    preset: str = "slow",
+) -> None:
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
     t_len, h, w, _ = frames_u8.shape
     with tempfile.TemporaryDirectory() as tmpd:
@@ -70,7 +153,7 @@ def _mux_mp4(frames_u8: np.ndarray, waveform: np.ndarray, sample_rate: int, out_
             "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-r", str(fps), "-i", "pipe:0",
             "-i", str(wav_path),
             "-map", "0:v:0", "-map", "1:a:0",
-            "-c:v", "libx264", "-crf", "15", "-preset", "slow", "-pix_fmt", "yuv420p",
+            "-c:v", "libx264", "-crf", "15", "-preset", str(preset), "-pix_fmt", "yuv420p",
             "-c:a", "aac", "-b:a", "192k", "-t", f"{t_len / fps:.6f}",
             str(out_mp4),
         ]
@@ -132,10 +215,14 @@ class DenseGenerationResult:
     stage3_peak_allocated_mb: float
     torch_peak_allocated_mb: float
     torch_peak_reserved_mb: float
+    cache_skipped_steps: int = 0
+    cache_total_steps: int = 0
+    sage_fp8: bool = False
+    resident: bool = False
 
 
 class MiniMaxH3Runner:
-    """Headless 3-stage isolated MiniMax-H3 runner (no ComfyUI HTTP server required)."""
+    """Headless 3-stage isolated or persistent-resident MiniMax-H3 runner (no ComfyUI HTTP server required)."""
 
     def __init__(
         self,
@@ -144,10 +231,16 @@ class MiniMaxH3Runner:
         models_dir: str | Path = DEFAULT_MODELS_DIR,
         vram_budget_gb: float = 16.0,
         offline: bool = True,
+        resident: bool = False,
+        stage1_vram_budget_gb: float | None = None,
+        fast_disk: bool | None = None,
     ) -> None:
         self.comfyui_root = Path(comfyui_root).resolve()
         self.models_dir = Path(models_dir).resolve()
         self.vram_budget_gb = float(vram_budget_gb)
+        self.resident = bool(resident)
+        self.stage1_vram_budget_gb = float(stage1_vram_budget_gb) if stage1_vram_budget_gb is not None else None
+        self.fast_disk = fast_disk
         if not self.comfyui_root.exists():
             raise FileNotFoundError(
                 f"ComfyUI backend runtime not found at {self.comfyui_root}. Pass --comfyui-root or set ORBIT_X2V_COMFYUI_ROOT."
@@ -156,6 +249,26 @@ class MiniMaxH3Runner:
             os.environ.setdefault("HF_HUB_OFFLINE", "1")
         os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
         self._bootstrapped = False
+        self._resident_cache: dict[str, Any] = {}
+        self._total_vram_gb: float = 0.0
+
+    def close(self) -> None:
+        """Release any resident cached models and empty CUDA cache."""
+        if self._resident_cache:
+            self._resident_cache.clear()
+        if self._bootstrapped:
+            self._clear_vram()
+
+    def __enter__(self) -> "MiniMaxH3Runner":
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
+
+    def _should_enable_fast_disk(self, total_gb: float) -> bool:
+        if self.fast_disk is not None:
+            return bool(self.fast_disk)
+        return self.vram_budget_gb <= 20.0 or (total_gb > 0.0 and total_gb <= 20.0)
 
     def _bootstrap(self) -> None:
         if self._bootstrapped:
@@ -164,20 +277,30 @@ class MiniMaxH3Runner:
         if root_str not in sys.path:
             sys.path.insert(0, root_str)
 
+        total_gb = (
+            torch.cuda.get_device_properties(0).total_memory / (1024.0**3)
+            if torch.cuda.is_available()
+            else 0.0
+        )
+        self._total_vram_gb = float(total_gb)
+        enable_fast_disk = self._should_enable_fast_disk(total_gb)
+
         orig_argv = list(sys.argv)
-        sys.argv = [orig_argv[0], "--models-directory", str(self.models_dir), "--disable-comfy-compiler"]
+        boot_argv = [orig_argv[0], "--models-directory", str(self.models_dir), "--disable-comfy-compiler"]
+        if enable_fast_disk:
+            boot_argv.append("--fast-disk")
+        sys.argv = boot_argv
         try:
             import comfy.cli_args
             comfy.cli_args.args.models_directory = str(self.models_dir)
             comfy.cli_args.args.disable_comfy_compiler = True
-            if torch.cuda.is_available() and self.vram_budget_gb > 0:
-                total_gb = torch.cuda.get_device_properties(0).total_memory / (1024.0**3)
-                # Leave 0.8 GiB allocator/CUDA-context headroom inside budget.
-                effective_gb = max(8.0, self.vram_budget_gb - 0.8)
-                if total_gb > effective_gb:
-                    comfy.cli_args.args.reserve_vram = round(total_gb - effective_gb, 3)
+            if enable_fast_disk:
+                comfy.cli_args.args.fast_disk = True
+            reserve_gb = resolve_stage_reserve_vram_gb(total_gb, self.vram_budget_gb, stage=2)
+            comfy.cli_args.args.reserve_vram = reserve_gb
             import folder_paths  # noqa: F401
             import comfy.model_management  # noqa: F401
+            _apply_comfy_reserve_vram_gb(reserve_gb)
             import nodes  # noqa: F401
             import comfy_extras.nodes_minimax_h3  # noqa: F401
             import comfy_extras.nodes_custom_sampler  # noqa: F401
@@ -193,8 +316,82 @@ class MiniMaxH3Runner:
         comfy.model_management.unload_all_models()
         comfy.model_management.soft_empty_cache()
         gc.collect()
+        _malloc_trim_linux()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
+
+    @staticmethod
+    def _load_fast_video_vae(fast_vae_path: Path):
+        import comfy.sd
+        import comfy.utils
+
+        sd_fast = comfy.utils.load_torch_file(str(fast_vae_path))
+        vae = comfy.sd.VAE(sd=sd_fast, dtype=torch.bfloat16)
+        vae.vae_dtype = torch.bfloat16
+        vae.first_stage_model.to(torch.bfloat16)
+        del sd_fast
+        return vae
+
+    def _get_clip(self, clip_name: str):
+        import nodes
+
+        key = f"clip:{clip_name}"
+        if self.resident and key in self._resident_cache:
+            return self._resident_cache[key]
+        clip = nodes.CLIPLoader().load_clip(clip_name, type="minimax", device="default")[0]
+        if self.resident:
+            self._resident_cache[key] = clip
+        return clip
+
+    def _get_std_video_vae(self, video_vae_name: str):
+        import nodes
+
+        key = f"std_vae:{video_vae_name}"
+        if self.resident and key in self._resident_cache:
+            return self._resident_cache[key]
+        vae = nodes.VAELoader().load_vae(video_vae_name)[0]
+        if self.resident:
+            self._resident_cache[key] = vae
+        return vae
+
+    def _get_decode_video_vae(self, video_vae_name: str, fast_video_vae_path: str | Path | None):
+        if fast_video_vae_path is None:
+            return self._get_std_video_vae(video_vae_name)
+        fvp = Path(fast_video_vae_path)
+        key = f"fast_vae:{fvp.resolve()}"
+        if self.resident and key in self._resident_cache:
+            return self._resident_cache[key]
+        vae = self._load_fast_video_vae(fvp)
+        if self.resident:
+            self._resident_cache[key] = vae
+        return vae
+
+    def _get_audio_vae(self, audio_vae_name: str):
+        import nodes
+
+        key = f"audio_vae:{audio_vae_name}"
+        if self.resident and key in self._resident_cache:
+            return self._resident_cache[key]
+        vae = nodes.VAELoader().load_vae(audio_vae_name)[0]
+        if self.resident:
+            self._resident_cache[key] = vae
+        return vae
+
+    def _get_unet(self, unet_path: Path, *, pruned_loader: bool, parallel_workers: int):
+        import comfy.sd
+
+        key = f"unet:{unet_path.resolve()}:pruned={bool(pruned_loader)}"
+        if self.resident and key in self._resident_cache:
+            return self._resident_cache[key]
+        if pruned_loader:
+            from .loader import load_pruned_diffusion_model
+
+            mp = load_pruned_diffusion_model(unet_path, parallel_workers=int(parallel_workers))
+        else:
+            mp = comfy.sd.load_diffusion_model(str(unet_path))
+        if self.resident:
+            self._resident_cache[key] = mp
+        return mp
 
     @torch.no_grad()
     def generate(
@@ -205,6 +402,10 @@ class MiniMaxH3Runner:
         output_mp4: str | Path,
         first_frame: str | Path | None = None,
         last_frame: str | Path | None = None,
+        task: str = "fl2va",
+        ref_images: Sequence[str | Path] | None = None,
+        ref_audios: Sequence[str | Path] | None = None,
+        ref_image_size: str = "match",
         width: int = 1024,
         height: int = 576,
         length: int = 124,
@@ -215,25 +416,46 @@ class MiniMaxH3Runner:
         clip_name: str = "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
         video_vae_name: str = "minimax_h3_video_vae_fp16.safetensors",
         audio_vae_name: str = "minimax_h3_audio_vae_fp32.safetensors",
+        fast_video_vae_path: str | Path | None = None,
         pruned_loader: bool = True,
         keep_gpu_blocks: int | str | None = None,
         mlp_chunk_size: int | None = None,
         runtime_paradigm: str | None = None,
+        sage_fp8_attention: bool = False,
+        step_cache_thresh: float = 0.0,
+        step_cache_warmup: int = 4,
+        step_cache_tail: int = 3,
+        step_cache_max_skips: int = 2,
+        parallel_workers: int = 8,
+        ffmpeg_preset: str = "slow",
     ) -> DenseGenerationResult:
         self._bootstrap()
 
-        import comfy.sd
         import folder_paths
         import nodes
         from comfy_extras.nodes_audio import vae_decode_audio
         from comfy_extras.nodes_custom_sampler import BasicGuider, BasicScheduler, KSamplerSelect, RandomNoise, SamplerCustomAdvanced
-        from comfy_extras.nodes_minimax_h3 import MiniMaxH3ImageToVideo
+        from comfy_extras.nodes_minimax_h3 import MiniMaxH3ImageToVideo, MiniMaxH3ReferenceToVideo
         from ..uma import resolve_runtime_policy
-        from .loader import load_pruned_diffusion_model
+        from .fast_attention import install_dense_sage_fp8
+        from .step_cache import install_dense_step_cache
         from .streaming import FixedSlotBlockStreamer, install_sequence_chunked_mlp
+
+        ref_imgs_list = [p for p in (ref_images or ()) if p]
+        ref_auds_list = [p for p in (ref_audios or ()) if p]
+        eff_task = str(task or "fl2va").strip().lower()
+        if ref_imgs_list or ref_auds_list:
+            eff_task = "ref2va"
+        if eff_task == "ref2va" and not ref_imgs_list and not ref_auds_list:
+            raise ValueError(
+                "Ref2VA task requires at least one reference image (--ref-image <path>, repeatable for <Picture 1..N>) "
+                "or reference audio (--ref-audio <path>). / Ref2VA 模式至少需要提供一个参考图 (--ref-image) 或参考音频 (--ref-audio)。"
+            )
 
         policy = resolve_runtime_policy(0, override_paradigm=runtime_paradigm)
         if policy.paradigm == "uma_resident" and not policy.sequence_chunked_mlp and mlp_chunk_size is None:
+            eff_chunk_size = 0
+        elif self.vram_budget_gb >= 32.0 and mlp_chunk_size is None:
             eff_chunk_size = 0
         else:
             eff_chunk_size = 16384 if mlp_chunk_size is None else int(mlp_chunk_size)
@@ -241,38 +463,72 @@ class MiniMaxH3Runner:
         torch.cuda.reset_peak_memory_stats()
         t_all0 = time.perf_counter()
 
-        # Stage 1: Qwen3-VL text/vision encode + optional keyframe VAE encode -> vacate VRAM completely
+        # Stage 1: Qwen3-VL text/vision encode + keyframe/ref VAE encode (reserve extra VRAM on physical 16G GPUs)
         t1 = time.perf_counter()
-        self._clear_vram()
+        if not self.resident:
+            self._clear_vram()
+            s1_reserve = resolve_stage_reserve_vram_gb(
+                self._total_vram_gb,
+                self.vram_budget_gb,
+                stage=1,
+                stage1_vram_budget_gb=self.stage1_vram_budget_gb,
+            )
+            _apply_comfy_reserve_vram_gb(s1_reserve)
         torch.cuda.reset_peak_memory_stats()
-        clip = nodes.CLIPLoader().load_clip(clip_name, type="minimax", device="default")[0]
-        video_vae = nodes.VAELoader().load_vae(video_vae_name)[0]
-        ff_t = _prepare_image_tensor(first_frame, width, height) if first_frame is not None else None
-        lf_t = _prepare_image_tensor(last_frame, width, height) if last_frame is not None else None
-        positive, latent = MiniMaxH3ImageToVideo.execute(
-            clip, video_vae, prompt, width, height, length, first_frame=ff_t, last_frame=lf_t
-        )
-        s1_alloc_mb = torch.cuda.max_memory_allocated() / (1024**2)
-        s1_res_mb = torch.cuda.max_memory_reserved() / (1024**2)
-        del clip, video_vae, ff_t, lf_t
-        self._clear_vram()
+        try:
+            clip = self._get_clip(clip_name)
+            video_vae = self._get_std_video_vae(video_vae_name)
+            if eff_task == "ref2va":
+                ref_img_map = {f"ref_image_{i + 1}": _load_image_tensor_raw(p) for i, p in enumerate(ref_imgs_list)}
+                ref_aud_map = {f"ref_audio_{i + 1}": _load_audio_tensor_dict(p) for i, p in enumerate(ref_auds_list)}
+                s1_audio_vae = self._get_audio_vae(audio_vae_name) if ref_aud_map else None
+                positive, latent = MiniMaxH3ReferenceToVideo.execute(
+                    clip,
+                    prompt,
+                    width,
+                    height,
+                    length,
+                    ref_image_size=str(ref_image_size),
+                    vae=video_vae,
+                    audio_vae=s1_audio_vae,
+                    ref_images=ref_img_map or None,
+                    ref_audios=ref_aud_map or None,
+                )
+                del ref_img_map, ref_aud_map
+                if not self.resident and s1_audio_vae is not None:
+                    del s1_audio_vae
+            else:
+                ff_t = _prepare_image_tensor(first_frame, width, height) if first_frame is not None else None
+                lf_t = _prepare_image_tensor(last_frame, width, height) if last_frame is not None else None
+                positive, latent = MiniMaxH3ImageToVideo.execute(
+                    clip, video_vae, prompt, width, height, length, first_frame=ff_t, last_frame=lf_t
+                )
+                del ff_t, lf_t
+            s1_alloc_mb = torch.cuda.max_memory_allocated() / (1024**2)
+            s1_res_mb = torch.cuda.max_memory_reserved() / (1024**2)
+        finally:
+            if not self.resident:
+                _apply_comfy_reserve_vram_gb(
+                    resolve_stage_reserve_vram_gb(self._total_vram_gb, self.vram_budget_gb, stage=2)
+                )
+        if not self.resident:
+            del clip, video_vae
+            self._clear_vram()
         s1_time = time.perf_counter() - t1
 
-        # Stage 2: Load Pruned+SVDQuant UNET cleanly and denoise -> vacate VRAM completely
+        # Stage 2: Load Pruned+SVDQuant UNET cleanly and denoise (with optional SageFP8 + Step-Cache)
         t2 = time.perf_counter()
         torch.cuda.reset_peak_memory_stats()
         unet_p = Path(unet_path)
         if not unet_p.is_absolute():
             unet_p = Path(folder_paths.get_full_path_or_raise("diffusion_models", str(unet_path)))
-        if pruned_loader:
-            model_patcher = load_pruned_diffusion_model(unet_p)
-        else:
-            model_patcher = comfy.sd.load_diffusion_model(str(unet_p))
+        model_patcher = self._get_unet(unet_p, pruned_loader=pruned_loader, parallel_workers=parallel_workers)
 
         dm = model_patcher.model.diffusion_model
-        if eff_chunk_size > 0:
+        blocks = getattr(dm, "blocks", [])
+        if blocks and (eff_chunk_size > 0 or hasattr(blocks[0].mlp, "chunk_size")):
             install_sequence_chunked_mlp(model_patcher, chunk_size=eff_chunk_size)
-        n_blocks = len(getattr(dm, "blocks", []))
+        n_blocks = len(blocks)
         resolved_keep = resolve_keep_gpu_blocks(
             self.vram_budget_gb, n_blocks, keep_gpu_blocks, runtime_paradigm=policy.paradigm
         )
@@ -284,43 +540,73 @@ class MiniMaxH3Runner:
             model_patcher.load = lambda *a, **kw: None
             model_patcher.model_size = lambda: 0
 
+        sage_handle = install_dense_sage_fp8(model_patcher) if sage_fp8_attention else None
+        cache_handle = (
+            install_dense_step_cache(
+                model_patcher,
+                thresh=float(step_cache_thresh),
+                warmup_steps=int(step_cache_warmup),
+                tail_steps=int(step_cache_tail),
+                max_consecutive_skips=int(step_cache_max_skips),
+                total_steps=int(steps),
+            )
+            if float(step_cache_thresh) > 0.0
+            else None
+        )
+
+        cache_skipped = 0
+        cache_total = int(steps)
         try:
             sigmas = BasicScheduler.execute(model_patcher, scheduler_name, int(steps), 1.0)[0]
             sampler = KSamplerSelect.execute(sampler_name)[0]
             noise = RandomNoise.execute(int(seed))[0]
             guider = BasicGuider.execute(model_patcher, positive)[0]
             out_latent, _ = SamplerCustomAdvanced.execute(noise, guider, sampler, sigmas, latent)
+            if cache_handle is not None:
+                st = cache_handle.stats
+                cache_skipped = st.steps_cached
+                cache_total = st.steps_total
         finally:
+            if cache_handle is not None:
+                cache_handle.uninstall()
+            if sage_handle is not None:
+                sage_handle.uninstall()
             model_patcher.load = orig_load
             model_patcher.model_size = orig_model_size
             if streamer is not None:
                 streamer.close()
         s2_alloc_mb = torch.cuda.max_memory_allocated() / (1024**2)
         s2_res_mb = torch.cuda.max_memory_reserved() / (1024**2)
-        del dm, model_patcher, guider, noise, sampler, sigmas, positive, latent
-        self._clear_vram()
+        del guider, noise, sampler, sigmas, positive, latent
+        if not self.resident:
+            del dm, model_patcher
+            self._clear_vram()
         s2_time = time.perf_counter() - t2
 
-        # Stage 3: Sequential Video VAE decode + Audio VAE decode -> mux MP4
+        # Stage 3: Video VAE decode (Fast 24L or Std 36L) + Audio VAE decode -> mux MP4
         t3 = time.perf_counter()
         torch.cuda.reset_peak_memory_stats()
-        video_vae = nodes.VAELoader().load_vae(video_vae_name)[0]
-        images = nodes.VAEDecode().decode(video_vae, out_latent)[0]
+        dec_vae = self._get_decode_video_vae(video_vae_name, fast_video_vae_path)
+        images = nodes.VAEDecode().decode(dec_vae, out_latent)[0]
         frames_u8 = (torch.clamp(images, 0.0, 1.0) * 255.0).round().to(torch.uint8).cpu().numpy()
-        del video_vae, images
-        self._clear_vram()
+        del images
+        if not self.resident:
+            del dec_vae
+            self._clear_vram()
 
-        audio_vae = nodes.VAELoader().load_vae(audio_vae_name)[0]
+        audio_vae = self._get_audio_vae(audio_vae_name)
         audio_out = vae_decode_audio(audio_vae, out_latent)
         waveform = audio_out["waveform"][0].detach().float().cpu().numpy()
         sr = int(audio_out["sample_rate"])
         s3_alloc_mb = torch.cuda.max_memory_allocated() / (1024**2)
         s3_res_mb = torch.cuda.max_memory_reserved() / (1024**2)
-        del audio_vae, audio_out, out_latent
-        self._clear_vram()
+        del audio_out, out_latent
+        if not self.resident:
+            del audio_vae
+            self._clear_vram()
 
         out_path = Path(output_mp4)
-        _mux_mp4(frames_u8, waveform, sr, out_path, fps=24)
+        _mux_mp4(frames_u8, waveform, sr, out_path, fps=24, preset=ffmpeg_preset)
         s3_time = time.perf_counter() - t3
 
         return DenseGenerationResult(
@@ -341,4 +627,8 @@ class MiniMaxH3Runner:
             stage3_peak_allocated_mb=round(s3_alloc_mb, 2),
             torch_peak_allocated_mb=round(max(s1_alloc_mb, s2_alloc_mb, s3_alloc_mb), 2),
             torch_peak_reserved_mb=round(max(s1_res_mb, s2_res_mb, s3_res_mb), 2),
+            cache_skipped_steps=cache_skipped,
+            cache_total_steps=cache_total,
+            sage_fp8=bool(sage_fp8_attention),
+            resident=bool(self.resident),
         )

@@ -64,6 +64,38 @@ def test_load_minimini_fl2va_unet() -> None:
     print("STANDALONE_DENSE_LOADER_TESTS_PASSED")
 
 
+def test_validate_w3a8_int8_runtime_checks_comfy_and_kitchen(monkeypatch) -> None:
+    import importlib.metadata
+    import json
+    import types
+    import pytest
+    from orbit_x2v.dense.loader import validate_w3a8_int8_runtime
+
+    non_w3a8 = {"_quantization_metadata": json.dumps({"layers": {"b.0": {"format": "asym_w4a8_int8"}}})}
+    validate_w3a8_int8_runtime(non_w3a8, "fl2va.safetensors")
+
+    w3a8_meta = {"_quantization_metadata": json.dumps({"layers": {"b.10": {"format": "w3a8_int8"}}})}
+    comfy_pkg = types.ModuleType("comfy")
+    quant_ops_mod = types.ModuleType("comfy.quant_ops")
+    quant_ops_mod.QUANT_ALGOS = {"asym_w4a8_int8": object(), "w3a8_int8": object()}
+    comfy_pkg.quant_ops = quant_ops_mod
+    monkeypatch.setitem(sys.modules, "comfy", comfy_pkg)
+    monkeypatch.setitem(sys.modules, "comfy.quant_ops", quant_ops_mod)
+    monkeypatch.setattr(importlib.metadata, "version", lambda pkg: "0.2.42" if pkg == "comfy-kitchen" else "1.0.0")
+    validate_w3a8_int8_runtime(w3a8_meta, "ref2va.safetensors")
+
+    # Old comfy-kitchen <= 0.2.40 must fail fast with explicit bilingual upgrade instructions
+    monkeypatch.setattr(importlib.metadata, "version", lambda pkg: "0.2.40")
+    with pytest.raises(RuntimeError, match="comfy-kitchen>=0.2.42"):
+        validate_w3a8_int8_runtime(w3a8_meta, "ref2va.safetensors")
+
+    # Old ComfyUI lacking w3a8_int8 in QUANT_ALGOS must also fail fast cleanly
+    quant_ops_mod.QUANT_ALGOS = {"asym_w4a8_int8": object()}
+    monkeypatch.setattr(importlib.metadata, "version", lambda pkg: "0.2.42")
+    with pytest.raises(RuntimeError, match="w3a8_int8"):
+        validate_w3a8_int8_runtime(w3a8_meta, "ref2va.safetensors")
+
+
 if __name__ == "__main__":
     test_svdquant_bypass_linear_math()
     test_load_minimini_fl2va_unet()

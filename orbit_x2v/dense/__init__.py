@@ -1,7 +1,9 @@
 """Dense Pruned+SVDQuant MiniMax-H3 inference & ComfyUI-compatible loader."""
 
-from .loader import SVDQuantBypassLinear, load_pruned_diffusion_model
+from .fast_attention import DenseSageFP8Handle, install_dense_sage_fp8
+from .loader import SVDQuantBypassLinear, load_pruned_diffusion_model, validate_w3a8_int8_runtime
 from .parallel_loader import load_safetensors_parallel, read_safetensors_header
+from .step_cache import DenseStepCache, StepCacheStats, install_dense_step_cache
 from .streaming import (
     FixedSlotBlockStreamer,
     MmapHostPinnedRegion,
@@ -12,10 +14,16 @@ from .streaming import (
 __all__ = [
     "SVDQuantBypassLinear",
     "load_pruned_diffusion_model",
+    "validate_w3a8_int8_runtime",
     "load_safetensors_parallel",
     "read_safetensors_header",
     "SequenceChunkedMLP",
     "install_sequence_chunked_mlp",
     "MmapHostPinnedRegion",
     "FixedSlotBlockStreamer",
+    "DenseSageFP8Handle",
+    "install_dense_sage_fp8",
+    "DenseStepCache",
+    "StepCacheStats",
+    "install_dense_step_cache",
 ]

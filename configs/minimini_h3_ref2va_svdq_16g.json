@@ -1,5 +1,6 @@
 {
   "route": "dense",
+  "task": "ref2va",
   "name": "minimini_h3_ref2va_svdq_16g",
   "release_version": "v1.0",
   "description": "MiniMini-H3-Ref2VA-SVDQ v1.0 (33B multimodal reference <16 GiB resident preset)",

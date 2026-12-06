@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "orbit-x2v"
-version = "0.4.0"
+version = "0.4.1"
 description = "Finite-VRAM and Unified-Memory streaming engine for generative video and audio-video models (MiniMini-H3, LingBot-30B, MAGI-2-114B NVFP4, DGX Spark UMA)."
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -46,6 +46,7 @@ dense = [
     "torch>=2.4",
     "safetensors>=0.4",
     "huggingface-hub>=0.24",
+    "comfy-kitchen>=0.2.42",
 ]
 lingbot = [
     "torch>=2.4",

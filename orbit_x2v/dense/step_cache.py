@@ -1,0 +1,243 @@
+"""First-Block Residual DiT Step-Cache for Dense MiniMax-H3 (in-place _mod_gate safe)."""
+
+from __future__ import annotations
+
+import threading
+import types
+from dataclasses import dataclass
+from typing import Any
+
+import torch
+
+
+@dataclass
+class StepCacheStats:
+    steps_total: int = 0
+    steps_cached: int = 0
+
+    @property
+    def skip_rate(self) -> float:
+        return (self.steps_cached / self.steps_total) if self.steps_total > 0 else 0.0
+
+
+class DenseStepCache:
+    """First-block residual DiT step cache with explicit `_mod_gate` in-place anti-aliasing clone."""
+
+    def __init__(
+        self,
+        model_patcher: Any,
+        *,
+        thresh: float = 0.08,
+        warmup_steps: int = 4,
+        tail_steps: int = 3,
+        max_consecutive_skips: int = 2,
+        total_steps: int | None = None,
+    ) -> None:
+        self.dm = model_patcher.model.diffusion_model if hasattr(model_patcher, "model") else model_patcher
+        if not hasattr(self.dm, "_run_blocks") or not hasattr(self.dm, "blocks"):
+            raise ValueError("DenseStepCache requires a MiniMax-H3 diffusion_model with _run_blocks and blocks")
+
+        self.thresh = float(thresh)
+        self.warmup_steps = max(1, int(warmup_steps))
+        self.tail_steps = max(0, int(tail_steps))
+        self.max_consecutive_skips = max(0, int(max_consecutive_skips))
+        self.default_total_steps = int(total_steps) if total_steps is not None else None
+
+        self._orig_run_blocks = getattr(self.dm, "_orbit_step_cache_orig_run_blocks", self.dm._run_blocks)
+        self._tls = threading.local()
+        self._stats = StepCacheStats()
+        self._lock = threading.Lock()
+        self._installed = False
+
+    def _state(self) -> dict[str, Any]:
+        st = getattr(self._tls, "state", None)
+        if st is None:
+            st = {
+                "prev_b0": None,
+                "cached_residual": None,
+                "consec_skips": 0,
+                "call_idx": 0,
+                "prev_sigma": None,
+                "steps_total": 0,
+                "steps_cached": 0,
+            }
+            self._tls.state = st
+        return st
+
+    def reset(self) -> None:
+        st = self._state()
+        st["prev_b0"] = None
+        st["cached_residual"] = None
+        st["consec_skips"] = 0
+        st["call_idx"] = 0
+        st["prev_sigma"] = None
+
+    @property
+    def stats(self) -> StepCacheStats:
+        with self._lock:
+            return StepCacheStats(steps_total=self._stats.steps_total, steps_cached=self._stats.steps_cached)
+
+    @staticmethod
+    def _resolve_step_progress(
+        transformer_options: dict[str, Any] | None,
+        st: dict[str, Any],
+        default_total_steps: int | None,
+    ) -> tuple[int, int | None]:
+        opts = transformer_options or {}
+        sigmas = opts.get("sample_sigmas")
+        cur_sigma_t = opts.get("sigmas")
+        if sigmas is not None and cur_sigma_t is not None and sigmas.numel() >= 2 and cur_sigma_t.numel() >= 1:
+            cur_sigma = float(cur_sigma_t.flatten()[0].item())
+            if st["prev_sigma"] is not None and cur_sigma > st["prev_sigma"] + 1e-6:
+                # New sampling trajectory started with a higher noise level -> clear stale residuals.
+                st["prev_b0"] = None
+                st["cached_residual"] = None
+                st["consec_skips"] = 0
+            st["prev_sigma"] = cur_sigma
+            idx = int((sigmas.float().to(cur_sigma_t.device) - cur_sigma).abs().argmin().item())
+            total = int(sigmas.numel()) - 1
+            if idx == 0:
+                st["prev_b0"] = None
+                st["cached_residual"] = None
+                st["consec_skips"] = 0
+            return idx, total
+
+        idx = int(st["call_idx"])
+        st["call_idx"] = idx + 1
+        return idx, default_total_steps
+
+    def _run_block_single(self, block: Any, idx: int, h: Any, t_emb: Any, mod_segments: Any, rope_freqs: Any, transformer_options: dict[str, Any]):
+        patches_replace = transformer_options.get("patches_replace", {})
+        blocks_replace = patches_replace.get("dit", {})
+        transformer_options["block_index"] = idx
+        if ("double_block", idx) in blocks_replace:
+            def block_wrap(args):
+                return {
+                    "img": block(
+                        args["img"],
+                        args["t_emb"],
+                        args["mod_segments"],
+                        args["rope_freqs"],
+                        transformer_options=args["transformer_options"],
+                        attention=args.get("attention"),
+                    )
+                }
+
+            return blocks_replace[("double_block", idx)](
+                {
+                    "img": h,
+                    "t_emb": t_emb,
+                    "mod_segments": mod_segments,
+                    "rope_freqs": rope_freqs,
+                    "layout": transformer_options.get("minimax_h3_layout"),
+                    "transformer_options": transformer_options,
+                },
+                {"original_block": block_wrap},
+            )["img"]
+        return block(h, t_emb, mod_segments, rope_freqs, transformer_options=transformer_options)
+
+    def _wrapped_run_blocks(self, dm_self: Any, h: Any, t_emb: Any, mod_segments: Any, layout: Any, transformer_options: dict[str, Any]):
+        if self.thresh <= 0.0 or len(dm_self.blocks) <= 1:
+            return self._orig_run_blocks(h, t_emb, mod_segments, layout, transformer_options)
+
+        import comfy.ldm.minimax.model as mm_model
+        import comfy.model_prefetch
+
+        st = self._state()
+        step_idx, total_steps = self._resolve_step_progress(transformer_options, st, self.default_total_steps)
+        in_tail = total_steps is not None and step_idx >= max(0, total_steps - self.tail_steps)
+
+        device = h.device
+        rope_freqs = mm_model.rope_rotation_table(dm_self.rope_freqs(layout.position_ids, device), h.dtype)
+        blocks_list = list(dm_self.blocks)
+        prefetch_queue = comfy.model_prefetch.make_prefetch_queue(blocks_list, device, transformer_options)
+
+        # Always run block 0 faithfully to measure relative dynamics
+        comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, blocks_list[0], malloc_scope="block")
+        b0_out = self._run_block_single(blocks_list[0], 0, h, t_emb, mod_segments, rope_freqs, transformer_options)
+        # CRITICAL: `_mod_gate` mutates `h` in place across blocks[1:]. Clone b0_out NOW before tail executes!
+        b0_snap = b0_out.detach().clone()
+
+        can_skip = (
+            step_idx >= self.warmup_steps
+            and not in_tail
+            and st["prev_b0"] is not None
+            and st["cached_residual"] is not None
+            and st["consec_skips"] < self.max_consecutive_skips
+            and st["prev_b0"].shape == b0_snap.shape
+        )
+
+        hit = False
+        if can_skip:
+            diff = (b0_snap - st["prev_b0"]).float().abs().mean()
+            denom = b0_snap.float().abs().mean().clamp(min=1e-6)
+            rel_diff = float((diff / denom).item())
+            if rel_diff < self.thresh:
+                hit = True
+                st["consec_skips"] += 1
+                comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, None, malloc_scope="block")
+                out = b0_snap + st["cached_residual"].to(device=b0_snap.device, dtype=b0_snap.dtype)
+                with self._lock:
+                    self._stats.steps_total += 1
+                    self._stats.steps_cached += 1
+                return out
+
+        # Cache miss / warmup / tail: run blocks[1:] cleanly and store fresh residual
+        h_tail = b0_out
+        for idx in range(1, len(blocks_list)):
+            blk = blocks_list[idx]
+            comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, blk, malloc_scope="block")
+            h_tail = self._run_block_single(blk, idx, h_tail, t_emb, mod_segments, rope_freqs, transformer_options)
+        comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, None, malloc_scope="block")
+
+        st["prev_b0"] = b0_snap
+        st["cached_residual"] = (h_tail - b0_snap).detach().clone()
+        st["consec_skips"] = 0
+        with self._lock:
+            self._stats.steps_total += 1
+        return h_tail
+
+    def install(self) -> "DenseStepCache":
+        if not self._installed:
+            cache = self
+
+            def _bound_run(dm_self: Any, h: Any, t_emb: Any, mod_segments: Any, layout: Any, transformer_options: dict[str, Any]):
+                return cache._wrapped_run_blocks(dm_self, h, t_emb, mod_segments, layout, transformer_options)
+
+            self.dm._orbit_step_cache_orig_run_blocks = self._orig_run_blocks
+            self.dm._run_blocks = types.MethodType(_bound_run, self.dm)
+            self._installed = True
+        return self
+
+    def uninstall(self) -> None:
+        if self._installed:
+            if hasattr(self.dm, "_orbit_step_cache_orig_run_blocks"):
+                delattr(self.dm, "_orbit_step_cache_orig_run_blocks")
+            self.dm._run_blocks = self._orig_run_blocks
+            self._installed = False
+
+    def __enter__(self) -> "DenseStepCache":
+        return self.install()
+
+    def __exit__(self, *_: Any) -> None:
+        self.uninstall()
+
+
+def install_dense_step_cache(
+    model_patcher: Any,
+    *,
+    thresh: float = 0.08,
+    warmup_steps: int = 4,
+    tail_steps: int = 3,
+    max_consecutive_skips: int = 2,
+    total_steps: int | None = None,
+) -> DenseStepCache:
+    """Install and return an active `DenseStepCache` handle on `model_patcher`."""
+    return DenseStepCache(
+        model_patcher,
+        thresh=thresh,
+        warmup_steps=warmup_steps,
+        tail_steps=tail_steps,
+        max_consecutive_skips=max_consecutive_skips,
+        total_steps=total_steps,
+    ).install()

@@ -1,4 +1,4 @@
-# OrbitX2V (`orbit-x2v`) · `v0.4.0`
+# OrbitX2V (`orbit-x2v`) · `v0.4.1`
 
 **English** | [简体中文](README_zh.md)
 
@@ -40,7 +40,7 @@ For exact measurements, per-GPU VRAM/RAM budgets, and scheduling internals, see 
 ## Quick Start
 
 ```bash
-# Install core engine (+ optional dense or lingbot dependencies)
+# Install core engine (+ optional dense or lingbot dependencies; Ref2VA `w3a8_int8` requires `comfy-kitchen>=0.2.42` + ComfyUI supporting `w3a8_int8`)
 pip install -e ".[dense]"
 # Or with full LingBot Triton stack:
 # pip install -e ".[lingbot]"
@@ -48,7 +48,7 @@ pip install -e ".[dense]"
 # 1. Inspect detected hardware, runtime policy, and built-in presets
 orbit-x2v info
 
-# 2. Run Dense MiniMini-H3 / MiniMax-H3 checkpoints
+# 2. Run Dense MiniMini-H3 / MiniMax-H3 checkpoints (FL2VA / Ref2VA; add --resident --sage-fp8 --step-cache-thresh 0.08 on >=32G GPUs)
 orbit-x2v dense \
   --preset configs/minimini_h3_fl2va_svdq_16g.json \
   --models-dir /path/to/models/minimax-h3 \
@@ -56,6 +56,9 @@ orbit-x2v dense \
   --first-frame keyframe.png \
   --prompt "Steady medium cinematic shot inside a dimly lit blacksmith forge." \
   --output outputs/fl2va_out.mp4
+
+# Native Ref2VA CLI (maps repeatable --ref-image to <Picture 1..N> and --ref-audio to <Audio 1..N>):
+# orbit-x2v dense --preset configs/minimini_h3_ref2va_svdq_16g.json --models-dir /path/to/models/minimax-h3 --comfyui-root /path/to/ComfyUI --ref-image char.png --ref-image scene.png --prompt "<Picture 1> enters <Picture 2>..." --output outputs/ref2va_out.mp4
 
 # 3. Run LingBot-Video-MoE
 orbit-x2v run --preset configs/lingbot_fastcache_16g.json --prompt-file prompt.json --output outputs/lingbot_out.mp4
