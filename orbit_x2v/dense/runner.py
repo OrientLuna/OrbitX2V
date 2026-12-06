@@ -375,9 +375,12 @@ class MiniMaxH3Runner:
             comfy.model_management.unload_all_models()
 
         comfy.model_management.soft_empty_cache()
-        for p in drop_cache_paths:
-            if p:
-                fadvise_dontneed(p)
+        if drop_cache_paths:
+            from .loader import _should_drop_page_cache
+
+            for p in drop_cache_paths:
+                if p and _should_drop_page_cache(p):
+                    fadvise_dontneed(p)
         gc.collect()
         _malloc_trim_linux()
         if torch.cuda.is_available():
@@ -558,14 +561,18 @@ class MiniMaxH3Runner:
         try:
             clip = self._get_clip(clip_name)
             if not self.resident and clip_file is not None:
+                from .loader import _should_drop_page_cache
                 from ..pinned_memory import fadvise_dontneed
 
-                fadvise_dontneed(clip_file)
+                if _should_drop_page_cache(clip_file):
+                    fadvise_dontneed(clip_file)
             video_vae = self._get_std_video_vae(video_vae_name)
             if not self.resident and std_vae_file is not None:
+                from .loader import _should_drop_page_cache
                 from ..pinned_memory import fadvise_dontneed
 
-                fadvise_dontneed(std_vae_file)
+                if _should_drop_page_cache(std_vae_file):
+                    fadvise_dontneed(std_vae_file)
             if eff_task == "ref2va":
                 ref_img_map = {f"ref_image_{i + 1}": _load_image_tensor_raw(p) for i, p in enumerate(ref_imgs_list)}
                 ref_aud_map = {f"ref_audio_{i + 1}": _load_audio_tensor_dict(p) for i, p in enumerate(ref_auds_list)}

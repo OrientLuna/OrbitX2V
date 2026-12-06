@@ -157,6 +157,29 @@ def test_resolve_stage_reserve_and_uma_mem_patch() -> None:
         assert install_uma_mem_info_patch(0) is False
 
 
+def test_cli_dense_vae_and_uma_resident_resolution() -> None:
+    from orbit_x2v.cli import _resolve_dense_vae_and_resident_opts
+
+    # Updated preset
+    cfg = json.loads((REPO_ROOT / "configs/uma_spark_h3_nvfp4_resident.json").read_text(encoding="utf-8"))
+    v_vae, f_vae, res = _resolve_dense_vae_and_resident_opts(cfg, video_vae_arg=None, fast_vae_arg=None, resident_arg=False)
+    assert v_vae == "minimax_h3_video_vae_fp16.safetensors"
+    assert f_vae == "fast_h3_vae_noncausal_24l_bf16.safetensors"
+    assert res is True
+
+    # Legacy preset shape with encode_video_vae_name + decode-only fast video_vae_name and omitted resident
+    legacy_cfg = {
+        "runtime_paradigm": "uma_resident",
+        "offload": False,
+        "video_vae_name": "fast_h3_vae_noncausal_24l_bf16.safetensors",
+        "encode_video_vae_name": "minimax_h3_video_vae_fp16.safetensors",
+    }
+    lv, lf, lr = _resolve_dense_vae_and_resident_opts(legacy_cfg, video_vae_arg=None, fast_vae_arg=None, resident_arg=False)
+    assert lv == "minimax_h3_video_vae_fp16.safetensors"
+    assert lf == "fast_h3_vae_noncausal_24l_bf16.safetensors"
+    assert lr is True
+
+
 if __name__ == "__main__":
     test_classify_uma_vs_discrete()
     test_live_spark_policy_and_overrides()

@@ -106,6 +106,36 @@ def _cmd_topology(args: argparse.Namespace) -> None:
     print(json.dumps({"topology": asdict(topo), "sp_comm_estimate": sp_est}, indent=2))
 
 
+def _resolve_dense_vae_and_resident_opts(
+    cfg: dict[str, Any],
+    *,
+    video_vae_arg: str | None,
+    fast_vae_arg: str | None,
+    resident_arg: bool,
+) -> tuple[str, str | None, bool]:
+    """Resolve Stage-1 encode video VAE, optional decode-only fast VAE, and resident flag from CLI + preset."""
+    encode_vae_cfg = cfg.get("encode_video_vae_name")
+    raw_video_vae = video_vae_arg or encode_vae_cfg or cfg.get("video_vae_name") or "minimax_h3_video_vae_fp16.safetensors"
+    fast_vae = fast_vae_arg if fast_vae_arg is not None else cfg.get("fast_video_vae_path")
+    if (
+        fast_vae is None
+        and video_vae_arg is None
+        and encode_vae_cfg
+        and cfg.get("video_vae_name")
+        and str(cfg["video_vae_name"]) != str(encode_vae_cfg)
+        and "fast" in str(cfg["video_vae_name"]).lower()
+    ):
+        fast_vae = str(cfg["video_vae_name"])
+
+    if resident_arg:
+        resident_mode = True
+    elif cfg.get("resident") is not None:
+        resident_mode = bool(cfg.get("resident"))
+    else:
+        resident_mode = bool(cfg.get("runtime_paradigm") == "uma_resident" and cfg.get("offload") is False)
+    return str(raw_video_vae), (str(fast_vae) if fast_vae is not None else None), resident_mode
+
+
 def _cmd_dense(args: argparse.Namespace) -> None:
     from .dense.runner import DEFAULT_COMFYUI_ROOT, DEFAULT_MODELS_DIR, MiniMaxH3Runner
 
@@ -141,7 +171,12 @@ def _cmd_dense(args: argparse.Namespace) -> None:
     else:
         keep_gpu_blocks = raw_keep
 
-    fast_vae_path = args.fast_vae if args.fast_vae is not None else cfg.get("fast_video_vae_path")
+    resolved_video_vae_name, fast_vae_path, resident_mode = _resolve_dense_vae_and_resident_opts(
+        cfg,
+        video_vae_arg=args.video_vae,
+        fast_vae_arg=args.fast_vae,
+        resident_arg=bool(args.resident),
+    )
     if fast_vae_path and not Path(fast_vae_path).is_absolute():
         cand = Path(fast_vae_path)
         if cand.exists():
@@ -156,7 +191,6 @@ def _cmd_dense(args: argparse.Namespace) -> None:
                     fast_vae_path = str(rel_vae.resolve())
                     break
 
-    resident_mode = bool(args.resident or cfg.get("resident", False))
     stage1_budget = (
         float(args.stage1_vram_budget_gb)
         if args.stage1_vram_budget_gb is not None
@@ -200,7 +234,7 @@ def _cmd_dense(args: argparse.Namespace) -> None:
             scheduler_name=str(args.scheduler or cfg.get("scheduler", "simple")),
             seed=int(args.seed if args.seed is not None else cfg.get("seed", 9202)),
             clip_name=str(args.clip_name or cfg.get("clip_name", "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors")),
-            video_vae_name=str(args.video_vae or cfg.get("video_vae_name", "minimax_h3_video_vae_fp16.safetensors")),
+            video_vae_name=resolved_video_vae_name,
             audio_vae_name=str(args.audio_vae or cfg.get("audio_vae_name", "minimax_h3_audio_vae_fp32.safetensors")),
             fast_video_vae_path=fast_vae_path,
             pruned_loader=bool(not args.no_pruned_loader and cfg.get("pruned_loader", True)),

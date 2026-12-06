@@ -373,6 +373,55 @@ def test_fixed_slot_streamer_skips_pinning_when_cgroup_headroom_tight(monkeypatc
     streamer.close()
 
 
+def test_lora_shape_mismatch_fails_fast() -> None:
+    import pytest
+    from orbit_x2v.dense.loader import SVDQuantBypassLinear, apply_lora_to_svdquant_model
+
+    base = torch.nn.Linear(16, 20, bias=False, dtype=torch.bfloat16)
+    wrap = SVDQuantBypassLinear(base, torch.randn(4, 16, dtype=torch.bfloat16), torch.randn(20, 4, dtype=torch.bfloat16))
+    with pytest.raises(ValueError, match="out_features/rank mismatch"):
+        wrap.add_lora_adapter(torch.randn(4, 16, dtype=torch.bfloat16), torch.randn(32, 4, dtype=torch.bfloat16))
+
+    dm = torch.nn.Module()
+    dm.blocks = torch.nn.ModuleList([torch.nn.Module()])
+    dm.blocks[0].mlp = torch.nn.Module()
+    dm.blocks[0].mlp.fc1 = torch.nn.Linear(16, 20, bias=False, dtype=torch.bfloat16)
+    lora_sd = {
+        "diffusion_model.blocks.0.mlp.fc1.lora_A.weight": torch.randn(4, 16, dtype=torch.bfloat16),
+        "diffusion_model.blocks.0.mlp.fc1.lora_B.weight": torch.randn(32, 4, dtype=torch.bfloat16),
+    }
+    with pytest.raises(ValueError, match="LoRA shape mismatch"):
+        apply_lora_to_svdquant_model(dm, lora_sd)
+
+
+def test_clear_vram_guards_fadvise_on_high_ram(monkeypatch, tmp_path) -> None:
+    import types
+    import orbit_x2v.dense.loader as loader_mod
+    import orbit_x2v.pinned_memory as pm_mod
+    from orbit_x2v.dense.runner import MiniMaxH3Runner
+
+    dropped: list[str] = []
+    monkeypatch.setattr(pm_mod, "fadvise_dontneed", lambda p: dropped.append(str(p)))
+    comfy_pkg = types.ModuleType("comfy")
+    mm_mod = types.ModuleType("comfy.model_management")
+    mm_mod.current_loaded_models = []
+    mm_mod.unload_all_models = lambda: None
+    mm_mod.soft_empty_cache = lambda: None
+    comfy_pkg.model_management = mm_mod
+    monkeypatch.setitem(sys.modules, "comfy", comfy_pkg)
+    monkeypatch.setitem(sys.modules, "comfy.model_management", mm_mod)
+
+    dummy = tmp_path / "m.safetensors"
+    dummy.write_bytes(b"1234")
+    monkeypatch.setattr(loader_mod, "_should_drop_page_cache", lambda _p: False)
+    MiniMaxH3Runner._clear_vram(discard_models=True, drop_cache_paths=[dummy])
+    assert dropped == []
+
+    monkeypatch.setattr(loader_mod, "_should_drop_page_cache", lambda _p: True)
+    MiniMaxH3Runner._clear_vram(discard_models=True, drop_cache_paths=[dummy])
+    assert dropped == [str(dummy)]
+
+
 if __name__ == "__main__":
     test_svdquant_bypass_linear_math()
     test_load_minimini_fl2va_unet()

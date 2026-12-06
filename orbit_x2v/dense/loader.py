@@ -167,6 +167,23 @@ class SVDQuantBypassLinear(torch.nn.Module):
         rank = int(down.shape[0])
         if rank <= 0:
             raise ValueError(f"LoRA rank must be positive, got shape {tuple(down.shape)}")
+        if int(down.shape[1]) != int(self.in_features):
+            raise ValueError(
+                f"LoRA in_features mismatch: adapter down={tuple(down.shape)} vs module in_features={int(self.in_features)}"
+            )
+        if out_slice is not None:
+            start, length = int(out_slice[0]), int(out_slice[1])
+            if start < 0 or length <= 0 or start + length > int(self.out_features):
+                raise ValueError(
+                    f"LoRA out_slice={out_slice} out of bounds for module out_features={int(self.out_features)}"
+                )
+            expected_out = length
+        else:
+            expected_out = int(self.out_features)
+        if int(up.shape[0]) != expected_out or int(up.shape[1]) != rank:
+            raise ValueError(
+                f"LoRA out_features/rank mismatch: adapter up={tuple(up.shape)} vs expected=({expected_out}, {rank})"
+            )
         up_t = up.detach().to(torch.bfloat16).contiguous()
         if swap_halves:
             half = up_t.shape[0] // 2
@@ -589,6 +606,16 @@ def apply_lora_to_svdquant_model(
         if mod is None:
             unmatched.append(lora_base)
             continue
+
+        down_t, up_t = pair["A"], pair["B"]
+        exp_out = int(out_slice[1]) if out_slice is not None else int(mod.out_features)
+        if int(down_t.shape[1]) != int(mod.in_features) or int(up_t.shape[0]) != exp_out:
+            raise ValueError(
+                f"LoRA shape mismatch for '{lora_base}' -> '{mod_path}': "
+                f"adapter=(out={int(up_t.shape[0])}, in={int(down_t.shape[1])}) vs "
+                f"module=(out={exp_out}, in={int(mod.in_features)}). "
+                "Pruned checkpoints require matching pruned LoRA weights or an unpruned control checkpoint."
+            )
 
         was_svdq = isinstance(mod, SVDQuantBypassLinear) and (mod.lora_A is not None)
         if not isinstance(mod, SVDQuantBypassLinear):
