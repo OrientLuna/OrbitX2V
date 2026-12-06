@@ -85,8 +85,11 @@ def resolve_stage_reserve_vram_gb(
     *,
     stage: int = 2,
     stage1_vram_budget_gb: float | None = None,
+    runtime_paradigm: str | None = None,
 ) -> float:
     """Compute ComfyUI `reserve_vram` in GiB, giving Stage-1 32B Qwen3-VL extra headroom on physical 16G GPUs."""
+    if runtime_paradigm == "uma_resident":
+        return 0.0
     total = float(total_vram_gb)
     budget = float(vram_budget_gb)
     if total <= 0.0:
@@ -265,17 +268,26 @@ class MiniMaxH3Runner:
     def __exit__(self, *_: Any) -> None:
         self.close()
 
-    def _should_enable_fast_disk(self, total_gb: float) -> bool:
+    def _should_enable_fast_disk(self, total_gb: float, *, runtime_paradigm: str | None = None) -> bool:
         if self.fast_disk is not None:
             return bool(self.fast_disk)
+        if runtime_paradigm == "uma_resident":
+            return False
         return self.vram_budget_gb <= 20.0 or (total_gb > 0.0 and total_gb <= 20.0)
 
     def _bootstrap(self) -> None:
         if self._bootstrapped:
             return
+        from ..uma import install_uma_mem_info_patch, resolve_runtime_policy
+
         root_str = str(self.comfyui_root)
         if root_str not in sys.path:
             sys.path.insert(0, root_str)
+
+        policy = resolve_runtime_policy(0) if torch.cuda.is_available() else None
+        paradigm = policy.paradigm if policy is not None else None
+        if policy is not None and policy.paradigm == "uma_resident":
+            install_uma_mem_info_patch(0, headroom_gib=policy.memory_pool_headroom_gib)
 
         total_gb = (
             torch.cuda.get_device_properties(0).total_memory / (1024.0**3)
@@ -283,12 +295,15 @@ class MiniMaxH3Runner:
             else 0.0
         )
         self._total_vram_gb = float(total_gb)
-        enable_fast_disk = self._should_enable_fast_disk(total_gb)
+        enable_fast_disk = self._should_enable_fast_disk(total_gb, runtime_paradigm=paradigm)
+        use_highvram = bool(self.resident and paradigm == "uma_resident")
 
         orig_argv = list(sys.argv)
         boot_argv = [orig_argv[0], "--models-directory", str(self.models_dir), "--disable-comfy-compiler"]
         if enable_fast_disk:
             boot_argv.append("--fast-disk")
+        if use_highvram:
+            boot_argv.append("--highvram")
         sys.argv = boot_argv
         try:
             import comfy.cli_args
@@ -296,7 +311,11 @@ class MiniMaxH3Runner:
             comfy.cli_args.args.disable_comfy_compiler = True
             if enable_fast_disk:
                 comfy.cli_args.args.fast_disk = True
-            reserve_gb = resolve_stage_reserve_vram_gb(total_gb, self.vram_budget_gb, stage=2)
+            if use_highvram:
+                comfy.cli_args.args.highvram = True
+            reserve_gb = resolve_stage_reserve_vram_gb(
+                total_gb, self.vram_budget_gb, stage=2, runtime_paradigm=paradigm
+            )
             comfy.cli_args.args.reserve_vram = reserve_gb
             import folder_paths  # noqa: F401
             import comfy.model_management  # noqa: F401
@@ -472,6 +491,7 @@ class MiniMaxH3Runner:
                 self.vram_budget_gb,
                 stage=1,
                 stage1_vram_budget_gb=self.stage1_vram_budget_gb,
+                runtime_paradigm=policy.paradigm,
             )
             _apply_comfy_reserve_vram_gb(s1_reserve)
         torch.cuda.reset_peak_memory_stats()
@@ -509,7 +529,12 @@ class MiniMaxH3Runner:
         finally:
             if not self.resident:
                 _apply_comfy_reserve_vram_gb(
-                    resolve_stage_reserve_vram_gb(self._total_vram_gb, self.vram_budget_gb, stage=2)
+                    resolve_stage_reserve_vram_gb(
+                        self._total_vram_gb,
+                        self.vram_budget_gb,
+                        stage=2,
+                        runtime_paradigm=policy.paradigm,
+                    )
                 )
         if not self.resident:
             del clip, video_vae

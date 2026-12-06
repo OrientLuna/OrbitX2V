@@ -195,3 +195,34 @@ def effective_uma_free_bytes(device: torch.device | int = 0, headroom_gib: float
         )
         return avail + cached_free
     return avail
+
+
+def install_uma_mem_info_patch(device: torch.device | int = 0, *, headroom_gib: float = 4.0) -> bool:
+    """Wrap ``torch.cuda.mem_get_info`` on UMA so Linux page cache counts as available memory.
+
+    Discrete PCIe GPUs are left untouched. Returns True if the patch is active.
+    """
+    is_uma, _ = detect_unified_memory(device)
+    if not is_uma:
+        return False
+    try:
+        import torch
+    except ImportError:
+        return False
+    if not torch.cuda.is_available():
+        return False
+
+    orig_fn = getattr(torch.cuda.mem_get_info, "_orbit_orig_mem_get_info", torch.cuda.mem_get_info)
+    if getattr(torch.cuda.mem_get_info, "_orbit_uma_patched", False):
+        return True
+
+    def _uma_mem_get_info(dev: Any = None) -> tuple[int, int]:
+        free_raw, total = orig_fn(dev)
+        target_dev = 0 if dev is None else dev
+        avail_uma = effective_uma_free_bytes(target_dev, headroom_gib=headroom_gib)
+        return min(int(total), max(int(free_raw), int(avail_uma))), int(total)
+
+    _uma_mem_get_info._orbit_uma_patched = True  # type: ignore[attr-defined]
+    _uma_mem_get_info._orbit_orig_mem_get_info = orig_fn  # type: ignore[attr-defined]
+    torch.cuda.mem_get_info = _uma_mem_get_info  # type: ignore[assignment]
+    return True

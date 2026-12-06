@@ -47,7 +47,8 @@ def test_pinned_memory() -> None:
     buf = pool.alloc(16385, pin=True)
     assert buf.dtype == torch.uint8 and buf.numel() == 16385
     assert int(buf.data_ptr()) % 4096 == 0
-    assert pool.unregister_all() == 0
+    expected_unreg = 1 if (torch.cuda.is_available() and hasattr(torch.cuda, "cudart")) else 0
+    assert pool.unregister_all() == expected_unreg
     assert pool.registered_bytes == 0
 
     with tempfile.NamedTemporaryFile() as tmp:

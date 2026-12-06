@@ -14,6 +14,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "detect_unified_memory": (".uma", "detect_unified_memory"),
     "resolve_runtime_policy": (".uma", "resolve_runtime_policy"),
     "effective_uma_free_bytes": (".uma", "effective_uma_free_bytes"),
+    "install_uma_mem_info_patch": (".uma", "install_uma_mem_info_patch"),
     # Hardware detection & auto-tuner
     "HardwareProfile": (".hardware", "HardwareProfile"),
     "TierPlan": (".hardware", "TierPlan"),

@@ -30,6 +30,8 @@ class HardwareProfile:
         """Whether the selected GPU supports Triton BF16/W4A16 grouped GEMM kernels."""
         if self.compute_capability >= (8, 0):
             return True
+        if self.compute_capability == (0, 0) and self.gpu_name.lower().startswith("cpu"):
+            return False
         try:
             if not torch.cuda.is_available():
                 return False

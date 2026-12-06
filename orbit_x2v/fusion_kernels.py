@@ -202,12 +202,13 @@ if HAS_TRITON:
 
     @triton.autotune(
         configs=[
-            triton.Config({"BLOCK_M": 64, "BLOCK_N": 64}, num_warps=4, num_stages=2),
+            triton.Config({"BLOCK_M": 128, "BLOCK_N": 64}, num_warps=4, num_stages=3),
             triton.Config({"BLOCK_M": 128, "BLOCK_N": 64}, num_warps=4, num_stages=2),
-            triton.Config({"BLOCK_M": 128, "BLOCK_N": 64}, num_warps=8, num_stages=2),
+            triton.Config({"BLOCK_M": 64, "BLOCK_N": 64}, num_warps=4, num_stages=2),
             triton.Config({"BLOCK_M": 64, "BLOCK_N": 64}, num_warps=4, num_stages=3),
+            triton.Config({"BLOCK_M": 128, "BLOCK_N": 64}, num_warps=8, num_stages=2),
         ],
-        key=["S", "D"],
+        key=["S_bucket", "D"],
     )
     @triton.jit
     def _sage_fp8_full_fwd_kernel(
@@ -221,6 +222,7 @@ if HAS_TRITON:
         out_ptr,        # [B, S, H, D] bf16
         S: tl.int32,
         S_pad: tl.int32,
+        S_bucket: tl.constexpr,
         H: tl.constexpr,
         D: tl.constexpr,
         BLOCK_M: tl.constexpr,
@@ -431,8 +433,9 @@ def triton_sage_fp8_full_attn(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor)
     )
 
     out = torch.empty((b, s, h, d), dtype=q.dtype, device=q.device)
+    s_bucket = 0 if s <= 4096 else (1 if s <= 32768 else (2 if s <= 98304 else 3))
     grid = lambda meta: (triton.cdiv(s, meta["BLOCK_M"]), b * h)
     _sage_fp8_full_fwd_kernel[grid](
-        q_fp8, q_sc, k_fp8, k_sc, v_fp8, v_sc, v_mean, out, s, s_pad, H=h, D=d,
+        q_fp8, q_sc, k_fp8, k_sc, v_fp8, v_sc, v_mean, out, s, s_pad, S_bucket=s_bucket, H=h, D=d,
     )
     return out

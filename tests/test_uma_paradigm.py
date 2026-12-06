@@ -132,9 +132,35 @@ def test_resolve_keep_gpu_blocks_and_presets() -> None:
         assert cfg["tiled_vae"] is False
 
 
+def test_resolve_stage_reserve_and_uma_mem_patch() -> None:
+    from unittest import mock
+
+    from orbit_x2v.dense.runner import MiniMaxH3Runner, resolve_stage_reserve_vram_gb
+    from orbit_x2v.uma import install_uma_mem_info_patch
+
+    # Discrete 16G card behavior stays untouched
+    assert resolve_stage_reserve_vram_gb(15.48, 16.0, stage=1, runtime_paradigm="discrete_offload") == 3.5
+    assert resolve_stage_reserve_vram_gb(15.48, 16.0, stage=2, runtime_paradigm="discrete_offload") == 0.28
+    # UMA never applies a 106+ GiB 16G-budget reserve trap
+    assert resolve_stage_reserve_vram_gb(121.628, 16.0, stage=1, runtime_paradigm="uma_resident") == 0.0
+    assert resolve_stage_reserve_vram_gb(121.628, 16.0, stage=2, runtime_paradigm="uma_resident") == 0.0
+
+    # Dummy runner fast_disk policy check (skip __init__ disk path check via object.__new__)
+    r = object.__new__(MiniMaxH3Runner)
+    r.fast_disk = None
+    r.vram_budget_gb = 16.0
+    assert r._should_enable_fast_disk(121.628, runtime_paradigm="uma_resident") is False
+    assert r._should_enable_fast_disk(15.48, runtime_paradigm="discrete_offload") is True
+
+    # On non-UMA machines, install_uma_mem_info_patch is a strict no-op
+    with mock.patch("orbit_x2v.uma.detect_unified_memory", return_value=(False, {"is_uma": False})):
+        assert install_uma_mem_info_patch(0) is False
+
+
 if __name__ == "__main__":
     test_classify_uma_vs_discrete()
     test_live_spark_policy_and_overrides()
     test_auto_tune_plan_uma_zero_swap()
     test_resolve_keep_gpu_blocks_and_presets()
+    test_resolve_stage_reserve_and_uma_mem_patch()
     print("ALL_UMA_PARADIGM_TESTS_PASSED")
