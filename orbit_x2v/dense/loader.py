@@ -242,6 +242,20 @@ def _should_drop_page_cache(file_path: str | Path) -> bool:
     return avail_bytes < (file_bytes * 2 + 8 * (1024**3))
 
 
+def _should_use_parallel_loader(file_path: str | Path, parallel_workers: int) -> bool:
+    """Use parallel anonymous-copy mmap loader only when aimdo is off and host/cgroup RAM has ample headroom."""
+    if not str(file_path).endswith(".safetensors") or int(parallel_workers) <= 1:
+        return False
+    try:
+        import comfy.memory_management as cmm
+
+        if bool(getattr(cmm, "aimdo_enabled", False)):
+            return False
+    except Exception:
+        pass
+    return not _should_drop_page_cache(file_path)
+
+
 def load_pruned_diffusion_model(
     unet_path: str | Path,
     model_options: dict[str, Any] | None = None,
@@ -267,11 +281,12 @@ def load_pruned_diffusion_model(
             header_meta = None
         validate_w3a8_int8_runtime(header_meta, unet_path)
 
-    if unet_path.endswith(".safetensors") and int(parallel_workers) > 1:
+    use_parallel = _should_use_parallel_loader(unet_path, int(parallel_workers))
+    if use_parallel:
         sd, metadata = load_safetensors_parallel(unet_path, max_workers=int(parallel_workers))
     else:
         sd, metadata = comfy.utils.load_torch_file(unet_path, return_metadata=True)
-    if unet_path.endswith(".safetensors") and _should_drop_page_cache(unet_path):
+    if use_parallel and unet_path.endswith(".safetensors") and _should_drop_page_cache(unet_path):
         from ..pinned_memory import fadvise_dontneed
 
         fadvise_dontneed(unet_path)

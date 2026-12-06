@@ -246,6 +246,39 @@ def test_should_drop_page_cache_respects_headroom(monkeypatch, tmp_path) -> None
     assert _should_drop_page_cache(f) is False
 
 
+def test_should_use_parallel_loader_respects_aimdo_and_headroom(monkeypatch, tmp_path) -> None:
+    import types
+    import psutil as _ps
+    import orbit_x2v.hardware as hw_mod
+    from orbit_x2v.dense.loader import _should_use_parallel_loader
+
+    f = tmp_path / "dummy.safetensors"
+    f.write_bytes(b"0" * 1024)
+
+    comfy_pkg = types.ModuleType("comfy")
+    mem_mod = types.ModuleType("comfy.memory_management")
+    mem_mod.aimdo_enabled = False
+    comfy_pkg.memory_management = mem_mod
+    monkeypatch.setitem(sys.modules, "comfy", comfy_pkg)
+    monkeypatch.setitem(sys.modules, "comfy.memory_management", mem_mod)
+
+    vm = _ps.virtual_memory()
+    monkeypatch.setattr(_ps, "virtual_memory", lambda: vm._replace(available=64 * (1024**3)))
+    monkeypatch.setattr(hw_mod, "read_cgroup_available_mb", lambda: 65536.0)
+
+    assert _should_use_parallel_loader(f, 1) is False
+
+    mem_mod.aimdo_enabled = True
+    assert _should_use_parallel_loader(f, 8) is False
+
+    mem_mod.aimdo_enabled = False
+    monkeypatch.setattr(hw_mod, "read_cgroup_available_mb", lambda: 512.0)
+    assert _should_use_parallel_loader(f, 8) is False
+
+    monkeypatch.setattr(hw_mod, "read_cgroup_available_mb", lambda: 65536.0)
+    assert _should_use_parallel_loader(f, 8) is True
+
+
 def test_runner_clear_vram_discard_models_skips_cpu_offload(monkeypatch, tmp_path) -> None:
     import types
     from orbit_x2v.dense.runner import MiniMaxH3Runner
@@ -295,6 +328,31 @@ def test_runner_clear_vram_discard_models_skips_cpu_offload(monkeypatch, tmp_pat
 
     # Also verify empty current_loaded_models list does not raise UnboundLocalError
     MiniMaxH3Runner._clear_vram(discard_models=True, drop_cache_paths=[dummy_file])
+
+    # Dynamic ModelPatcher must release VBAR GPU allocations cleanly via unpatch_model(unpatch_weights=True)
+    dyn_events: list[tuple] = []
+
+    class _DynMP:
+        def is_dynamic(self) -> bool:
+            return True
+
+        def unpatch_model(self, device_to=None, unpatch_weights=True) -> None:
+            dyn_events.append(("unpatch_model", device_to, unpatch_weights))
+
+        def cleanup(self) -> None:
+            dyn_events.append(("cleanup",))
+
+        def detach(self, unpatch_all: bool = True) -> None:
+            dyn_events.append(("detach", unpatch_all))
+
+    mm_mod.current_loaded_models = [
+        types.SimpleNamespace(model=_DynMP(), model_finalizer=None, _patcher_finalizer=None, real_model=object())
+    ]
+    MiniMaxH3Runner._clear_vram(discard_models=True, drop_cache_paths=[dummy_file])
+    assert mm_mod.current_loaded_models == []
+    assert ("unpatch_model", None, True) in dyn_events
+    assert ("cleanup",) in dyn_events
+    assert ("detach", False) in dyn_events
 
 
 def test_fixed_slot_streamer_skips_pinning_when_cgroup_headroom_tight(monkeypatch) -> None:

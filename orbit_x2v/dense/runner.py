@@ -359,6 +359,9 @@ class MiniMaxH3Runner:
                     lm._patcher_finalizer = None
                 mp = getattr(lm, "model", None)
                 if mp is not None:
+                    if callable(getattr(mp, "is_dynamic", None)) and mp.is_dynamic():
+                        if hasattr(mp, "unpatch_model"):
+                            mp.unpatch_model(None, unpatch_weights=True)
                     if hasattr(mp, "cleanup"):
                         mp.cleanup()
                     if hasattr(mp, "detach"):
