@@ -135,13 +135,19 @@ class StageRPCServer:
 class StageRPCClient:
     """HTTP client calling remote ``StageRPCServer`` stages with payload/bandwidth telemetry."""
 
-    def __init__(self, base_url: str, *, timeout_s: float = 60.0) -> None:
+    def __init__(self, base_url: str, *, timeout_s: float = 60.0, bypass_proxy: bool = True) -> None:
         self.base_url = base_url.rstrip("/")
         self.timeout_s = float(timeout_s)
+        self.bypass_proxy = bool(bypass_proxy)
+        self._opener = (
+            urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            if self.bypass_proxy
+            else urllib.request.build_opener()
+        )
 
     def health(self, timeout_s: float | None = None) -> dict[str, Any]:
         req = urllib.request.Request(f"{self.base_url}/health", method="GET")
-        with urllib.request.urlopen(req, timeout=timeout_s or self.timeout_s) as resp:
+        with self._opener.open(req, timeout=timeout_s or self.timeout_s) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
     def call_stage(
@@ -160,7 +166,7 @@ class StageRPCClient:
             headers={"Content-Type": "application/octet-stream", "Content-Length": str(len(payload))},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=timeout_s or self.timeout_s) as resp:
+        with self._opener.open(req, timeout=timeout_s or self.timeout_s) as resp:
             resp_bytes = resp.read()
             server_ms = float(resp.headers.get("X-Stage-Elapsed-Ms", "0.0"))
         rtt_ms = (time.perf_counter() - t0) * 1000.0

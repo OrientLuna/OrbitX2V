@@ -186,14 +186,17 @@ def test_shared_weight_pool_and_stage_rpc_cpu() -> None:
         "ids_i64": torch.tensor([10, 20, 30], dtype=torch.int64),
     }
     with StageRPCServer({"encode": _echo_scale}, host="127.0.0.1", port=0) as srv:
-        client = StageRPCClient(srv.base_url)
-        health = client.health()
-        assert health["ok"] is True and "encode" in health["stages"]
-        out_t, stats = client.call_stage("encode", req_tensors, metadata={"trace": "t42"})
-        assert stats["tx_bytes"] > 0 and stats["rx_bytes"] > 0
-        assert stats["metadata"]["stage_ok"] == "t42"
-        assert torch.equal(out_t["x_bf16"], (req_tensors["x_bf16"].float() * 2.0).to(torch.bfloat16))
-        assert torch.equal(out_t["ids_i64"], req_tensors["ids_i64"] + 1)
+        from unittest import mock
+
+        with mock.patch.dict("os.environ", {"HTTP_PROXY": "http://127.0.0.1:9", "http_proxy": "http://127.0.0.1:9"}):
+            client = StageRPCClient(srv.base_url)
+            health = client.health()
+            assert health["ok"] is True and "encode" in health["stages"]
+            out_t, stats = client.call_stage("encode", req_tensors, metadata={"trace": "t42"})
+            assert stats["tx_bytes"] > 0 and stats["rx_bytes"] > 0
+            assert stats["metadata"]["stage_ok"] == "t42"
+            assert torch.equal(out_t["x_bf16"], (req_tensors["x_bf16"].float() * 2.0).to(torch.bfloat16))
+            assert torch.equal(out_t["ids_i64"], req_tensors["ids_i64"] + 1)
 
 
 def test_version_presets_and_topology_cli() -> None:
