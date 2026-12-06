@@ -266,16 +266,31 @@ class FixedSlotBlockStreamer:
             packed_results = [self._pack_single_block(idx, dm.blocks[idx]) for idx in offload_indices]
 
         for i, packed, blk_bytes, origs, specs in packed_results:
-            if pin_host and self.is_cuda:
-                packed = packed.pin_memory()
             self.host_packed[i] = packed
             self.block_nbytes[i] = blk_bytes
             self.orig_refs[i] = origs
             block_specs[i] = specs
             max_bytes = max(max_bytes, blk_bytes)
+        packed_results.clear()
 
-        # Restore host detached tensors cleanly first
+        # Restore host detached tensors cleanly first before optional host pinning
         self.restore_host_refs()
+
+        total_pack_bytes = sum(self.block_nbytes.values())
+        avail_bytes = int(psutil.virtual_memory().available)
+        try:
+            from ..hardware import read_cgroup_available_mb
+
+            cg_avail_mb = read_cgroup_available_mb()
+            if cg_avail_mb is not None:
+                avail_bytes = min(avail_bytes, int(float(cg_avail_mb) * (1024**2)))
+        except Exception:
+            pass
+        can_pin = bool(pin_host and self.is_cuda and avail_bytes >= total_pack_bytes * 2 + 4 * (1024**3))
+        self.pinned_host = can_pin
+        if can_pin:
+            for i in list(self.host_packed.keys()):
+                self.host_packed[i] = self.host_packed[i].pin_memory()
 
         # 3. Allocate 2 fixed-address slot arenas & pre-carve zero-copy view bindings for every streamed block
         self.slot_bytes = max_bytes

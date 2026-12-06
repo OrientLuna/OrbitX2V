@@ -329,11 +329,52 @@ class MiniMaxH3Runner:
         self._bootstrapped = True
 
     @staticmethod
-    def _clear_vram() -> None:
+    def _clear_vram(
+        *,
+        discard_models: bool = False,
+        drop_cache_paths: Sequence[str | Path] = (),
+    ) -> None:
         import comfy.model_management
+        from ..pinned_memory import fadvise_dontneed
 
-        comfy.model_management.unload_all_models()
+        if discard_models:
+            # Drop non-resident models directly instead of copying multi-GB GPU weights back to CPU RAM.
+            loaded = list(getattr(comfy.model_management, "current_loaded_models", ()))
+            if hasattr(comfy.model_management, "current_loaded_models"):
+                comfy.model_management.current_loaded_models.clear()
+            for lm in loaded:
+                fin = getattr(lm, "model_finalizer", None)
+                if fin is not None:
+                    try:
+                        fin.detach()
+                    except Exception:
+                        pass
+                    lm.model_finalizer = None
+                pfin = getattr(lm, "_patcher_finalizer", None)
+                if pfin is not None:
+                    try:
+                        pfin.detach()
+                    except Exception:
+                        pass
+                    lm._patcher_finalizer = None
+                mp = getattr(lm, "model", None)
+                if mp is not None:
+                    if hasattr(mp, "cleanup"):
+                        mp.cleanup()
+                    if hasattr(mp, "detach"):
+                        mp.detach(unpatch_all=False)
+                if hasattr(lm, "real_model"):
+                    lm.real_model = None
+                mp = None
+                lm = None
+            del loaded
+        else:
+            comfy.model_management.unload_all_models()
+
         comfy.model_management.soft_empty_cache()
+        for p in drop_cache_paths:
+            if p:
+                fadvise_dontneed(p)
         gc.collect()
         _malloc_trim_linux()
         if torch.cuda.is_available():
@@ -482,6 +523,22 @@ class MiniMaxH3Runner:
         torch.cuda.reset_peak_memory_stats()
         t_all0 = time.perf_counter()
 
+        def _resolve_model_file(folder: str, name: str | Path | None) -> Path | None:
+            if not name:
+                return None
+            cand = Path(name)
+            if cand.is_absolute() and cand.exists():
+                return cand
+            try:
+                p = folder_paths.get_full_path(folder, str(name))
+                return Path(p) if p else None
+            except Exception:
+                return None
+
+        clip_file = _resolve_model_file("text_encoders", clip_name)
+        std_vae_file = _resolve_model_file("vae", video_vae_name)
+        audio_vae_file = _resolve_model_file("vae", audio_vae_name)
+
         # Stage 1: Qwen3-VL text/vision encode + keyframe/ref VAE encode (reserve extra VRAM on physical 16G GPUs)
         t1 = time.perf_counter()
         if not self.resident:
@@ -497,7 +554,15 @@ class MiniMaxH3Runner:
         torch.cuda.reset_peak_memory_stats()
         try:
             clip = self._get_clip(clip_name)
+            if not self.resident and clip_file is not None:
+                from ..pinned_memory import fadvise_dontneed
+
+                fadvise_dontneed(clip_file)
             video_vae = self._get_std_video_vae(video_vae_name)
+            if not self.resident and std_vae_file is not None:
+                from ..pinned_memory import fadvise_dontneed
+
+                fadvise_dontneed(std_vae_file)
             if eff_task == "ref2va":
                 ref_img_map = {f"ref_image_{i + 1}": _load_image_tensor_raw(p) for i, p in enumerate(ref_imgs_list)}
                 ref_aud_map = {f"ref_audio_{i + 1}": _load_audio_tensor_dict(p) for i, p in enumerate(ref_auds_list)}
@@ -538,7 +603,10 @@ class MiniMaxH3Runner:
                 )
         if not self.resident:
             del clip, video_vae
-            self._clear_vram()
+            s1_drop = [p for p in (clip_file, std_vae_file) if p is not None]
+            if eff_task == "ref2va" and ref_auds_list and audio_vae_file is not None:
+                s1_drop.append(audio_vae_file)
+            self._clear_vram(discard_models=True, drop_cache_paths=s1_drop)
         s1_time = time.perf_counter() - t1
 
         # Stage 2: Load Pruned+SVDQuant UNET cleanly and denoise (with optional SageFP8 + Step-Cache)
@@ -605,7 +673,7 @@ class MiniMaxH3Runner:
         del guider, noise, sampler, sigmas, positive, latent
         if not self.resident:
             del dm, model_patcher
-            self._clear_vram()
+            self._clear_vram(discard_models=True, drop_cache_paths=[unet_p])
         s2_time = time.perf_counter() - t2
 
         # Stage 3: Video VAE decode (Fast 24L or Std 36L) + Audio VAE decode -> mux MP4
@@ -617,7 +685,8 @@ class MiniMaxH3Runner:
         del images
         if not self.resident:
             del dec_vae
-            self._clear_vram()
+            dec_file = Path(fast_video_vae_path) if fast_video_vae_path is not None else std_vae_file
+            self._clear_vram(discard_models=True, drop_cache_paths=[dec_file] if dec_file is not None else ())
 
         audio_vae = self._get_audio_vae(audio_vae_name)
         audio_out = vae_decode_audio(audio_vae, out_latent)
@@ -628,7 +697,7 @@ class MiniMaxH3Runner:
         del audio_out, out_latent
         if not self.resident:
             del audio_vae
-            self._clear_vram()
+            self._clear_vram(discard_models=True, drop_cache_paths=[audio_vae_file] if audio_vae_file is not None else ())
 
         out_path = Path(output_mp4)
         _mux_mp4(frames_u8, waveform, sr, out_path, fps=24, preset=ffmpeg_preset)

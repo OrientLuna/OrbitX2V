@@ -220,8 +220,99 @@ def test_svdquant_lora_310_full_match_and_equivalence() -> None:
     ref_fc1 = torch.nn.functional.linear(x.float(), blk10_ref_fc1_base + dfc1_swapped)
     assert torch.allclose(y_fc1, ref_fc1, atol=2e-2, rtol=1e-2)
 
+    # Verify `_apply()` migrates attached runtime LoRA adapters with `.to(...)`
+    assert blk10.attn.qkv_proj.lora_adapter_count == 3
+    blk10.attn.qkv_proj.to(dtype=torch.float32)
+    assert all(d.dtype == torch.float32 and u.dtype == torch.float32 for d, u, _, _ in blk10.attn.qkv_proj._lora_adapters)
+    blk10.attn.qkv_proj.to(dtype=torch.bfloat16)
+
     assert clear_svdquant_lora_adapters(dm) == 312
     assert torch.allclose(blk10.mlp.fc1(x).float(), torch.nn.functional.linear(x, blk10.mlp.fc1.base.weight).float(), atol=1e-5)
+
+
+def test_should_drop_page_cache_respects_headroom(monkeypatch, tmp_path) -> None:
+    import orbit_x2v.hardware as hw_mod
+    from orbit_x2v.dense.loader import _should_drop_page_cache
+
+    f = tmp_path / "dummy.safetensors"
+    f.write_bytes(b"0" * 1024)
+    monkeypatch.setattr(hw_mod, "read_cgroup_available_mb", lambda: 512.0)
+    assert _should_drop_page_cache(f) is True
+    monkeypatch.setattr(hw_mod, "read_cgroup_available_mb", lambda: 65536.0)
+    import psutil as _ps
+    vm = _ps.virtual_memory()
+    fake_vm = vm._replace(available=64 * (1024**3))
+    monkeypatch.setattr(_ps, "virtual_memory", lambda: fake_vm)
+    assert _should_drop_page_cache(f) is False
+
+
+def test_runner_clear_vram_discard_models_skips_cpu_offload(monkeypatch, tmp_path) -> None:
+    import types
+    from orbit_x2v.dense.runner import MiniMaxH3Runner
+
+    events: list[tuple] = []
+
+    class _Fin:
+        def __init__(self, tag: str) -> None:
+            self.tag = tag
+
+        def detach(self) -> None:
+            events.append(("fin_detach", self.tag))
+
+    class _MP:
+        def cleanup(self) -> None:
+            events.append(("cleanup",))
+
+        def detach(self, unpatch_all: bool = True) -> None:
+            events.append(("detach", unpatch_all))
+
+    lm = types.SimpleNamespace(
+        model=_MP(),
+        model_finalizer=_Fin("m"),
+        _patcher_finalizer=_Fin("p"),
+        real_model=object(),
+    )
+
+    comfy_pkg = types.ModuleType("comfy")
+    mm_mod = types.ModuleType("comfy.model_management")
+    mm_mod.current_loaded_models = [lm]
+    mm_mod.unload_all_models = lambda: events.append(("unload_all",))
+    mm_mod.soft_empty_cache = lambda: events.append(("soft_empty",))
+    comfy_pkg.model_management = mm_mod
+    monkeypatch.setitem(sys.modules, "comfy", comfy_pkg)
+    monkeypatch.setitem(sys.modules, "comfy.model_management", mm_mod)
+
+    dummy_file = tmp_path / "dummy.safetensors"
+    dummy_file.write_bytes(b"1234")
+    MiniMaxH3Runner._clear_vram(discard_models=True, drop_cache_paths=[dummy_file])
+
+    assert mm_mod.current_loaded_models == []
+    assert lm.real_model is None
+    assert ("detach", False) in events
+    assert ("detach", True) not in events
+    assert ("unload_all",) not in events
+    assert ("soft_empty",) in events
+
+    # Also verify empty current_loaded_models list does not raise UnboundLocalError
+    MiniMaxH3Runner._clear_vram(discard_models=True, drop_cache_paths=[dummy_file])
+
+
+def test_fixed_slot_streamer_skips_pinning_when_cgroup_headroom_tight(monkeypatch) -> None:
+    import orbit_x2v.hardware as hw_mod
+    from orbit_x2v.dense.streaming import FixedSlotBlockStreamer
+
+    class _Blk(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.zeros((8, 8), dtype=torch.float32), requires_grad=False)
+
+    dm = torch.nn.Module()
+    dm.blocks = torch.nn.ModuleList([_Blk() for _ in range(3)])
+
+    monkeypatch.setattr(hw_mod, "read_cgroup_available_mb", lambda: 512.0)
+    streamer = FixedSlotBlockStreamer(dm, keep_gpu_blocks=1, device="cpu", pin_host=True, pack_workers=1)
+    assert streamer.pinned_host is False
+    streamer.close()
 
 
 if __name__ == "__main__":

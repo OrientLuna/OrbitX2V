@@ -5,11 +5,13 @@ from __future__ import annotations
 import importlib.metadata
 import json
 import logging
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import psutil
 import torch
 
 
@@ -169,8 +171,25 @@ class SVDQuantBypassLinear(torch.nn.Module):
         if swap_halves:
             half = up_t.shape[0] // 2
             up_t = torch.cat([up_t[half:], up_t[:half]], dim=0).contiguous()
+        down_t = down.detach().to(torch.bfloat16).contiguous()
+        base_w = getattr(self.base, "weight", None)
+        if isinstance(base_w, torch.Tensor):
+            target_dev = base_w.device
+            if down_t.device != target_dev:
+                down_t = down_t.to(device=target_dev)
+            if up_t.device != target_dev:
+                up_t = up_t.to(device=target_dev)
         eff_scale = float(strength) * (float(alpha) / float(rank) if alpha is not None else 1.0)
-        self._lora_adapters.append((down.detach().to(torch.bfloat16).contiguous(), up_t, eff_scale, out_slice))
+        self._lora_adapters.append((down_t, up_t, eff_scale, out_slice))
+
+    def _apply(self, fn, recurse: bool = True):
+        super()._apply(fn, recurse=recurse)
+        if self._lora_adapters:
+            self._lora_adapters = [
+                (fn(down_raw), fn(up_raw), eff_scale, slc)
+                for down_raw, up_raw, eff_scale, slc in self._lora_adapters
+            ]
+        return self
 
     def clear_lora_adapters(self) -> int:
         n = len(self._lora_adapters)
@@ -205,6 +224,24 @@ class SVDQuantBypassLinear(torch.nn.Module):
         return out_2d.view_as(out) if out_2d.data_ptr() != out.data_ptr() else out
 
 
+def _should_drop_page_cache(file_path: str | Path) -> bool:
+    """Drop safetensors OS page cache on tight-memory / cgroup hosts while preserving warm cache on high-RAM hosts."""
+    try:
+        file_bytes = os.path.getsize(file_path)
+    except OSError:
+        return False
+    avail_bytes = int(psutil.virtual_memory().available)
+    try:
+        from ..hardware import read_cgroup_available_mb
+
+        cg_avail_mb = read_cgroup_available_mb()
+        if cg_avail_mb is not None:
+            avail_bytes = min(avail_bytes, int(float(cg_avail_mb) * (1024**2)))
+    except Exception:
+        pass
+    return avail_bytes < (file_bytes * 2 + 8 * (1024**3))
+
+
 def load_pruned_diffusion_model(
     unet_path: str | Path,
     model_options: dict[str, Any] | None = None,
@@ -234,6 +271,10 @@ def load_pruned_diffusion_model(
         sd, metadata = load_safetensors_parallel(unet_path, max_workers=int(parallel_workers))
     else:
         sd, metadata = comfy.utils.load_torch_file(unet_path, return_metadata=True)
+    if unet_path.endswith(".safetensors") and _should_drop_page_cache(unet_path):
+        from ..pinned_memory import fadvise_dontneed
+
+        fadvise_dontneed(unet_path)
     validate_w3a8_int8_runtime(metadata, unet_path)
 
     dtype = model_options.get("dtype", None)
