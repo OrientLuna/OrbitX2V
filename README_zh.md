@@ -5,9 +5,9 @@
 > 面向消费级显卡、桌面工作站、大容量统一内存设备以及多卡部署的视频与音视频扩散推理引擎。
 
 - **联合压缩与零解包量化**：结合引擎联合定制的 `MiniMini-H3`（`W3A8/W4A8 + SVDQuant`）权重与零解包 Triton `UINT4`/`NVFP4` 融合算子，免 C++ 编译开箱即用。
-- **专家/块级异步流式调度 + 精确锁页内存池**：后台固定双缓冲环与自注意力计算重叠预取，配合 4 KiB 精确锁页分配在 `30–32 GB` 主机上实现零 swap 稳定运行。
-- **离散显卡 / 统一内存双范式自动切换**：一套运行时自动适配离线卸载与统一内存常驻（DGX Spark 实测冷加载提速 `5.7×`、RSS 降低 `12.4 GiB`）。
-- **扩散原生加速与弹性扩展**：提供零显存增量 `StepCache`、汉字保真精修、单卡共享权重并发与多机分离调度，配套 ComfyUI 原生节点见 [`OrientLuna/ComfyUI-OrbitX2V`](https://github.com/OrientLuna/ComfyUI-OrbitX2V)。
+- **零 Swap 流式卸载与非驻留阶段隔离**：后台固定双缓冲环与自注意力计算重叠预取，并在非驻留阶段切换时直接丢弃卸载权重与超大文件页缓存，配合 4 KiB 精确锁页在紧张宿主内存下零 swap 稳定运行。
+- **离散显卡 / 统一内存双范式自动切换**：一套运行时自动适配离线卸载与统一内存全常驻（`5.7×` 冷加载提速、RSS 降 `12.4 GiB`、热态 Stage 1 提速 `49×`、多组件连续推理零重载）。
+- **吞吐加速栈与全量 LoRA 兼容**：零拷贝 `SageFP8`（`S_bucket` 分桶自动调优消除长序列重编译毛刺）+ CPU 卸载 `StepCache` + `Fast 24L VAE` 在 `16 GB sm_120` 显卡实现 **`1.61×` 端到端（Stage-2 `1.70×`）**、在 `128 GB SM_121` 统一内存上实现 `576p` **`1.84×` 端到端**与无分块 `1080p`/`2K` **`1.10×` 端到端（Attention `1.20–1.23×`）**、在双 `48 GB` 显卡达到 **`89.64 videos/hr`（`4.36×`）**；支持 `SVDQuantBypassLinear` **`312/312`** 零重打包动态 LoRA 与直连绕过代理的 `StageRPCClient`。
 
 ---
 
@@ -26,12 +26,12 @@ OrbitX2V 支持与已适配架构同构的官方原生权重、社区微调/合�
 
 ## 支持的硬件类型与推荐搭配
 
-| 硬件类型 | 推荐模型与适用场景 |
+| 硬件类型 | 推荐模型与实测性能指标 |
 | :--- | :--- |
-| **消费级显卡（`8–16 GB` 显存 + `32 GB` 内存）**<br>*（如 RTX 4060 Ti 16G / 5060 Ti 16G / 4070 12G）* | 优先推荐 **引擎联合定制的 `MiniMini-H3`（`FL2VA` / `Ref2VA` / `Regen2K`）**（16G 流畅运行 `576p` 音画与 `1080p` 精修，并可向下兼容至 8–12G）以及 **`LingBot-Video-MoE`**（`480p` 单镜头与多镜头故事板） |
-| **桌面工作站单卡 / 多卡（`24–48 GB+` 显存）**<br>*（如 RTX 3090 / 4090 / 5090、双卡工作站）* | 推荐运行 **官方 `MiniMax-H3`**、全常驻 **`MiniMini-H3`**（`1080p/2K` 精修与多流并发）以及 **`LingBot-Video-MoE`**（单/双 `48 GB` 环境亦可选跑 **`MAGI-2`** `540p`） |
-| **大容量统一内存设备**<br>*（如 NVIDIA DGX Spark 等共享内存主机）* | 直接全量常驻运行 **`MiniMax-H3` / `MiniMini-H3`**（含原生 `2K` Regen2K）与 **`LingBot-Video-MoE`**，免除冗余卸载与拷贝开销 |
-| **异构多机 / 集群部署** | 由大内存节点统一常驻编码器与 VAE，向离散显卡算力节点按阶段分发去噪任务（可用 `orbit-x2v topology` 规划） |
+| **消费级离散显卡（`8–16 GB` 显存 + `≥32 GB` 内存）** | **引擎联合定制 `MiniMini-H3`（`FL2VA` / `Ref2VA` / `Regen2K`）**（`576p` 音画峰值 `11.5–15.5 GiB`，`SageFP8 + StepCache(0.08)` 达 **`1.61×` 端到端 / `1.70×` Stage-2**、`28.73 dB` PSNR；`1080p` Stage-2 `keep=32` 峰值 `~13.1 GiB`；可向下扩展至 `8–12 GB`）以及 **`LingBot-Video-MoE`**（`480p` 单镜头与 3 镜头） |
+| **桌面工作站单卡 / 多卡（`24–48 GB+` 显存）** | 推荐运行 **官方 `MiniMax-H3`**、全常驻 **`MiniMini-H3`**（`1080p/2K` 精修、单卡 `80.1 s/条`、双卡 `DP=2` **`89.64 videos/hr` `4.36×`**）以及 **`LingBot-Video-MoE`**（`48 GB` 环境亦可选跑 **`MAGI-2`** `540p`，`23–30 s/step`） |
+| **大容量统一内存设备（`128 GB+` 共享内存）** | 全常驻零重载运行 **`MiniMax-H3` / `MiniMini-H3`**（热态 Stage 1 提速 `49×`；`576p` 叠加 `SageFP8 + StepCache + Fast 24L VAE` 达 **`1.84×`**；无分块 `1080p` 与原生 `2K` Regen2K **`1.10×` 端到端 / `1.20–1.23×` Attention**、`30.5–30.6 dB` PSNR）与零 Swap **`LingBot-Video-MoE`** |
+| **异构多机 / 集群部署** | 由大内存节点常驻编码器与 VAE（`StageRPCServer`，`StageRPCClient` 默认绕过 HTTP 代理直连），向离散显卡节点分发去噪计算（可用 `orbit-x2v topology` 规划） |
 
 完整硬件实测数据、显存/内存分档表与底层调度技术细节见 [`docs/HARDWARE_MATRIX_zh.md`](docs/HARDWARE_MATRIX_zh.md)（[English](docs/HARDWARE_MATRIX.md)）与 [`docs/ARCHITECTURE_zh.md`](docs/ARCHITECTURE_zh.md)（[English](docs/ARCHITECTURE.md)）。
 
@@ -79,8 +79,8 @@ ComfyUI 画布节点与预设工作流（含 `MiniMini-H3 FL2VA / Ref2VA / Regen
 | **`MiniMini-H3-FL2VA`**（`1024×576 × 124f` 音画，`<16G`） | ![MiniMini-H3-FL2VA 打铁场景](assets/grids/minimini_h3_fl2va_blacksmith_strip.jpg) | [FL2VA vs 原版对比 MP4](assets/demos/minimini_h3_fl2va_blacksmith_compare.mp4)（`2.4 MB`）— `12.1 GiB` 显存保真锤击与火星飞溅 |
 | **`MiniMini-H3-Ref2VA`**（`1024×576 × 124f` 多图参考人声） | ![MiniMini-H3-Ref2VA 多图人声](assets/grids/minimini_h3_ref2va_speech_strip.jpg) | [Ref2VA vs 原版对比 MP4](assets/demos/minimini_h3_ref2va_speech_compare.mp4)（`1.4 MB`）— `11.5 GiB` 显存运行 33B 多图音画参考 |
 | **`MiniMini-H3-Regen2K`**（`1080p` 汉字招牌保真精修） | ![MiniMini-H3-Regen2K 汉字对比](assets/grids/minimini_h3_regen2k_hanzi_strip.jpg) | [Regen2K 三档调度对比 MP4](assets/demos/minimini_h3_regen2k_hanzi_compare.mp4)（`3.8 MB`）— 清晰保留 `居酒屋 / ラーメン / RAMEN` |
-| **`LingBot-30B`**（`RTX 5060 Ti 16G + 30 GiB 内存`，3 镜头） | ![LingBot 3 镜头灯塔](assets/grids/lingbot_5060ti_16g_3shot_storyboard.jpg) | [3 镜头灯塔 MP4](assets/demos/lingbot_5060ti_16g_3shot_lighthouse.mp4)（`2.6 MB`）· [Arctic 73f](assets/demos/arctic_73f_3way_vs_orig.mp4) · [Arctic 25f](assets/demos/arctic_25f_12g_vs_orig.mp4) |
-| **`MAGI-2-114B`**（`单卡 / 双卡 RTX 4090 48G`，`540p` 音画） | ![MAGI-2 双卡 PP=2 网格](assets/grids/magi2_540p_dual48g_pp2_stepcache_50s.jpg) | [单卡 48G 三路对比 MP4](assets/demos/magi2_540p_single48g_3way_compare.mp4) · [双卡 PP=2 StepCache MP4](assets/demos/magi2_540p_dual48g_pp2_stepcache_50s.mp4) |
+| **`LingBot-30B`**（`16 GB` 显存 + 零 Swap 紧内存，3 镜头） | ![LingBot 3 镜头灯塔](assets/grids/lingbot_5060ti_16g_3shot_storyboard.jpg) | [3 镜头灯塔 MP4](assets/demos/lingbot_5060ti_16g_3shot_lighthouse.mp4)（`2.6 MB`）· [Arctic 73f](assets/demos/arctic_73f_3way_vs_orig.mp4) · [Arctic 25f](assets/demos/arctic_25f_12g_vs_orig.mp4) |
+| **`MAGI-2-114B`**（`单卡 / 双卡 48 GB` 显存，`540p` 音画） | ![MAGI-2 双卡 PP=2 网格](assets/grids/magi2_540p_dual48g_pp2_stepcache_50s.jpg) | [单卡 48G 三路对比 MP4](assets/demos/magi2_540p_single48g_3way_compare.mp4) · [双卡 PP=2 StepCache MP4](assets/demos/magi2_540p_dual48g_pp2_stepcache_50s.mp4) |
 
 完整演示素材归档见 [`docs/DEMO_ARCHIVE_zh.md`](docs/DEMO_ARCHIVE_zh.md)（[English](docs/DEMO_ARCHIVE.md)）。
 

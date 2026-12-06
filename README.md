@@ -5,9 +5,9 @@
 > Video and audio-video diffusion inference engine built for consumer GPUs, desktop workstations, high-memory unified systems, and multi-GPU deployments.
 
 - **Co-Designed Compression & Zero-Unpack Quantization**: Combines engine co-designed `MiniMini-H3` (`W3A8/W4A8 + SVDQuant`) weights with zero-unpack Triton `UINT4`/`NVFP4` kernels and fused operators—no C++/CUDA build required.
-- **Expert & Block Async Streaming + 4 KiB Pinned Pool**: Prefetches cold weights behind self-attention via fixed-address pinned rings, staying zero-swap on tight `30–32 GB` hosts.
-- **Discrete-GPU & Unified-Memory Dual-Paradigm Runtime**: Automatically eliminates redundant host copies on unified-memory systems (`5.7×` faster cold load, `-12.4 GiB` RSS on DGX Spark).
-- **Diffusion Acceleration & Flexible Scaling**: Ships CPU-offloaded `StepCache`, signage-preserving refinement, shared-weight multi-stream concurrency, multi-GPU scheduling, and native nodes at [`OrientLuna/ComfyUI-OrbitX2V`](https://github.com/OrientLuna/ComfyUI-OrbitX2V).
+- **Zero-Swap Streaming & Non-Resident Stage Isolation**: Prefetches cold blocks/experts via 4 KiB pinned rings and cleanly discards unloaded stage weights & file caches between stages, staying zero-swap inside tight `≤20–32 GB` host memory envelopes.
+- **Discrete-GPU & Unified-Memory Dual-Paradigm Runtime**: Automatically adapts between block-streaming offload and full UMA residency (`5.7×` faster cold load, `-12.4 GiB` RSS, `49×` warm Stage-1 speedup, zero model reload across runs).
+- **Throughput Stack & LoRA Compatibility**: Zero-copy `SageFP8` (`S_bucket` autotune eliminating multi-minute recompilation stalls) + CPU-offloaded `StepCache` + `Fast 24L VAE` deliver **`1.61×` E2E (`1.70×` Stage-2)** on `16 GB sm_120` GPUs, **`1.84×` E2E** at `576p` and **`1.10×` E2E / `1.20–1.23×` Attention** on untiled `1080p`/`2K` under `SM_121` UMA, and **`89.64 videos/hr` (`4.36×`)** on dual `48 GB` workstation GPUs; includes **`312/312`** zero-repack runtime LoRA support on `SVDQuantBypassLinear` and proxy-bypass `StageRPCClient` direct RPC.
 
 ---
 
@@ -26,12 +26,12 @@ OrbitX2V supports compatible upstream checkpoints, same-architecture community f
 
 ## Supported Hardware Types
 
-| Hardware Class | Recommended Models & Typical Scenarios |
+| Hardware Class | Recommended Models & Measured Performance Highlights |
 | :--- | :--- |
-| **Consumer GPUs (`8–16 GB` VRAM + `32 GB` RAM)** *(e.g. RTX 4060 Ti 16G / 5060 Ti 16G / 4070 12G)* | **Co-designed `MiniMini-H3` (`FL2VA` / `Ref2VA` / `Regen2K`)** (`1024×576` audio-video & `1080p` refinement within 16 GB; scales down cleanly to 8–12 GB) and **`LingBot-Video-MoE`** (`480p` single & multi-shot) |
-| **Workstation Single / Multi-GPU (`24–48 GB+` VRAM)** *(e.g. RTX 3090 / 4090 / 5090, dual-GPU)* | **Official `MiniMax-H3`**, full-resident **`MiniMini-H3`** (`1080p/2K` & multi-stream concurrency), and **`LingBot-Video-MoE`** (`48 GB` single/dual-GPU setups can also run **`MAGI-2`** `540p`) |
-| **Unified Memory Devices** *(e.g. NVIDIA DGX Spark and large shared-memory systems)* | Full-resident **`MiniMax-H3` / `MiniMini-H3`** (including untiled `2K` Regen2K) and **`LingBot-Video-MoE`** with zero redundant swap/copy overhead |
-| **Heterogeneous Multi-Machine / Cluster Setups** | Large-memory node hosting text encoders & VAEs paired with discrete GPU compute workers (`orbit-x2v topology`) |
+| **Consumer Discrete GPUs (`8–16 GB` VRAM + `≥32 GB` RAM)** | **Co-designed `MiniMini-H3` (`FL2VA` / `Ref2VA` / `Regen2K`)** (`1024×576` A+V at `11.5–15.5 GiB` peak VRAM, **`1.61×` E2E / `1.70×` Stage-2** with `SageFP8 + StepCache(0.08)` at `28.73 dB` PSNR; `1080p` Stage-2 `keep=32` at `~13.1 GiB` NVML; scales to `8–12 GB`) and **`LingBot-Video-MoE`** (`480p` single & 3-shot) |
+| **Workstation Single / Multi-GPU (`24–48 GB+` VRAM)** | **Official `MiniMax-H3`**, full-resident **`MiniMini-H3`** (`1080p/2K` & `80.1 s/video` single-GPU / **`89.64 videos/hr` `4.36×` dual-GPU `DP=2`**), and **`LingBot-Video-MoE`** (`48 GB` setups also run **`MAGI-2`** `540p` at `23–30 s/step`) |
+| **Unified-Memory Systems (`128 GB+` Shared Memory)** | Zero-reload full-resident **`MiniMax-H3` / `MiniMini-H3`** (`49×` warm Stage-1 speedup; **`1.84×` `576p` E2E** with `SageFP8 + StepCache + Fast 24L VAE`; untiled `1080p` & native `2K` Regen2K **`1.10×` E2E / `1.20–1.23×` Attention** at `30.5–30.6 dB` PSNR) and zero-swap **`LingBot-Video-MoE`** |
+| **Heterogeneous Multi-Machine / Cluster Setups** | Large-memory hub hosting persistent encoders & VAEs (`StageRPCServer`, proxy-bypass `StageRPCClient` direct RPC) paired with discrete GPU compute workers (`orbit-x2v topology`) |
 
 For exact measurements, per-GPU VRAM/RAM budgets, and scheduling internals, see [`docs/HARDWARE_MATRIX.md`](docs/HARDWARE_MATRIX.md) and [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
@@ -79,8 +79,8 @@ For ComfyUI drag-and-drop workflows (`MiniMini-H3 FL2VA / Ref2VA / Regen2K` and 
 | **`MiniMini-H3-FL2VA`** (`1024×576 × 124f` A+V, `<16G`) | ![MiniMini-H3-FL2VA Blacksmith](assets/grids/minimini_h3_fl2va_blacksmith_strip.jpg) | [FL2VA vs Teacher MP4](assets/demos/minimini_h3_fl2va_blacksmith_compare.mp4) (`2.4 MB`) — Full-motion hammer & sparks in `12.1 GiB` VRAM |
 | **`MiniMini-H3-Ref2VA`** (`1024×576 × 124f` Multi-Image Speech) | ![MiniMini-H3-Ref2VA Speech](assets/grids/minimini_h3_ref2va_speech_strip.jpg) | [Ref2VA vs Teacher MP4](assets/demos/minimini_h3_ref2va_speech_compare.mp4) (`1.4 MB`) — 33B multimodal reference in `11.5 GiB` VRAM |
 | **`MiniMini-H3-Regen2K`** (`1080p` CJK/Hanzi Signage Refine) | ![MiniMini-H3-Regen2K Hanzi](assets/grids/minimini_h3_regen2k_hanzi_strip.jpg) | [Regen2K Schedule Compare MP4](assets/demos/minimini_h3_regen2k_hanzi_compare.mp4) (`3.8 MB`) — Preserves `居酒屋 / ラーメン / RAMEN` signage |
-| **`LingBot-30B`** (`RTX 5060 Ti 16G + 30 GiB RAM`, 3-Shot) | ![LingBot 3-Shot](assets/grids/lingbot_5060ti_16g_3shot_storyboard.jpg) | [3-Shot Lighthouse MP4](assets/demos/lingbot_5060ti_16g_3shot_lighthouse.mp4) (`2.6 MB`) · [Arctic 73f](assets/demos/arctic_73f_3way_vs_orig.mp4) · [Arctic 25f](assets/demos/arctic_25f_12g_vs_orig.mp4) |
-| **`MAGI-2-114B`** (`1×` & `2× RTX 4090 48G`, `540p` A+V) | ![MAGI-2 Dual PP=2](assets/grids/magi2_540p_dual48g_pp2_stepcache_50s.jpg) | [Single 48G 3-Way MP4](assets/demos/magi2_540p_single48g_3way_compare.mp4) · [Dual PP=2 StepCache MP4](assets/demos/magi2_540p_dual48g_pp2_stepcache_50s.mp4) |
+| **`LingBot-30B`** (`16 GB` VRAM, zero-swap tight RAM, 3-Shot) | ![LingBot 3-Shot](assets/grids/lingbot_5060ti_16g_3shot_storyboard.jpg) | [3-Shot Lighthouse MP4](assets/demos/lingbot_5060ti_16g_3shot_lighthouse.mp4) (`2.6 MB`) · [Arctic 73f](assets/demos/arctic_73f_3way_vs_orig.mp4) · [Arctic 25f](assets/demos/arctic_25f_12g_vs_orig.mp4) |
+| **`MAGI-2-114B`** (`1×` & `2× 48 GB` GPUs, `540p` A+V) | ![MAGI-2 Dual PP=2](assets/grids/magi2_540p_dual48g_pp2_stepcache_50s.jpg) | [Single 48G 3-Way MP4](assets/demos/magi2_540p_single48g_3way_compare.mp4) · [Dual PP=2 StepCache MP4](assets/demos/magi2_540p_dual48g_pp2_stepcache_50s.mp4) |
 
 See [`docs/DEMO_ARCHIVE.md`](docs/DEMO_ARCHIVE.md) for the complete asset catalog.
 

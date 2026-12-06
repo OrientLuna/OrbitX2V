@@ -1,54 +1,65 @@
-# OrbitX2V 硬件适配与实测性能矩阵（`v0.4.0`）
+# OrbitX2V 硬件适配与实测性能矩阵
 
 [English](HARDWARE_MATRIX.md) | **简体中文**
 
-本文汇总 **稠密模型（`MiniMini-H3`）**、**稀疏 MoE（`LingBot-30B`、`MAGI-2-114B`）** 与 **统一内存设备（`DGX Spark GB10`）** 下的实测数据与目标硬件预设说明。
+本文汇总 **稠密模型（`MiniMini-H3`）**、**稀疏 MoE（`LingBot-30B`、`MAGI-2-114B`）** 与 **统一内存平台（`SM_121` UMA）** 下的实测数据与目标分档预设说明。所有性能口径严格按显存容量、宿主内存、计算架构与内存拓扑分档归类。
 
 ---
 
-## 1. 消费级离散独显（`8–16 GB` 显存 + `>= 32 GB` 宿主内存）
+## 1. 消费级离散独显（`8–16 GB` 显存 + `≥32 GB` 宿主内存）
 
-### 1.1 真实物理卡 `RTX 5060 Ti 16GB`（`sm_120`，`30 GiB` 宿主内存，`0` swap）
+### 1.1 物理 `16 GB` 离散独显（`sm_120`，CUDA 可见 `15.48 GiB` / NVML `16,311 MiB`，紧内存 `20 GiB` cgroup，`0` Swap）
 
-| 模型与预设 | 负载规模 | 峰值显存 (`NVML`) | 宿主内存 / 依赖说明 | 实测速度 / 运行要点 |
-| :--- | :--- | :---: | :---: | :--- |
-| **`MiniMini-H3-Ref2VA v1.0`**（多图全参考 `Ref2VA`） | `1024×576 × 124f`，20 步 | Stage 1 峰值 `10.93 GiB` | 需 `comfy-kitchen>=0.2.42`（`w3a8_int8`） | 物理 `15.48 GiB` 卡未开 `comfy_aimdo` 时 Stage 1 需预留 `>= 3.5 GiB`（`orbit-x2v` 已自动预留；ComfyUI 启动加 `--reserve-vram 3.5`） |
+| 模型与预设 | 负载规模 | 峰值显存 (`NVML`) | 宿主内存 / 运行说明 | 实测速度与画质 |
+| :--- | :--- | :---: | :--- | :--- |
+| **`MiniMini-H3-Ref2VA v1.0`**（`minimini_h3_ref2va_svdq_16g.json`，无手工参数） | `1024×576 × 124f`，20 步（多图参考） | **`15.19 GiB`**（Alloc：`S1 11.73 / S2 11.29 / S3 14.66 GiB`） | 需 `comfy-kitchen>=0.2.42`（`w3a8_int8`）；`0` swap（非驻留阶段直接丢弃模型并清理页缓存，稳过 `20 GiB` cgroup） | **`638.0 s`**（`Stage 1: 22.9s / Stage 2: 585.2s / Stage 3: 29.9s`）；叠加 `--ref-audio` 与 `--stage1-vram-budget-gb 12.0` 耗时 `646.3 s`（S1 Alloc `11.22 GiB`） |
+| **`MiniMini-H3-FL2VA v1.0`**（SDPA 基线） | `1024×576 × 124f`，20 步 | `15.50 GiB`（`14.99 GiB` alloc） | 非驻留阶段隔离（`0` swap） | `598.3 s`（`17.8 / 550.0 / 30.5 s`） |
+| **`MiniMini-H3-FL2VA v1.0`**（`--step-cache-thresh 0.08`） | `1024×576 × 124f`，20 步（跳过 `7/20`） | `15.50 GiB`（`14.95 GiB` alloc） | 零额外显存增量 | `436.4 s`（S2 `388.0 s`）→ **`1.37×` 端到端 / `1.42×` Stage-2**，`32.34 dB` PSNR |
+| **`MiniMini-H3-FL2VA v1.0`**（`--sage-fp8 --step-cache-thresh 0.08`） | `1024×576 × 124f`，20 步（跳过 `7/20`） | `15.50 GiB`（`14.94 GiB` alloc） | Triton `sm_120` FP8（`0` NaN、`0` 额外显存增长） | **`371.4 s`**（S2 `322.9 s`）→ **`1.61×` 端到端 / `1.70×` Stage-2**，`28.73 dB` PSNR |
+| **`MiniMini-H3-FL2VA v1.0`**（+ `Fast 24L BF16 VAE`） | `1024×576 × 124f` / `1080p` Stage-3 解码 | **`15.18 GiB`**（`-318 MiB`） | BF16 Fast 24L 解码 VAE | `576p` 解码 `35.6 s`（对比 Std FP16 `31.0 s`）；`1080p` 解码 `29.6 s`（`8.32 GiB` alloc） |
+| **`MiniMini-H3-Regen2K v1.0`**（ComfyUI `OrbitX2VLoadH3UNET`，`keep_gpu_blocks=32`） | `1920×1088 × 124f`，Stage-2 `3 步`，`mlp_chunk_size=16384` | **`13.07 GiB`**（采样 `12.17 GiB` alloc） | 进入 `VAEDecode` 前自动释放 streamer；内存边界见下方说明 | **`761.8 s`**（采样 `619.2 s`，Fast 24L 解码 `29.6 s`） |
+| **`sm_120` 单层 Linear 微基准**（`NVFP4` vs `w3a8_int8` vs `BF16`，研发数据） | `(M=4k..32k, K=3072/7168, N=9216/14336)` | — | 纯 GEMM vs 含在线动态量化 | `NVFP4` 纯 GEMM 峰 **`326.86 TFLOPS`**（在线较 `w3a8_int8` **`1.48×–1.72×`**；`(16384,7168,14336)` 存在 `0.95×` cuBLASLt tile 悬崖） |
 | **`LingBot-30B`**（`configs/lingbot_lossless_16g.json`，无损） | `832×480 × 73f`，20 步 | `12.5 GiB` | `17.8 GiB` cgroup 峰值（最低余量 `4.1 GiB`） | `685.5 s` 去噪（相对原版 `100%` 无损） |
 | **`LingBot-30B`**（`configs/lingbot_fastcache_16g.json`，加速） | `832×480 × 73f`，20 步（`sage_fp8`） | `14.6 GiB` | `13.5 GiB` cgroup 峰值 | **`284.3 s`** 去噪（提速 `1.62×`） |
 | **`LingBot-30B`**（连续 3 镜头故事板） | `832×480 × 219f`（`9.125 s`） | `13.7 GiB` | `17.5 GiB` cgroup 峰值 | `554.0 s` / 镜头（均摊，跳过 `44/120` 步） |
 
-### 1.2 基于 `RTX 4090` 的 `8–16 GB` 显存预算模拟（`--vram-budget-gb` / `FixedSlotBlockStreamer`）
+> **物理 `16 GB` 宿主内存与 ComfyUI 使用要点**：
+> - 未开启 `comfy_aimdo` DynamicVRAM 时，在 ComfyUI 中跑多图参考 `MiniMaxH3ReferenceToVideo` 建议启动参数加上 `--reserve-vram 3.0`–`3.5`（或 `--lowvram`）；命令行版 `orbit-x2v` 已自动在 Stage 1 预留。
+> - 一站式双 UNET UI 工作流（`minimini_h3_regen2k_1080p_balanced.json`）在单进程内同时滞留 Qwen3-VL、VAE 与双阶段模型，需要 **`>32 GB` 宿主内存**（或开启 swap）；`≤32 GB` / `20 GiB` cgroup 主机建议拆为 Stage 1 保存潜空间 + Stage 2 两段工作流，或改用分段 CLI `orbit-x2v dense`。
+> - `2K`（`2560×1440`）`keep_gpu_blocks=8` 卸载 42 个块需构建约 `7.5 GiB` `host_packed`（外加原张量引用），建议宿主可用内存 **`≥24 GB`**。
+
+### 1.2 基于 `48 GB` 参考卡的 `8–16 GB` 显存预算模拟（`--vram-budget-gb` / `FixedSlotBlockStreamer`）
 
 说明：`--vram-budget-gb` 通过 ComfyUI `reserve_vram` 与 `keep_gpu_blocks` 约束活跃权重与缓存规模；物理 16G 显卡可使用 `python scripts/verify_16g.py --run-fl2va` 一键完成实机验收。
 
 #### A. 端到端完整生成（`FL2VA` / `Ref2VA` 为 `1024×576 × 124f` 20 步；`Regen2K` 为 `1080p`/`2K` 3 步；`LingBot-30B` 为 `832×480`）
 
-| 模型与预设 | 常驻 / 流式策略 | 峰值显存 | 宿主 / 锁页内存 | 去噪耗时 | 备注 |
+| 模型与预设 | 常驻 / 流式策略 | 峰值显存 (`NVML`) | 宿主 / 锁页内存 | 去噪耗时 | 备注 |
 | :--- | :--- | :---: | :---: | :---: | :--- |
-| **`MiniMini-H3-FL2VA v1.0`**（`minimini_h3_fl2va_svdq_16g.json`） | 全 `50` 块常驻 | **`12.10–12.16 GiB`** `nvidia-smi` | 标准加载 | `147.4–161.3 s` | 单流较 `20 GiB` 原版 W4A8（`keep=24`，`140–152 s`）约慢 **`5–15%`**；4 场景完整验证 |
-| **`MiniMini-H3-Ref2VA v1.0`**（`minimini_h3_ref2va_svdq_16g.json`） | 全 `50` 块常驻 | **`11.50–11.52 GiB`** `nvidia-smi` | 标准加载 | `144.3–153.9 s` | 33B 多模态全参考底座；纯环境音与英文对白 3 场景实测通过 |
-| **`MiniMini-H3-Regen2K v1.0`**（`creative t=0.909`，`1080p`） | 流式 `keep=32` | **`12.92 GiB`** `nvidia-smi` | 尾部块卸载 | `175.8 s`（+`9.7 s` 解码） | 稳定落入 `< 16 GiB` 预算（`regen2k_benchmark_summary.json`） |
-| **`MiniMini-H3-Regen2K v1.0`**（`balanced t=0.50` / `text_preserve t=0.30`，`1080p`） | 全 `50` 块常驻 | **`18.07 GiB`** `nvidia-smi` | 全常驻 | `176.0 s`（+`10.5 s` 解码） | 完整保留中日英招牌笔画（`b2_hanzi_ablation_summary.json`） |
+| **`MiniMini-H3-FL2VA v1.0`**（`minimini_h3_fl2va_svdq_16g.json`） | 全 `50` 块常驻 | **`12.10–12.16 GiB`** | 标准加载 | `147.4–161.3 s` | 单流较 `20 GiB` 原版 W4A8（`keep=24`，`140–152 s`）约慢 **`5–15%`**；4 场景完整验证 |
+| **`MiniMini-H3-Ref2VA v1.0`**（`minimini_h3_ref2va_svdq_16g.json`） | 全 `50` 块常驻 | **`11.50–11.52 GiB`** | 标准加载 | `144.3–153.9 s` | 33B 多模态全参考底座；纯环境音与英文对白 3 场景实测通过 |
+| **`MiniMini-H3-Regen2K v1.0`**（`creative t=0.909`，`1080p`） | 流式 `keep=32` | **`12.92 GiB`** | 尾部块卸载 | `175.8 s`（+`9.7 s` 解码） | 稳定落入 `< 16 GiB` 预算（`regen2k_benchmark_summary.json`） |
+| **`MiniMini-H3-Regen2K v1.0`**（`balanced t=0.50` / `text_preserve t=0.30`，`1080p`） | 全 `50` 块常驻 | **`18.07 GiB`** | 全常驻 | `176.0 s`（+`10.5 s` 解码） | 完整保留中日英招牌笔画（`b2_hanzi_ablation_summary.json`） |
 | **`MiniMini-H3-Regen2K v1.0`**（`2560×1440` 原生 `2K`） | 流式 `keep=8` / `window3 keep=36` | **`14.06 GiB`** / **`13.08 GiB`** | 尾部块卸载 | `514.8 s` / `308.4 s` | `regen2k_benchmark_summary.json` |
-| **`LingBot-30B`**（`lingbot_lossless_12g.json`） | 分层异步 DMA（`exact`） | **`10.0 GiB`** NVML | `~12.3 GiB` 锁页 | `46.1 s`（`25f`） | `SSIM 0.968` |
-| **`LingBot-30B`**（`lingbot_fastcache_16g.json`，4090 `16G` 预算） | 分层 DMA + StepCache（`fast`） | **`14.7 GiB`** NVML | `16.6 GiB` RSS | `108.4 s`（`73f`） | `30 GiB / 0 swap` 限额下 cgroup 峰值 `20.2 GiB` |
+| **`LingBot-30B`**（`lingbot_lossless_12g.json`） | 分层异步 DMA（`exact`） | **`10.0 GiB`** | `~12.3 GiB` 锁页 | `46.1 s`（`25f`） | `SSIM 0.968` |
+| **`LingBot-30B`**（`lingbot_fastcache_16g.json`，`16G` 预算） | 分层异步 DMA + StepCache（`fast`） | **`14.7 GiB`** | `16.6 GiB` RSS | `108.4 s`（`73f`） | `30 GiB / 0 swap` 限额下 cgroup 峰值 `20.2 GiB` |
 
 #### B. `FixedSlotBlockStreamer` 单步显存扫频（`MiniMini-H3-Ref2VA` 重负载音视频参考，`~10.8–11.0 s/step`）
 
-| 权重 | `keep_gpu_blocks` | 峰值显存 (`nvidia-smi`) | PyTorch 峰值分配 |
+| 权重 | `keep_gpu_blocks` | 峰值显存 (`NVML`) | PyTorch 峰值分配 |
 | :--- | :--- | :---: | :---: |
 | **`MiniMini-H3-Ref2VA v1.0`**（`8.8 GiB` SVDQ） | `keep=50`（全常驻） | `11.84 GiB` | `10.99 GiB` |
 | **`MiniMini-H3-Ref2VA v1.0`**（`8.8 GiB` SVDQ） | `keep=0`（2-slot 全流式环） | **`3.89 GiB`** | `3.12 GiB` |
 | **`Ref2VA W4A8 Control`**（`dense_h3_ref2va_*.json`） | `keep=50` / `20` / `0` | `14.70 GiB` / **`9.02 GiB`** / **`4.89 GiB`** | `13.92` / `8.22` / `4.14 GiB` |
 
-#### C. 少步 LoRA 兼容性实测（`lightx2v/Minimax-H3-Turbo-Fusion` `pruned lite_r32`）
+#### C. 少步与全量 LoRA 兼容性实测（`lightx2v/Minimax-H3-Turbo-Fusion` `lite_r32` 与 `SVDQuantBypassLinear` 动态分支）
 
-- 在 RTX 4090 GPU 1 上基于 `ref2va_ctrl_w4a8.safetensors` 实测：`310/310` 个 LoRA 键完整挂载，热启 4 步耗时 **`34.90 s`**（相对 20 步提速 `4.35×`，`16.92 GiB`），热启 8 步耗时 **`77.77 s`**（提速 `1.95×`，`17.38 GiB`），人声口型与环境音保真。
-- 对于 `MiniMini-H3-* v1.0` SVDQuant 权重，原生 ComfyUI `load_lora_for_models` 可直接匹配 `210/310` 个键（其余 `100` 处 `qkv_proj`/`mlp.fc1` 因注入旁路包装在 `.base.weight` 下）；针对 SVDQuant 旁路路径的 `310/310` 全量 LoRA 融合将在 `v1.1` 跟进。
+- 在 `48 GB` 参考卡基于 `ref2va_ctrl_w4a8.safetensors` 实测：`310/310` 个 LoRA 键完整挂载，热启 4 步耗时 **`34.90 s`**（相对 20 步提速 `4.35×`，`16.92 GiB`），热启 8 步耗时 **`77.77 s`**（提速 `1.95×`，`17.38 GiB`），人声口型与环境音保真。
+- 对于 `MiniMini-H3-* v1.0` SVDQuant 权重，原生 ComfyUI `load_lora_for_models` 可直接匹配 `210/310` 键（`100` 处包装在 `SVDQuantBypassLinear` `.base.weight` 下的层会漏挂）。`orbit_x2v.dense.loader` 现已合入 `apply_lora_to_svdquant_model()`（及 `clear_svdquant_lora_adapters()` 与随 `.to(device)` 迁移的 `_apply()`），在真实 SVDQuant 权重 + `open_h3_regenerate_2k_ic_lora` 上实测实现零重打包 **`312/312`** 完整命中。
 
 ---
 
-## 2. 桌面工作站（`24–48 GB` 单卡 / 双卡 `PP=2`）
+## 2. 桌面工作站（`24–48 GB` 单卡 / 双卡 `PP=2` & `DP=2`，`sm_89`）
 
 | 模型与配置 | 分辨率与音频 | GPU 峰值分配 (`VRAM`) | 宿主锁页内存 | 推理速度 |
 | :--- | :--- | :---: | :---: | :--- |
@@ -57,40 +68,41 @@
 | **`MAGI-2-114B NVFP4`** · 单卡 `48G` StepCache（`magi2_single_48g_stepcache.json`） | `896×512`（`125f`）音画 | `43.3 GiB` | `37.2 GiB` | **`29.8 s/step`（`1.86×`）**，`24.84 dB / SSIM 0.976` |
 | **`MAGI-2-114B NVFP4`** · 单卡 `48G` 裁剪 60%（`magi2_single_48g_pruned60_stepcache.json`） | `896×512`（`125f`）音画 | `43.5 GiB` | **`13.0 GiB`（`-65%`）** | `29.9 s/step`（`1.85×`） |
 | **`MAGI-2-114B NVFP4`** · 双卡 `48G PP=2`（`magi2_dual_pp2_48g_stepcache.json`） | `896×512`（`125f`）音画 | `43.2 / 33.9 GiB` | `10.0 GiB`（`5.7 + 4.4`） | **`23.0 s/step`（`2.41×`）**（对比 `90.2 GiB` `96G` 基线） |
-| **`SharedWeightInferencePool`**（33B H3 底座，`48G` 上 `K=2` 并发流） | 多流共享只读 DiT | 相对串行双份省 **`43%`** | 共享只读 | 并发前向一致性通过（4090 SM 已打满，总吞吐 `1.007×`） |
-| **`MiniMini-H3-FL2VA` 端到端**（单卡 4090，`v0.4.0` 基线） | `1024×576 × 124f` 音画（20 步） | `19.53 GiB` | 阶段隔离重载 | `174.94 s`（`20.58 videos/hr`） |
-| **`MiniMini-H3-FL2VA` 端到端**（单卡 4090 稳态常驻优化） | `resident` + Fast 24L VAE + 零拷贝 SageFP8 + StepCache(`0.08`) | `35.71 GiB` | 全常驻零重载 | **`80.10 s`**（`44.95 videos/hr`，较 `v0.4.0` **`2.184×`**） |
-| **`MiniMini-H3-FL2VA` 端到端**（双卡 4090 `DP=2` `MultiGPUDenseWorkerPool`） | 4 条独立 `1024×576×124f` 音画任务（总耗时 `160.64 s`） | `35.71 / 35.70 GiB` | 双卡独立常驻（支持可选 CPU 亲和隔离） | **`89.64 videos/hr`**（`3.088 fps`，双卡扩展比 **`1.994×`**，较 `v0.4.0` **`4.356×`**） |
+| **`SharedWeightInferencePool`**（33B H3 底座，`48G` 上 `K=2` 并发流） | 多流共享只读 DiT | 相对串行双份省 **`43%`** | 共享只读 | 并发前向一致性通过（单卡 SM 已打满，总吞吐 `1.007×`） |
+| **`MiniMini-H3-FL2VA` 端到端**（单卡 `48G`，`v0.4.0` 基线） | `1024×576 × 124f` 音画（20 步） | `19.53 GiB` | 阶段隔离重载 | `174.94 s`（`20.58 videos/hr`） |
+| **`MiniMini-H3-FL2VA` 端到端**（单卡 `48G` 稳态常驻优化） | `resident` + Fast 24L VAE + 零拷贝 SageFP8 + StepCache(`0.08`) | `35.71 GiB` | 全常驻零重载 | **`80.10 s`**（`44.95 videos/hr`，较 `v0.4.0` **`2.184×`**） |
+| **`MiniMini-H3-FL2VA` 端到端**（双卡 `48G DP=2` `MultiGPUDenseWorkerPool`） | 4 条独立 `1024×576×124f` 音画任务（总耗时 `160.64 s`） | `35.71 / 35.70 GiB` | 双卡独立常驻（支持可选 CPU 亲和隔离） | **`89.64 videos/hr`**（`3.088 fps`，双卡扩展比 **`1.994×`**，较 `v0.4.0` **`4.356×`**） |
 
-*\*注：`MAGI-2` `24G / 272p`（`448×256`）仅用于 4 步显存上限验证，114B 实际画质使用需 `48 GB`（`540p`）起。RTX 4090 `MiniMini-H3-FL2VA` 吞吐阶梯均基于 OS 页缓存预热后的稳态口径实测（已剔除首次冷盘读取开销）；`SageFP8 + StepCache(0.08)` 为吞吐优先组合，若需更高像素级轨迹保真可仅启用 `StepCache(0.08)`（DiT 约提速 `1.5×`）。*
+*\*注：`MAGI-2` `24G / 272p`（`448×256`）仅用于 4 步显存上限验证，114B 实际画质使用需 `48 GB`（`540p`）起。单卡与双卡 `48 GB` `MiniMini-H3-FL2VA` 吞吐阶梯均基于 OS 页缓存预热后的稳态口径实测（已剔除首次冷盘读取开销）；`SageFP8 + StepCache(0.08)` 为吞吐优先组合，若需更高像素级轨迹保真可仅启用 `StepCache(0.08)`（DiT 约提速 `1.5×`）。*
 
 ---
 
-## 3. 统一内存设备（`NVIDIA DGX Spark GB10 SM_121`，`121.63 GiB` UMA）
+## 3. 统一内存平台（`SM_121` UMA，`121.63 GiB` 共享内存）
 
-`orbit_x2v.uma` 自动识别集成/统一内存设备并激活 **`uma_resident`** 策略（关闭块卸载、关闭专家与草稿 swap、关闭 `pin_memory`、关闭分段 `SequenceChunkedMLP` 与 `Tiled VAE`）。
+`orbit_x2v.uma` 自动识别集成/统一内存平台并激活 **`uma_resident`** 策略（关闭块卸载与专家 swap、`pin_memory=False`、`reserve_vram=0.0`、注入 `install_uma_mem_info_patch` + `--highvram`，并关闭分段 `SequenceChunkedMLP` 与 `Tiled VAE`）。
 
-| 实测项目 | 对应预设 / 模块 | Spark GB10 实测数据 |
+| 实测项目 | 负载 / 预设 / 模块 | 实测数据 |
 | :--- | :--- | :--- |
-| **`uma_resident`（`pin_memory=False`）** | `orbit_x2v/uma.py` | `9.29 GiB` FL2VA 冷加载 **`6.842 s → 1.197 s`（`5.716×` 提速）**，峰值 RSS 省 **`12.407 GiB`**，系统总峰值降 **`5.056 GiB`** |
+| **`uma_resident` 全组件常驻** | `install_uma_mem_info_patch` + `resident=True`（5 组件跨 `FL2VA` 与 `Ref2VA` 常驻） | `9.29 GiB` FL2VA 冷加载 **`6.842 s → 1.197 s`（`5.716×` 提速）**，峰值 RSS 省 **`12.407 GiB`**；热态 Stage 1 **`230.54 s → 3.98–4.70 s`（`49×` 提速）**，连续推理零重载 |
 | **`LingBot-30B` 全专家零 Swap 常驻** | `configs/uma_spark_moe_zero_swap_cache.json` | `6,144` 个专家零 Swap 全常驻；开启 FastCache 去噪提速 `32.6%` |
-| **DiT First-Block 残差 Step-Cache** | `MiniMini-H3-FL2VA`（`1024×576×124f`，20 步） | `th=0.08` 跳过 `7/20` 步 → **`1.517×`**（`248.6 s`，`30.48 dB`，`MR=0.983`）；`th=0.12` 跳过 `9/20` 步 → **`1.779×`**（`211.9 s`，`27.83 dB`，`MR=0.989`） |
-| **原生 `2K`（`2560×1440`）Regen2K 汉字保真** | `MiniMini-H3-Regen2K`（`balanced` / `text_preserve`） | 无切窗跑通 `2K` 3 步精修（系统内存峰值 `70.73 GiB`），`居酒屋 / RAMEN / ラーメン` 笔画锐利 |
-| **`StageRPCServer` 本机回环并发压测** | `configs/uma_spark_disagg_hub.json`（`127.0.0.1:18920`） | 4 个模型常驻占用 `23.07 GiB`（系统总峰值 `38.22 GiB`）；`qwen3vl_encode` `K=1/2/4` P50 为 **`1502 / 2895 / 5913 ms`**（回环传输开销 `1.29 ms`）；`fast_vae_decode` P50 为 **`7532 / 10648 / 18189 ms`** |
-| **Blackwell `SM_121` NVFP4 混合边保护** *（研发候选项）* | `nvfp4_hybrid_edge_w4a8` | 较 `W4A8` 基线提速 **`1.20–1.21×`**（`300.4–301.4 s` vs `362.0–364.7 s`，`14.84 GiB`），待后续蒸馏版发版合入 |
+| **`576p` FL2VA 加速矩阵**（`124f`，20 步，`seq_len=22,967`） | Baseline SDPA（`520.7 s` E2E / `422.2 s` S2）对比 `StepCache(0.08)`、`SageFP8` 与 **`SageFP8 + StepCache(0.08) + Fast 24L VAE`** | `StepCache(0.08)`：`339.6 s`（`1.533×` E2E / `1.585×` S2，`30.25 dB`）；`SageFP8`：`423.5 s`（`1.229×` / `1.121×`，`27.47 dB`）；**全叠加 + Fast 24L：`283.18 s` 端到端 / `251.63 s` S2（`1.839×` 端到端，`28.01 dB`，`MR=0.953`）** |
+| **无分块 `1080p` Regen2K**（`seq_len=75,946`，3 步，Fast 24L 无分块） | Baseline SDPA 对比热态 **`SageFP8`**（启用 `S_bucket` Triton 自动调优） | Baseline `398.91 s`（精修 `373.21 s`，`20.4 GiB` alloc）→ 热态 `SageFP8`：**`369.83 s`（精修 `339.09 s`，`1.101×`，`30.54 dB`，`21.2 GiB` alloc）**；孤立 Attention **`1.208×–1.231×`** |
+| **无分块原生 `2K`（`2560×1440`）Regen2K**（`seq_len=133,666`，3 步，Fast 24L 无分块） | Baseline SDPA 对比热态 **`SageFP8`**（清晰保留 `居酒屋 / RAMEN / ラーメン` 笔画） | Baseline `1075.99 s`（精修 `1019.51 s`，`26.8 GiB` alloc）→ 热态 `SageFP8`：**`982.05 s`（精修 `925.87 s`，`1.101×`，`30.64 dB`，`28.2 GiB` alloc）**；孤立 Attention `1.201×–1.221×`，`S_bucket` 彻底消除 `59–187 s` 重复编译毛刺 |
+| **`StageRPCServer` + 绕过代理直连客户端** | `configs/uma_spark_disagg_hub.json`（回环与 Tailscale 跨机） | 本机回环 `qwen3vl_encode` P50 **`1502 ms`**（传输开销 `1.29 ms`）；`bypass_proxy=True` 跨机直连：`qwen3vl_encode` `1344.7 ms`、`fast_vae_decode` `6862.7 ms`（`31.63 MB/s`，hub 常驻 `18.21 GiB`） |
+| **Blackwell `SM_121` NVFP4 混合边保护** *（研发候选项）* | `nvfp4_hybrid_edge_w4a8` | 较 `W4A8` 基线提速 **`1.20–1.21×`**（`300.4–301.4 s` vs `362.0–364.7 s`，`14.84 GiB`），汉字锐利，待后续蒸馏版合入 |
 
 ---
 
-## 4. 目标硬件推荐预设与实验模块边界
+## 4. 目标硬件分档预设与实验模块边界
 
-### 目标物理显卡预设（可按需用 `scripts/verify_16g.py` 在目标卡直接验收）
+### 按显存分档的推荐预设
 
-| 目标硬件 | 推荐配置 / 命令参数 | 预期行为 |
+| 目标分档 | 推荐配置 / 命令参数 | 预期行为 |
 | :--- | :--- | :--- |
-| **RTX 5060 Ti 16G / 4060 Ti 16G** | `minimini_h3_fl2va_svdq_16g.json`（`keep_gpu_blocks: "auto"`） | FL2VA 全 50 块常驻显存；执行 `python scripts/verify_16g.py --run-fl2va` 实机检查 |
-| **RTX 3060 12G / 4070 12G** | `minimini_h3_fl2va_svdq_16g.json --vram-budget-gb 12.0` 或 `lingbot_lossless_12g.json` | 自动切换 `keep_gpu_blocks=20` 双缓冲流式（`dense_h3_ref2va_12g.json` 实测 `9.02 GiB`） |
-| **8G 入门级独显** | `minimini_h3_fl2va_svdq_16g.json --vram-budget-gb 8.0` | 自动切换 `keep_gpu_blocks=0` 全块双槽位流式（`dense_h3_ref2va_8g.json` 实测 `4.89 GiB`） |
-| **RTX 5090 32G / Pro 5500 / 6000** | `minimini_h3_*_svdq_16g.json` + `orbit-x2v topology` | 全常驻管线 + `SharedWeightInferencePool` 多流并发 |
+| **`16 GB` 消费级独显** | `minimini_h3_fl2va_svdq_16g.json`（`keep_gpu_blocks: "auto"`） | FL2VA 全 50 块常驻显存；可执行 `python scripts/verify_16g.py --run-fl2va` 实机验收 |
+| **`12 GB` 消费级独显** | `minimini_h3_fl2va_svdq_16g.json --vram-budget-gb 12.0` 或 `lingbot_lossless_12g.json` | 自动切换 `keep_gpu_blocks=20` 双缓冲流式（`dense_h3_ref2va_12g.json` 实测 `9.02 GiB`） |
+| **`8 GB` 入门级独显** | `minimini_h3_fl2va_svdq_16g.json --vram-budget-gb 8.0` | 自动切换 `keep_gpu_blocks=0` 全块双槽位流式（`dense_h3_ref2va_8g.json` 实测 `4.89 GiB`） |
+| **`32–48 GB+` 工作站显卡** | `minimini_h3_*_svdq_16g.json --resident --sage-fp8 --step-cache-thresh 0.08` + `orbit-x2v topology` | 全常驻管线 + `SharedWeightInferencePool` / `MultiGPUDenseWorkerPool` 多卡并发 |
 
 ### 实验模块完成度边界
 
