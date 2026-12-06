@@ -96,6 +96,135 @@ def test_validate_w3a8_int8_runtime_checks_comfy_and_kitchen(monkeypatch) -> Non
         validate_w3a8_int8_runtime(w3a8_meta, "ref2va.safetensors")
 
 
+def test_svdquant_lora_310_full_match_and_equivalence() -> None:
+    import types
+    from orbit_x2v.dense.loader import (
+        SVDQuantBypassLinear,
+        apply_lora_to_svdquant_model,
+        clear_svdquant_lora_adapters,
+    )
+
+    torch.manual_seed(17)
+    H, FFN = 16, 24
+
+    class _MiniAttn(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.qkv_proj = torch.nn.Linear(H, 3 * H, bias=False, dtype=torch.float32)
+            self.out_proj = torch.nn.Linear(H, H, bias=False, dtype=torch.float32)
+
+    class _MiniMLP(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.fc1 = torch.nn.Linear(H, 2 * FFN, bias=False, dtype=torch.float32)
+            self.fc2 = torch.nn.Linear(FFN, H, bias=False, dtype=torch.float32)
+
+    class _MiniBlock(torch.nn.Module):
+        def __init__(self, wrap_svdq: bool):
+            super().__init__()
+            self.attn = _MiniAttn()
+            self.mlp = _MiniMLP()
+            if wrap_svdq:
+                for parent, attr, out_d, in_d in (
+                    (self.attn, "qkv_proj", 3 * H, H),
+                    (self.attn, "out_proj", H, H),
+                ):
+                    orig = getattr(parent, attr)
+                    setattr(
+                        parent,
+                        attr,
+                        SVDQuantBypassLinear(
+                            orig,
+                            torch.randn(4, in_d, dtype=torch.bfloat16) * 0.05,
+                            torch.randn(out_d, 4, dtype=torch.bfloat16) * 0.05,
+                            scale=1.0,
+                        ),
+                    )
+
+    class _MiniDM(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            # 50 blocks (all 50 wrapped attn qkv_proj+out_proj = 100 SVDQuantBypassLinear) + 2 token refiner blocks
+            self.blocks = torch.nn.ModuleList([_MiniBlock(wrap_svdq=True) for _ in range(50)])
+            self.token_refiner = types.SimpleNamespace()
+            tr = torch.nn.Module()
+            tr.blocks = torch.nn.ModuleList([_MiniBlock(wrap_svdq=False) for _ in range(2)])
+            self.token_refiner = tr
+
+    dm = _MiniDM().to(torch.bfloat16)
+
+    # 1) Native ComfyUI LoRA naming across blocks 0..49
+    native_lora: dict[str, torch.Tensor] = {}
+    for bi in range(50):
+        for leaf, in_d, out_d in (
+            ("attn.qkv_proj", H, 3 * H),
+            ("attn.out_proj", H, H),
+            ("mlp.fc1", H, 2 * FFN),
+            ("mlp.fc2", FFN, H),
+        ):
+            kbase = f"lora_unet_blocks_{bi}_{leaf.replace('.', '_')}"
+            native_lora[f"{kbase}.lora_down.weight"] = torch.randn(4, in_d, dtype=torch.bfloat16) * 0.1
+            native_lora[f"{kbase}.lora_up.weight"] = torch.randn(out_d, 4, dtype=torch.bfloat16) * 0.1
+            native_lora[f"{kbase}.alpha"] = torch.tensor(8.0)
+
+    rep_native = apply_lora_to_svdquant_model(dm, native_lora, strength_model=0.5)
+    assert rep_native.total_lora_modules == 200
+    assert rep_native.matched_keys == 200
+    assert rep_native.svdquant_wrapped_hits == 100
+    assert rep_native.standard_module_hits == 100
+    assert rep_native.unmatched_keys == []
+    assert clear_svdquant_lora_adapters(dm) == 200
+
+    # 2) Full 312-key Diffusers MiniMax-H3 LoRA (100 SVDQuant wrapped + 212 unwrapped = 312/312)
+    diff_lora: dict[str, torch.Tensor] = {}
+    for prefix, count in (("transformer.transformer_blocks", 50), ("transformer.token_refiner.refiner_blocks", 2)):
+        for bi in range(count):
+            for leaf, in_d, out_d in (
+                ("attn.to_q", H, H),
+                ("attn.to_k", H, H),
+                ("attn.to_v", H, H),
+                ("attn.to_out.0", H, H),
+                ("ff.net.0.proj", H, 2 * FFN),
+                ("ff.net.2", FFN, H),
+            ):
+                kb = f"{prefix}.{bi}.{leaf}"
+                diff_lora[f"{kb}.lora_A.weight"] = torch.randn(4, in_d, dtype=torch.bfloat16) * 0.1
+                diff_lora[f"{kb}.lora_B.weight"] = torch.randn(out_d, 4, dtype=torch.bfloat16) * 0.1
+
+    # Snapshot pre-LoRA weights on block 10 (SVDQuant qkv_proj + plain mlp.fc1)
+    x = torch.randn(2, 5, H, dtype=torch.bfloat16)
+    blk10 = dm.blocks[10]
+    blk10_ref_qkv_base = blk10.attn.qkv_proj.base.weight.detach().float()
+    blk10_ref_qkv_svdq = (blk10.attn.qkv_proj.lora_B.float() @ blk10.attn.qkv_proj.lora_A.float())
+    blk10_ref_fc1_base = blk10.mlp.fc1.weight.detach().float()
+
+    rep_diff = apply_lora_to_svdquant_model(dm, diff_lora, strength_model=0.75)
+    assert rep_diff.total_lora_modules == 312
+    assert rep_diff.matched_keys == 312
+    assert rep_diff.svdquant_wrapped_hits == 200  # 50 * (to_q, to_k, to_v, to_out.0) on 100 wrapped modules!
+    assert rep_diff.unmatched_keys == []
+
+    # Check qkv_proj equivalence with independent Q/K/V LoRA deltas
+    y_qkv = blk10.attn.qkv_proj(x).float()
+    dq = 0.75 * (diff_lora["transformer.transformer_blocks.10.attn.to_q.lora_B.weight"].float() @ diff_lora["transformer.transformer_blocks.10.attn.to_q.lora_A.weight"].float())
+    dk = 0.75 * (diff_lora["transformer.transformer_blocks.10.attn.to_k.lora_B.weight"].float() @ diff_lora["transformer.transformer_blocks.10.attn.to_k.lora_A.weight"].float())
+    dv = 0.75 * (diff_lora["transformer.transformer_blocks.10.attn.to_v.lora_B.weight"].float() @ diff_lora["transformer.transformer_blocks.10.attn.to_v.lora_A.weight"].float())
+    w_qkv_eff = blk10_ref_qkv_base + blk10_ref_qkv_svdq + torch.cat([dq, dk, dv], dim=0)
+    ref_qkv = torch.nn.functional.linear(x.float(), w_qkv_eff)
+    assert torch.allclose(y_qkv, ref_qkv, atol=2e-2, rtol=1e-2)
+
+    # Check mlp.fc1 SwiGLU [val, gate] -> [gate, val] half-swap equivalence
+    y_fc1 = blk10.mlp.fc1(x).float()
+    dfc1 = 0.75 * (diff_lora["transformer.transformer_blocks.10.ff.net.0.proj.lora_B.weight"].float() @ diff_lora["transformer.transformer_blocks.10.ff.net.0.proj.lora_A.weight"].float())
+    dfc1_swapped = torch.cat([dfc1[FFN:], dfc1[:FFN]], dim=0)
+    ref_fc1 = torch.nn.functional.linear(x.float(), blk10_ref_fc1_base + dfc1_swapped)
+    assert torch.allclose(y_fc1, ref_fc1, atol=2e-2, rtol=1e-2)
+
+    assert clear_svdquant_lora_adapters(dm) == 312
+    assert torch.allclose(blk10.mlp.fc1(x).float(), torch.nn.functional.linear(x, blk10.mlp.fc1.base.weight).float(), atol=1e-5)
+
+
 if __name__ == "__main__":
     test_svdquant_bypass_linear_math()
     test_load_minimini_fl2va_unet()
+    test_svdquant_lora_310_full_match_and_equivalence()

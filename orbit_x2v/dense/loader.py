@@ -6,6 +6,7 @@ import importlib.metadata
 import json
 import logging
 import re
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -90,23 +91,45 @@ def validate_w3a8_int8_runtime(metadata: dict[str, Any] | None, unet_path: str =
     )
 
 
+@dataclass
+class SVDQuantLoRAReport:
+    """Summary of runtime LoRA attachment across plain and SVDQuantBypassLinear modules."""
+
+    matched_keys: int
+    svdquant_wrapped_hits: int
+    standard_module_hits: int
+    total_lora_modules: int
+    unmatched_keys: list[str]
+    wrapped_modules_newly_adapted: int
+
+
 class SVDQuantBypassLinear(torch.nn.Module):
-    """Frozen quantized base linear + BF16 low-rank SVDQuant bypass (zero 3-bit repack)."""
+    """Frozen quantized base linear + BF16 low-rank SVDQuant bypass + dynamic LoRA adapters (zero repack)."""
 
     comfy_force_forward = True
 
     def __init__(
         self,
         base: torch.nn.Module,
-        lora_A: torch.Tensor,
-        lora_B: torch.Tensor,
+        lora_A: torch.Tensor | None = None,
+        lora_B: torch.Tensor | None = None,
         scale: float = 1.0,
     ) -> None:
         super().__init__()
         self.base = base
         self.scale = float(scale)
-        self.lora_A = torch.nn.Parameter(lora_A.to(torch.bfloat16).contiguous(), requires_grad=False)
-        self.lora_B = torch.nn.Parameter(lora_B.to(torch.bfloat16).contiguous(), requires_grad=False)
+        if lora_A is not None and lora_B is not None:
+            self.lora_A: torch.nn.Parameter | None = torch.nn.Parameter(
+                lora_A.to(torch.bfloat16).contiguous(), requires_grad=False
+            )
+            self.lora_B: torch.nn.Parameter | None = torch.nn.Parameter(
+                lora_B.to(torch.bfloat16).contiguous(), requires_grad=False
+            )
+        else:
+            self.lora_A = None
+            self.lora_B = None
+        # Each dynamic LoRA adapter: (down[r, in], up[out_or_slice, r], eff_scale, out_slice=(start, length)|None)
+        self._lora_adapters: list[tuple[torch.Tensor, torch.Tensor, float, tuple[int, int] | None]] = []
 
     @property
     def weight(self):
@@ -124,21 +147,62 @@ class SVDQuantBypassLinear(torch.nn.Module):
     def out_features(self):
         return self.base.out_features
 
+    @property
+    def lora_adapter_count(self) -> int:
+        return len(self._lora_adapters)
+
+    def add_lora_adapter(
+        self,
+        down: torch.Tensor,
+        up: torch.Tensor,
+        *,
+        alpha: float | None = None,
+        strength: float = 1.0,
+        out_slice: tuple[int, int] | None = None,
+        swap_halves: bool = False,
+    ) -> None:
+        """Attach a runtime LoRA branch without modifying or repacking quantized `self.base`."""
+        rank = int(down.shape[0])
+        if rank <= 0:
+            raise ValueError(f"LoRA rank must be positive, got shape {tuple(down.shape)}")
+        up_t = up.detach().to(torch.bfloat16).contiguous()
+        if swap_halves:
+            half = up_t.shape[0] // 2
+            up_t = torch.cat([up_t[half:], up_t[:half]], dim=0).contiguous()
+        eff_scale = float(strength) * (float(alpha) / float(rank) if alpha is not None else 1.0)
+        self._lora_adapters.append((down.detach().to(torch.bfloat16).contiguous(), up_t, eff_scale, out_slice))
+
+    def clear_lora_adapters(self) -> int:
+        n = len(self._lora_adapters)
+        self._lora_adapters.clear()
+        return n
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         out = self.base(x)
-        a = (
-            self.lora_A
-            if (self.lora_A.device == x.device and self.lora_A.dtype == x.dtype)
-            else self.lora_A.to(device=x.device, dtype=x.dtype)
-        )
-        b = (
-            self.lora_B
-            if (self.lora_B.device == x.device and self.lora_B.dtype == x.dtype)
-            else self.lora_B.to(device=x.device, dtype=x.dtype)
-        )
-        h = x.reshape(-1, x.shape[-1]) @ a.t()
-        out.view(-1, out.shape[-1]).addmm_(h, b.t(), alpha=self.scale)
-        return out
+        x_2d = x.reshape(-1, x.shape[-1])
+        out_2d = out.reshape(-1, out.shape[-1])
+        if self.lora_A is not None and self.lora_B is not None:
+            a = (
+                self.lora_A
+                if (self.lora_A.device == x.device and self.lora_A.dtype == x.dtype)
+                else self.lora_A.to(device=x.device, dtype=x.dtype)
+            )
+            b = (
+                self.lora_B
+                if (self.lora_B.device == x.device and self.lora_B.dtype == x.dtype)
+                else self.lora_B.to(device=x.device, dtype=x.dtype)
+            )
+            out_2d.addmm_(x_2d @ a.t(), b.t(), alpha=self.scale)
+        for down_raw, up_raw, eff_scale, slc in self._lora_adapters:
+            a = down_raw if (down_raw.device == x.device and down_raw.dtype == x.dtype) else down_raw.to(device=x.device, dtype=x.dtype)
+            b = up_raw if (up_raw.device == x.device and up_raw.dtype == x.dtype) else up_raw.to(device=x.device, dtype=x.dtype)
+            h = x_2d @ a.t()
+            if slc is None:
+                out_2d.addmm_(h, b.t(), alpha=eff_scale)
+            else:
+                start, length = slc
+                out_2d[:, start : start + length].addmm_(h, b.t(), alpha=eff_scale)
+        return out_2d.view_as(out) if out_2d.data_ptr() != out.data_ptr() else out
 
 
 def load_pruned_diffusion_model(
@@ -323,3 +387,199 @@ def load_pruned_diffusion_model(
         model_patcher.size = comfy.model_management.module_size(model)
         logging.info(f"OrbitX2VLoadH3UNET attached {wrapped_n} SVDQuant bypasses (scale={svd_scale}) for {unet_path}")
     return model_patcher
+
+
+def _iter_linear_targets(dm: torch.nn.Module) -> dict[str, torch.nn.Module]:
+    """Return mapping `module_path -> module` for leaf Linear / Quantized / SVDQuantBypassLinear layers."""
+    targets: dict[str, torch.nn.Module] = {}
+    for name, mod in dm.named_modules():
+        if not name:
+            continue
+        if isinstance(mod, SVDQuantBypassLinear) or (
+            hasattr(mod, "in_features") and hasattr(mod, "out_features") and hasattr(mod, "weight")
+            and "SVDQuantBypassLinear" not in type(mod).__name__
+            and not name.endswith(".base")
+        ):
+            # Skip sub-children inside an already recorded SVDQuantBypassLinear
+            if any(name.startswith(prev + ".") for prev in targets):
+                continue
+            targets[name] = mod
+    return targets
+
+
+def build_svdquant_lora_key_map(
+    model_or_dm: Any,
+) -> dict[str, tuple[str, tuple[int, int] | None, bool]]:
+    """Build full LoRA key -> (module_path, out_slice, swap_halves) map covering all 310+ MiniMax-H3 modules.
+
+    Supports:
+    - Native / ComfyUI keys (`lora_unet_*`, `diffusion_model.<path>`, `<path>`) even when wrapped in `SVDQuantBypassLinear`
+      (which shifts `.weight` to `.base.weight` and otherwise drops 100/310 keys in native `model_lora_keys_unet`);
+    - Diffusers MiniMax-H3 keys (`transformer.transformer_blocks.<i>.*`, `transformer.token_refiner.refiner_blocks.<i>.*`)
+      including `to_q/to_k/to_v -> qkv_proj` slicing and `ff.net.0.proj -> mlp.fc1` SwiGLU half-swap.
+    """
+    dm = getattr(getattr(model_or_dm, "model", model_or_dm), "diffusion_model", model_or_dm)
+    if hasattr(dm, "diffusion_model"):
+        dm = dm.diffusion_model
+
+    targets = _iter_linear_targets(dm)
+    key_map: dict[str, tuple[str, tuple[int, int] | None, bool]] = {}
+
+    for mod_path, mod in targets.items():
+        # Strip accidental ".base" if ever queried directly, and register standard + wrapped aliases
+        clean_path = mod_path[:-5] if mod_path.endswith(".base") else mod_path
+        flat = clean_path.replace(".", "_")
+        for alias in (
+            clean_path,
+            f"diffusion_model.{clean_path}",
+            f"lora_unet_{flat}",
+            f"lora_unet_{flat}_base",
+            f"transformer.{clean_path}",
+        ):
+            key_map[alias] = (mod_path, None, False)
+
+        # Diffusers MiniMax-H3 block / token_refiner aliases
+        m_blk = re.fullmatch(r"blocks\.(\d+)\.(attn\.(?:qkv_proj|out_proj)|mlp\.(?:fc1|fc2))", clean_path)
+        m_ref = re.fullmatch(r"token_refiner\.blocks\.(\d+)\.(attn\.(?:qkv_proj|out_proj)|mlp\.(?:fc1|fc2))", clean_path)
+        if m_blk or m_ref:
+            idx = (m_blk or m_ref).group(1)
+            leaf = (m_blk or m_ref).group(2)
+            diff_base = f"transformer.transformer_blocks.{idx}" if m_blk else f"transformer.token_refiner.refiner_blocks.{idx}"
+            if leaf == "attn.qkv_proj":
+                third = int(mod.out_features) // 3
+                for sl_idx, qkv_name in enumerate(("to_q", "to_k", "to_v")):
+                    spec = (mod_path, (sl_idx * third, third), False)
+                    key_map[f"{diff_base}.attn.{qkv_name}"] = spec
+                    key_map[f"{diff_base[len('transformer.'):]}.attn.{qkv_name}"] = spec
+                    key_map[f"lora_unet_{diff_base[len('transformer.'):].replace('.', '_')}_attn_{qkv_name}"] = spec
+            elif leaf == "attn.out_proj":
+                spec = (mod_path, None, False)
+                key_map[f"{diff_base}.attn.to_out.0"] = spec
+                key_map[f"{diff_base[len('transformer.'):]}.attn.to_out.0"] = spec
+            elif leaf == "mlp.fc1":
+                # Diffusers [val, gate] -> ComfyUI mlp.fc1 [gate, val]
+                spec = (mod_path, None, True)
+                key_map[f"{diff_base}.ff.net.0.proj"] = spec
+                key_map[f"{diff_base[len('transformer.'):]}.ff.net.0.proj"] = spec
+            elif leaf == "mlp.fc2":
+                spec = (mod_path, None, False)
+                key_map[f"{diff_base}.ff.net.2"] = spec
+                key_map[f"{diff_base[len('transformer.'):]}.ff.net.2"] = spec
+
+    return key_map
+
+
+def _extract_lora_pairs(lora_sd: dict[str, torch.Tensor]) -> dict[str, dict[str, Any]]:
+    """Group `<base>.{lora_A,lora_down}[.weight]`, `<base>.{lora_B,lora_up}[.weight]`, `<base>.alpha`."""
+    grouped: dict[str, dict[str, Any]] = {}
+    for k, t in lora_sd.items():
+        base = None
+        role = None
+        for suf, r in (
+            (".lora_A.weight", "A"),
+            (".lora_down.weight", "A"),
+            (".lora_A", "A"),
+            (".lora_down", "A"),
+            (".lora_B.weight", "B"),
+            (".lora_up.weight", "B"),
+            (".lora_B", "B"),
+            (".lora_up", "B"),
+            (".alpha", "alpha"),
+        ):
+            if k.endswith(suf):
+                base = k[: -len(suf)]
+                role = r
+                break
+        if base is None or role is None:
+            continue
+        entry = grouped.setdefault(base, {})
+        entry[role] = float(t.item()) if role == "alpha" else t
+    return grouped
+
+
+def apply_lora_to_svdquant_model(
+    model_patcher_or_dm: Any,
+    lora_sd: dict[str, torch.Tensor],
+    *,
+    strength_model: float = 1.0,
+    log_unmatched: bool = False,
+) -> SVDQuantLoRAReport:
+    """Attach a LoRA state dict cleanly onto both SVDQuantBypassLinear and quantized/plain Linear layers."""
+    dm = getattr(getattr(model_patcher_or_dm, "model", model_patcher_or_dm), "diffusion_model", model_patcher_or_dm)
+    if hasattr(dm, "diffusion_model"):
+        dm = dm.diffusion_model
+
+    key_map = build_svdquant_lora_key_map(dm)
+    pairs = _extract_lora_pairs(lora_sd)
+    targets = _iter_linear_targets(dm)
+
+    matched = 0
+    svd_hits = 0
+    std_hits = 0
+    newly_wrapped = 0
+    unmatched: list[str] = []
+
+    for lora_base, pair in pairs.items():
+        if "A" not in pair or "B" not in pair:
+            unmatched.append(lora_base)
+            continue
+        spec = key_map.get(lora_base)
+        if spec is None:
+            unmatched.append(lora_base)
+            continue
+
+        mod_path, out_slice, swap_halves = spec
+        mod = targets.get(mod_path)
+        if mod is None:
+            unmatched.append(lora_base)
+            continue
+
+        was_svdq = isinstance(mod, SVDQuantBypassLinear) and (mod.lora_A is not None)
+        if not isinstance(mod, SVDQuantBypassLinear):
+            parts = mod_path.split(".")
+            parent: Any = dm
+            for p in parts[:-1]:
+                parent = parent[int(p)] if p.isdigit() else getattr(parent, p)
+            wrapped = SVDQuantBypassLinear(mod, lora_A=None, lora_B=None, scale=1.0)
+            setattr(parent, parts[-1], wrapped)
+            targets[mod_path] = wrapped
+            mod = wrapped
+            newly_wrapped += 1
+
+        mod.add_lora_adapter(
+            pair["A"],
+            pair["B"],
+            alpha=pair.get("alpha"),
+            strength=float(strength_model),
+            out_slice=out_slice,
+            swap_halves=swap_halves,
+        )
+        matched += 1
+        if was_svdq:
+            svd_hits += 1
+        else:
+            std_hits += 1
+
+    if log_unmatched and unmatched:
+        logging.warning(f"apply_lora_to_svdquant_model unmatched LoRA keys ({len(unmatched)}): {unmatched[:10]}")
+
+    return SVDQuantLoRAReport(
+        matched_keys=matched,
+        svdquant_wrapped_hits=svd_hits,
+        standard_module_hits=std_hits,
+        total_lora_modules=len(pairs),
+        unmatched_keys=unmatched,
+        wrapped_modules_newly_adapted=newly_wrapped,
+    )
+
+
+def clear_svdquant_lora_adapters(model_patcher_or_dm: Any) -> int:
+    """Remove all dynamic runtime LoRA adapters attached to SVDQuantBypassLinear modules."""
+    dm = getattr(getattr(model_patcher_or_dm, "model", model_patcher_or_dm), "diffusion_model", model_patcher_or_dm)
+    if hasattr(dm, "diffusion_model"):
+        dm = dm.diffusion_model
+    removed = 0
+    for mod in dm.modules():
+        if isinstance(mod, SVDQuantBypassLinear):
+            removed += mod.clear_lora_adapters()
+    return removed
