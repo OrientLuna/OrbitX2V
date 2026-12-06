@@ -170,6 +170,10 @@ def load_pruned_diffusion_model(
         sd, metadata = load_safetensors_parallel(unet_path, max_workers=int(parallel_workers))
     else:
         sd, metadata = comfy.utils.load_torch_file(unet_path, return_metadata=True)
+    if unet_path.endswith(".safetensors"):
+        from ..pinned_memory import fadvise_dontneed
+
+        fadvise_dontneed(unet_path)
     validate_w3a8_int8_runtime(metadata, unet_path)
 
     dtype = model_options.get("dtype", None)

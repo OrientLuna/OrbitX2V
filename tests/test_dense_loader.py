@@ -96,6 +96,75 @@ def test_validate_w3a8_int8_runtime_checks_comfy_and_kitchen(monkeypatch) -> Non
         validate_w3a8_int8_runtime(w3a8_meta, "ref2va.safetensors")
 
 
+def test_runner_clear_vram_discard_models_skips_cpu_offload(monkeypatch, tmp_path) -> None:
+    import types
+    from orbit_x2v.dense.runner import MiniMaxH3Runner
+
+    events: list[tuple] = []
+
+    class _Fin:
+        def __init__(self, tag: str) -> None:
+            self.tag = tag
+
+        def detach(self) -> None:
+            events.append(("fin_detach", self.tag))
+
+    class _MP:
+        def cleanup(self) -> None:
+            events.append(("cleanup",))
+
+        def detach(self, unpatch_all: bool = True) -> None:
+            events.append(("detach", unpatch_all))
+
+    lm = types.SimpleNamespace(
+        model=_MP(),
+        model_finalizer=_Fin("m"),
+        _patcher_finalizer=_Fin("p"),
+        real_model=object(),
+    )
+
+    comfy_pkg = types.ModuleType("comfy")
+    mm_mod = types.ModuleType("comfy.model_management")
+    mm_mod.current_loaded_models = [lm]
+    mm_mod.unload_all_models = lambda: events.append(("unload_all",))
+    mm_mod.soft_empty_cache = lambda: events.append(("soft_empty",))
+    comfy_pkg.model_management = mm_mod
+    monkeypatch.setitem(sys.modules, "comfy", comfy_pkg)
+    monkeypatch.setitem(sys.modules, "comfy.model_management", mm_mod)
+
+    dummy_file = tmp_path / "dummy.safetensors"
+    dummy_file.write_bytes(b"1234")
+    MiniMaxH3Runner._clear_vram(discard_models=True, drop_cache_paths=[dummy_file])
+
+    assert mm_mod.current_loaded_models == []
+    assert lm.real_model is None
+    assert ("detach", False) in events
+    assert ("detach", True) not in events
+    assert ("unload_all",) not in events
+    assert ("soft_empty",) in events
+
+    # Also verify empty current_loaded_models list does not raise UnboundLocalError
+    MiniMaxH3Runner._clear_vram(discard_models=True, drop_cache_paths=[dummy_file])
+
+
+def test_fixed_slot_streamer_skips_pinning_when_cgroup_headroom_tight(monkeypatch) -> None:
+    import orbit_x2v.hardware as hw_mod
+    from orbit_x2v.dense.streaming import FixedSlotBlockStreamer
+
+    class _Blk(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.zeros((8, 8), dtype=torch.float32), requires_grad=False)
+
+    dm = torch.nn.Module()
+    dm.blocks = torch.nn.ModuleList([_Blk() for _ in range(3)])
+
+    monkeypatch.setattr(hw_mod, "read_cgroup_available_mb", lambda: 512.0)
+    streamer = FixedSlotBlockStreamer(dm, keep_gpu_blocks=1, device="cpu", pin_host=True, pack_workers=1)
+    assert streamer.pinned_host is False
+    streamer.close()
+
+
 if __name__ == "__main__":
     test_svdquant_bypass_linear_math()
     test_load_minimini_fl2va_unet()
