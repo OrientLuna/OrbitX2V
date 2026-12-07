@@ -13,6 +13,7 @@ from .base import (
     UMARuntimePolicy,
     detect_unified_memory,
     recommend_topology,
+    recommend_topology_from_snapshot,
     resolve_runtime_policy,
 )
 from .comfy_kitchen_backend import ComfyKitchenBackend
@@ -46,6 +47,7 @@ __all__ = [
     "UMARuntimePolicy",
     "detect_unified_memory",
     "recommend_topology",
+    "recommend_topology_from_snapshot",
     "resolve_runtime_policy",
     "ComfyKitchenBackend",
     "register_backend",

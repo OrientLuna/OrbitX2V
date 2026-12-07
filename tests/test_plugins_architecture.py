@@ -1,0 +1,466 @@
+#!/usr/bin/env python3
+"""Comprehensive CPU unit tests for v0.5 hardware probe, recommender, model family, and LoRA plugins."""
+
+from __future__ import annotations
+
+import json
+import struct
+import sys
+import types
+from pathlib import Path
+
+import pytest
+import torch
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT))
+
+from orbit_x2v.backends import recommend_topology_from_snapshot  # noqa: E402
+from orbit_x2v.dense.loader import (  # noqa: E402
+    SVDQuantBypassLinear,
+    apply_lora_to_svdquant_model,
+    build_svdquant_lora_key_map,
+    load_pruned_diffusion_model,
+)
+from orbit_x2v.plugins import (  # noqa: E402
+    AcceleratorDevice,
+    AcceleratorProbePlugin,
+    CheckpointSignature,
+    HardwareSnapshot,
+    HostMemorySnapshot,
+    LoRAMapperPlugin,
+    ModelWorkloadSpec,
+    PolicyStrategyPlugin,
+    classify_hardware_topology,
+    detect_model_family,
+    estimate_cuda_relative_perf,
+    get_builtin_workload_spec,
+    inspect_safetensors_signature,
+    inspect_state_dict_signature,
+    list_accelerator_probes,
+    list_lora_mappers,
+    list_model_families,
+    list_policy_strategies,
+    probe_hardware,
+    recommend_best_plan,
+    recommend_execution_plan,
+    register_accelerator_probe,
+    register_lora_mapper,
+    register_policy_strategy,
+    unregister_accelerator_probe,
+    unregister_lora_mapper,
+    unregister_policy_strategy,
+)
+
+
+def _write_synthetic_safetensors(
+    path: Path,
+    tensor_specs: dict[str, tuple[str, list[int], int]],
+    metadata: dict[str, str] | None = None,
+) -> Path:
+    header: dict[str, object] = {}
+    if metadata:
+        header["__metadata__"] = metadata
+    cursor = 0
+    for name, (dtype_tok, shape, nbytes) in tensor_specs.items():
+        header[name] = {
+            "dtype": dtype_tok,
+            "shape": shape,
+            "data_offsets": [cursor, cursor + int(nbytes)],
+        }
+        cursor += int(nbytes)
+    hdr_bytes = json.dumps(header).encode("utf-8")
+    with path.open("wb") as fd:
+        fd.write(struct.pack("<Q", len(hdr_bytes)))
+        fd.write(hdr_bytes)
+        if cursor > 0 and cursor <= 4096:
+            fd.write(b"\x00" * cursor)
+    return path
+
+
+def _make_dev(
+    idx: int,
+    *,
+    vram_gib: float,
+    arch: tuple[int, int] = (8, 9),
+    sm_count: int = 68,
+    is_uma: bool = False,
+    fp8: bool = True,
+    backend: str = "cuda",
+    vendor: str = "nvidia",
+) -> AcceleratorDevice:
+    return AcceleratorDevice(
+        vendor=vendor,
+        backend=backend,
+        index=idx,
+        name=f"Accelerator-{idx}",
+        vram_total_gib=vram_gib,
+        vram_free_gib=max(0.0, vram_gib - 0.5),
+        is_unified_memory=is_uma,
+        arch_version=arch,
+        fp8_supported=fp8,
+        bf16_supported=arch >= (8, 0),
+        nvfp4_supported=arch >= (10, 0),
+        sm_count=sm_count,
+        relative_perf_score=estimate_cuda_relative_perf(arch, sm_count, is_unified_memory=is_uma),
+        interconnect="unified" if is_uma else "pcie",
+    )
+
+
+def _make_hw(
+    devices: list[AcceleratorDevice],
+    *,
+    ram_total_gib: float = 64.0,
+    ram_avail_gib: float = 48.0,
+    cgroup_avail_gib: float | None = None,
+    p2p_matrix: tuple[tuple[bool, ...], ...] | None = None,
+) -> HardwareSnapshot:
+    eff = min(ram_avail_gib, cgroup_avail_gib) if cgroup_avail_gib is not None else ram_avail_gib
+    kind, reason = classify_hardware_topology(devices)
+    return HardwareSnapshot(
+        backend=devices[0].backend if devices else "cpu",
+        vendor=devices[0].vendor if devices else "generic",
+        topology_kind=kind,
+        devices=tuple(devices),
+        host=HostMemorySnapshot(
+            ram_total_gib=ram_total_gib,
+            ram_available_gib=ram_avail_gib,
+            cgroup_available_gib=cgroup_avail_gib,
+            effective_available_gib=eff,
+            cpu_count_logical=16,
+        ),
+        p2p_matrix=p2p_matrix,
+        heterogeneity_reason=reason,
+        probe_plugin="test_mock",
+    )
+
+
+def test_accelerator_probe_registry_and_custom_npu_plugin() -> None:
+    probes = list_accelerator_probes()
+    assert {"cuda", "rocm", "mps", "cpu"} <= set(probes)
+
+    class _MockNpuProbe(AcceleratorProbePlugin):
+        name = "mock_npu"
+        vendor = "custom_silicon"
+        backend = "npu"
+        priority = 120
+
+        def is_available(self) -> bool:
+            return True
+
+        def probe(self, *, measure_bandwidth: bool = False, device_indices=None) -> HardwareSnapshot:
+            dev = _make_dev(0, vram_gib=32.0, arch=(2, 0), sm_count=64, fp8=False, backend="npu", vendor="custom_silicon")
+            return _make_hw([dev])
+
+    register_accelerator_probe(_MockNpuProbe())
+    try:
+        snap = probe_hardware(preferred_backend="mock_npu")
+        assert snap.backend == "npu"
+        assert snap.vendor == "custom_silicon"
+        assert snap.topology_kind == "single_discrete"
+        assert len(snap.devices) == 1
+    finally:
+        assert unregister_accelerator_probe("mock_npu") is True
+        assert "mock_npu" not in list_accelerator_probes()
+
+
+def test_topology_classification_all_modes() -> None:
+    assert classify_hardware_topology([])[0] == "cpu_only"
+    assert classify_hardware_topology([_make_dev(0, vram_gib=16.0)])[0] == "single_discrete"
+    assert classify_hardware_topology([_make_dev(0, vram_gib=121.6, arch=(12, 1), is_uma=True)])[0] == "single_uma"
+
+    # Homogeneous dual GPUs
+    hom_kind, _ = classify_hardware_topology([
+        _make_dev(0, vram_gib=24.0, arch=(8, 9), sm_count=128),
+        _make_dev(1, vram_gib=24.0, arch=(8, 9), sm_count=128),
+    ])
+    assert hom_kind == "multi_homogeneous"
+
+    # Heterogeneous by both compute & VRAM (e.g. 10 GiB + 24 GiB mixed arch)
+    het_vram_kind, het_reason_1 = classify_hardware_topology([
+        _make_dev(0, vram_gib=10.0, arch=(8, 6), sm_count=68, fp8=False),
+        _make_dev(1, vram_gib=24.0, arch=(8, 6), sm_count=80, fp8=False),
+    ])
+    assert het_vram_kind == "multi_heterogeneous"
+    assert "VRAM asymmetry" in het_reason_1
+
+    # Heterogeneous by compute asymmetry even when VRAM is identical (e.g. same VRAM, half SM / older arch)
+    het_cmp_kind, het_reason_2 = classify_hardware_topology([
+        _make_dev(0, vram_gib=24.0, arch=(8, 9), sm_count=128, fp8=True),
+        _make_dev(1, vram_gib=24.0, arch=(7, 5), sm_count=48, fp8=False),
+    ])
+    assert het_cmp_kind == "multi_heterogeneous"
+    assert "compute asymmetry" in het_reason_2 or "architecture mismatch" in het_reason_2
+
+
+def test_recommender_across_hardware_tiers_and_heterogeneity() -> None:
+    wl_576 = get_builtin_workload_spec("minimax_h3_svdq_576p")
+    wl_1080 = get_builtin_workload_spec("minimax_h3_svdq_1080p")
+    wl_int8 = get_builtin_workload_spec("minimax_h3_int8_pruned")
+    wl_moe = get_builtin_workload_spec("lingbot_moe_30b")
+
+    # 1. Discrete 8G -> block streaming keeps peak < 8G
+    rec_8g = recommend_best_plan(_make_hw([_make_dev(0, vram_gib=8.0, sm_count=28)]), wl_576)
+    assert rec_8g.feasible is True
+    assert rec_8g.paradigm == "discrete_block_stream"
+    assert rec_8g.recommended_config["keep_gpu_blocks"] < 20
+    assert rec_8g.recommended_config["step_cache_thresh"] == 0.0
+    assert rec_8g.estimated_peak_vram_gib <= 8.0
+
+    # 2. Discrete 12G -> analytical partial GPU cache (< 50 blocks)
+    rec_12g = recommend_best_plan(_make_hw([_make_dev(0, vram_gib=12.0, sm_count=36)]), wl_576)
+    assert rec_12g.feasible is True
+    assert rec_12g.paradigm == "discrete_block_stream"
+    assert 0 < rec_12g.recommended_config["keep_gpu_blocks"] < 50
+
+    # 3. Discrete 16G -> 576P resident (50/50), 1080P streamed (<50), zero OOM
+    hw_16g = _make_hw([_make_dev(0, vram_gib=15.5, arch=(12, 0), sm_count=36)])
+    rec_16g_576 = recommend_best_plan(hw_16g, wl_576)
+    assert rec_16g_576.paradigm == "discrete_resident_staged"
+    assert rec_16g_576.recommended_config["keep_gpu_blocks"] == 50
+    assert rec_16g_576.recommended_config["sage_fp8_attention"] is True
+
+    rec_16g_1080 = recommend_best_plan(hw_16g, wl_1080)
+    assert rec_16g_1080.paradigm == "discrete_block_stream"
+    assert rec_16g_1080.recommended_config["keep_gpu_blocks"] < 50
+    assert rec_16g_1080.estimated_peak_vram_gib < 15.5
+
+    # 4. Tight cgroup RAM guards against host pin & parallel mmap OOM
+    hw_tight = _make_hw([_make_dev(0, vram_gib=15.5)], ram_total_gib=64.0, ram_avail_gib=40.0, cgroup_avail_gib=12.0)
+    rec_tight = recommend_best_plan(hw_tight, wl_576)
+    assert rec_tight.recommended_config["pin_memory"] is False
+    assert rec_tight.recommended_config["parallel_mmap_copy"] is False
+    assert any("cgroup" in w.lower() or "tight" in w.lower() for w in rec_tight.warnings)
+
+    # 5. Large UMA (121.6 GiB) vs small UMA (24 GiB)
+    hw_uma_big = _make_hw([_make_dev(0, vram_gib=121.6, arch=(12, 1), sm_count=48, is_uma=True)], ram_total_gib=121.6, ram_avail_gib=105.0)
+    rec_uma_dense = recommend_best_plan(hw_uma_big, wl_576)
+    assert rec_uma_dense.paradigm == "uma_resident"
+    assert rec_uma_dense.recommended_config["resident"] is True
+    assert rec_uma_dense.recommended_config["offload"] is False
+
+    rec_uma_moe = recommend_best_plan(hw_uma_big, wl_moe)
+    assert rec_uma_moe.paradigm == "uma_resident"
+    assert rec_uma_moe.recommended_config["gpu_cache_slots"] == 6144
+    assert rec_uma_moe.recommended_config["pinned_ram_slots"] == 0
+
+    hw_uma_small = _make_hw([_make_dev(0, vram_gib=24.0, arch=(8, 7), sm_count=16, is_uma=True, fp8=False)], ram_total_gib=24.0, ram_avail_gib=20.0)
+    rec_uma_small = recommend_best_plan(hw_uma_small, wl_576)
+    assert rec_uma_small.paradigm == "uma_staged_resident"
+    assert rec_uma_small.recommended_config["stage_isolated"] is True
+
+    # 6. Homogeneous dual 24G -> DP for 576P, PP for 19.6G INT8 model, and topology adapter check
+    hw_hom_24g = _make_hw([
+        _make_dev(0, vram_gib=24.0, arch=(8, 9), sm_count=128),
+        _make_dev(1, vram_gib=24.0, arch=(8, 9), sm_count=128),
+    ])
+    rec_hom_576 = recommend_best_plan(hw_hom_24g, wl_576)
+    assert rec_hom_576.paradigm == "multi_gpu_homogeneous_dp"
+    assert rec_hom_576.recommended_config["dp_replicas"] == 2
+
+    rec_hom_int8 = recommend_best_plan(hw_hom_24g, wl_int8)
+    assert rec_hom_int8.paradigm == "multi_gpu_homogeneous_pp"
+    assert len(rec_hom_int8.recommended_config["device_assignments"]) == 2
+    assert recommend_topology_from_snapshot(hw_hom_24g, workload="h3_576p").dp_replicas == 2
+
+    # 7. Heterogeneous dual GPU (e.g. 10 GiB fast arch vs 24 GiB compute/VRAM mismatch)
+    hw_het = _make_hw([
+        _make_dev(0, vram_gib=10.0, arch=(8, 6), sm_count=68, fp8=False),
+        _make_dev(1, vram_gib=24.0, arch=(8, 0), sm_count=80, fp8=False),
+    ])
+    plans_het = recommend_execution_plan(hw_het, wl_576)
+    assert plans_het[0].feasible is True
+    assert plans_het[0].paradigm in ("multi_gpu_heterogeneous_stage_split", "multi_gpu_heterogeneous_weighted_pp")
+    assert plans_het[0].recommended_config.get("avoid_symmetric_collective") is True
+
+    # Weighted PP when 1 card cannot fit large 19.6G INT8 model resident
+    best_het_int8 = recommend_best_plan(hw_het, wl_int8)
+    assert best_het_int8.paradigm == "multi_gpu_heterogeneous_weighted_pp"
+    assigns = best_het_int8.recommended_config["device_assignments"]
+    assert sum(a["unit_range"][1] - a["unit_range"][0] for a in assigns) == wl_int8.num_blocks
+
+    # 8. CPU fallback
+    rec_cpu = recommend_best_plan(_make_hw([]), wl_576)
+    assert rec_cpu.feasible is False and rec_cpu.oom_risk == "infeasible"
+
+
+def test_custom_policy_strategy_plugin() -> None:
+    class _MockCustomPolicy(PolicyStrategyPlugin):
+        name = "test_custom_policy"
+        priority = 200
+
+        def supports(self, hw: HardwareSnapshot, workload: ModelWorkloadSpec) -> bool:
+            return True
+
+        def evaluate(self, hw: HardwareSnapshot, workload: ModelWorkloadSpec):
+            from orbit_x2v.plugins import ExecutionRecommendation
+
+            return [
+                ExecutionRecommendation(
+                    strategy_name=self.name,
+                    paradigm="custom_plugin_override",
+                    feasible=True,
+                    oom_risk="low",
+                    score=999.0,
+                    estimated_peak_vram_gib=5.0,
+                    estimated_peak_ram_gib=10.0,
+                    recommended_config={"custom": True},
+                    reasons=["Triggered custom PolicyStrategyPlugin"],
+                )
+            ]
+
+    register_policy_strategy(_MockCustomPolicy())
+    try:
+        assert "test_custom_policy" in list_policy_strategies()
+        rec = recommend_best_plan(_make_hw([_make_dev(0, vram_gib=16.0)]), get_builtin_workload_spec("minimax_h3_svdq_576p"))
+        assert rec.paradigm == "custom_plugin_override"
+    finally:
+        assert unregister_policy_strategy("test_custom_policy") is True
+
+
+def test_structural_model_family_detection_ignores_filename(tmp_path: Path) -> None:
+    # Arbitrary filename (must NOT depend on filename or SHA256)
+    h3_file = _write_synthetic_safetensors(
+        tmp_path / "totally_unrelated_name_v99.safetensors",
+        {
+            "model.diffusion_model.token_refiner.blocks.0.attn.qkv_proj.weight": ("BF16", [6144, 2048], 64),
+            "model.diffusion_model.blocks.0.attn.qkv_proj.weight": ("I8", [6144, 2048], 64),
+            "model.diffusion_model.blocks.0.mlp.fc1.weight": ("I8", [14336, 2048], 64),
+            "model.diffusion_model.blocks.1.mlp.fc1.weight": ("I8", [17920, 2048], 64),
+            "model.diffusion_model.blocks.0.mlp.fc1.lora_A": ("BF16", [16, 2048], 32),
+            "model.diffusion_model.blocks.0.mlp.fc1.lora_B": ("BF16", [14336, 16], 32),
+        },
+        metadata={"custom_tag": "my_finetune"},
+    )
+    sig_h3 = inspect_safetensors_signature(h3_file)
+    fam_h3, conf_h3 = detect_model_family(sig_h3)
+    assert fam_h3.family_id == "minimax_h3_dense"
+    assert conf_h3 > 0.9
+    assert sig_h3.has_svdquant_bypass is True
+    assert sig_h3.has_heterogeneous_blocks is True
+    assert fam_h3.detect_subvariant(sig_h3) == "pruned_svdquant"
+
+    # MoE checkpoint with arbitrary filename
+    moe_file = _write_synthetic_safetensors(
+        tmp_path / "random_weights_123.safetensors",
+        {
+            "blocks.0.self_attn.q.weight": ("BF16", [2048, 2048], 64),
+            "blocks.0.cross_attn.k.weight": ("BF16", [2048, 2048], 64),
+            "blocks.47.ffn.experts.0.w1.weight": ("U8", [768, 2048], 64),
+        },
+    )
+    sig_moe = inspect_safetensors_signature(moe_file)
+    fam_moe, conf_moe = detect_model_family(sig_moe)
+    assert fam_moe.family_id == "lingbot_moe"
+    assert conf_moe > 0.8
+
+    # Completely third-party / custom fine-tuned DiT falls back cleanly to generic_dit
+    third_party_file = _write_synthetic_safetensors(
+        tmp_path / "third_party_dream_dit.safetensors",
+        {
+            "layers.0.attention.wqkv.weight": ("F8_E4M3", [3072, 1024], 128),
+            "layers.11.feed_forward.w1.weight": ("F8_E4M3", [4096, 1024], 128),
+        },
+    )
+    sig_tp = inspect_safetensors_signature(third_party_file)
+    fam_tp, _ = detect_model_family(sig_tp)
+    assert fam_tp.family_id == "generic_dit"
+    assert sig_tp.num_blocks == 12
+    assert "fp8" in sig_tp.quant_formats
+    spec_tp = fam_tp.build_workload_spec(sig_tp)
+    assert spec_tp.family_id == "generic_dit" and spec_tp.num_blocks == 12
+
+
+def test_preload_w3a8_header_unpack_fails_fast(tmp_path: Path, monkeypatch) -> None:
+    """Regression test: loader must unpack read_safetensors_header() tuple BEFORE full file read."""
+    ckpt = _write_synthetic_safetensors(
+        tmp_path / "custom_w3a8_model.safetensors",
+        {"blocks.0.mlp.fc1.weight": ("I8", [16, 16], 16)},
+        metadata={
+            "_quantization_metadata": json.dumps({"layers": {"blocks.0.mlp.fc1": {"format": "w3a8_int8"}}})
+        },
+    )
+    monkeypatch.setitem(sys.modules, "comfy", types.ModuleType("comfy"))
+    monkeypatch.setitem(sys.modules, "comfy.model_detection", types.ModuleType("comfy.model_detection"))
+    monkeypatch.setitem(sys.modules, "comfy.model_management", types.ModuleType("comfy.model_management"))
+    monkeypatch.setitem(sys.modules, "comfy.model_patcher", types.ModuleType("comfy.model_patcher"))
+    monkeypatch.setitem(sys.modules, "comfy.ops", types.ModuleType("comfy.ops"))
+    monkeypatch.setitem(sys.modules, "comfy.storage", types.ModuleType("comfy.storage"))
+    utils_mod = types.ModuleType("comfy.utils")
+    utils_mod.load_torch_file = lambda *a, **kw: (_ for _ in ()).throw(AssertionError("Should fail before loading full file!"))
+    monkeypatch.setitem(sys.modules, "comfy.utils", utils_mod)
+
+    qops_mod = types.ModuleType("comfy.quant_ops")
+    qops_mod.QUANT_ALGOS = {"float8_e4m3fn": object()}
+    monkeypatch.setitem(sys.modules, "comfy.quant_ops", qops_mod)
+
+    with pytest.raises(RuntimeError, match="w3a8_int8"):
+        load_pruned_diffusion_model(ckpt)
+
+
+def test_custom_lora_mapper_plugin_on_third_party_naming() -> None:
+    assert {"generic_native", "minimax_h3_diffusers", "generic_fused_qkv"} <= set(list_lora_mappers())
+    assert "generic_dit" in list_model_families()
+
+    dm = torch.nn.Module()
+    dm.layers = torch.nn.ModuleList([torch.nn.Module()])
+    base_lin = torch.nn.Linear(16, 16, bias=False, dtype=torch.bfloat16)
+    dm.layers[0].proj = SVDQuantBypassLinear(base_lin, scale=1.0)
+
+    class _CustomThirdPartyMapper(LoRAMapperPlugin):
+        name = "test_thirdparty_alias"
+        priority = 200
+
+        def build_key_map(self, dm_mod, targets):
+            return {"vendor_x.blk0.my_proj": ("layers.0.proj", None, False)}
+
+    register_lora_mapper(_CustomThirdPartyMapper())
+    try:
+        kmap = build_svdquant_lora_key_map(dm)
+        assert "vendor_x.blk0.my_proj" in kmap
+
+        torch.manual_seed(7)
+        a = torch.randn(4, 16, dtype=torch.bfloat16)
+        b = torch.randn(16, 4, dtype=torch.bfloat16)
+        x = torch.randn(2, 5, 16, dtype=torch.bfloat16)
+        with torch.inference_mode():
+            y_before = dm.layers[0].proj(x).clone()
+            rep = apply_lora_to_svdquant_model(
+                dm,
+                {"vendor_x.blk0.my_proj.lora_A.weight": a, "vendor_x.blk0.my_proj.lora_B.weight": b},
+                strength_model=0.5,
+            )
+            y_after = dm.layers[0].proj(x)
+        assert rep.matched_keys == 1 and rep.unmatched_keys == []
+        expected = y_before + 0.5 * ((x @ a.t()) @ b.t())
+        assert torch.allclose(y_after, expected, atol=1e-2, rtol=1e-2)
+    finally:
+        assert unregister_lora_mapper("test_thirdparty_alias") is True
+
+
+def test_cli_probe_command_cpu_and_synthetic_ckpt(tmp_path: Path, capsys) -> None:
+    from orbit_x2v.cli import _cmd_probe
+
+    ckpt = _write_synthetic_safetensors(
+        tmp_path / "arbitrary_user_ckpt.safetensors",
+        {
+            "token_refiner.blocks.0.attn.qkv_proj.weight": ("BF16", [6144, 2048], 64),
+            "blocks.0.attn.qkv_proj.weight": ("I8", [6144, 2048], 64),
+            "blocks.0.mlp.fc1.weight": ("I8", [14336, 2048], 64),
+        },
+    )
+
+    class _Args:
+        model = str(ckpt)
+        width = 1024
+        height = 576
+        frames = 124
+        backend = "cpu"
+        measure_bandwidth = False
+        human = False
+
+    _cmd_probe(_Args())
+    out = json.loads(capsys.readouterr().out)
+    assert out["hardware"]["topology_kind"] == "cpu_only"
+    assert out["checkpoint_inspection"]["detected_family"] == "minimax_h3_dense"
+    assert "minimax_h3_dense" in list(out["recommendations"].keys())[0]

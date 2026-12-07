@@ -66,12 +66,12 @@ class SharedWeightWorkerPool:
 
 
 def recommend_topology(profile: str, *, workload: str = "h3_576p") -> ParallelTopology:
-    """Return optimal concurrency and multi-GPU parallelism strategy for a hardware profile."""
+    """Return optimal concurrency and multi-GPU parallelism strategy for a hardware tier or legacy profile."""
     key = profile.strip().lower()
-    if key in ("rtx5090_32g_pcie", "5090", "rtx5090"):
+    if key in ("rtx5090_32g_pcie", "5090", "rtx5090", "discrete_32g_pcie"):
         if workload == "h3_2k":
             return ParallelTopology(
-                profile="rtx5090_32g_pcie",
+                profile=key,
                 interconnect="PCIe Gen5 x16",
                 vram_per_device_gib=32.0,
                 world_size=4,
@@ -80,10 +80,10 @@ def recommend_topology(profile: str, *, workload: str = "h3_576p") -> ParallelTo
                 dp_replicas=1,
                 shared_weight_workers_per_gpu=1,
                 disaggregated_stages=("qwen3vl_text_pool", "dit_sp4_2k_pool", "fast_vae_pool"),
-                notes="2K (133k tokens) across 4x RTX 5090 via Ulysses SP=4 over PCIe (avoid TP All-Reduce).",
+                notes="2K (133k tokens) across 4x 32 GiB PCIe GPUs via Ulysses SP=4 (avoid TP All-Reduce).",
             )
         return ParallelTopology(
-            profile="rtx5090_32g_pcie",
+            profile=key,
             interconnect="PCIe Gen5 x16",
             vram_per_device_gib=32.0,
             world_size=4,
@@ -92,12 +92,12 @@ def recommend_topology(profile: str, *, workload: str = "h3_576p") -> ParallelTo
             dp_replicas=4,
             shared_weight_workers_per_gpu=2,
             disaggregated_stages=("shared_weight_576p_1080p_dp_x2_streams",),
-            notes="32 GiB holds 8.75G H3 + 2x concurrent 576P/1080P stream workers per GPU -> 8x cluster concurrency on 4x 5090.",
+            notes="32 GiB holds 8.75G H3 + 2x concurrent 576P/1080P stream workers per GPU -> 8x cluster concurrency across 4 GPUs.",
         )
 
-    if key in ("pro5500_pcie", "pro5500", "pro6000_96g_pcie", "pro6000"):
-        vram = 96.0 if "6000" in key else 48.0
-        workers = 6 if "6000" in key else 3
+    if key in ("pro5500_pcie", "pro5500", "pro6000_96g_pcie", "pro6000", "discrete_48g_pcie", "discrete_96g_pcie"):
+        vram = 96.0 if ("6000" in key or "96g" in key) else 48.0
+        workers = 6 if vram >= 96.0 else 3
         return ParallelTopology(
             profile=key,
             interconnect="PCIe Gen5 x16",
@@ -111,7 +111,7 @@ def recommend_topology(profile: str, *, workload: str = "h3_576p") -> ParallelTo
             notes="Full pipeline resident per GPU without offload; share-weight concurrent streams boost single-card QPS on 576P/1080P.",
         )
 
-    if key in ("h100_nvlink", "h100", "h200_nvlink"):
+    if key in ("h100_nvlink", "h100", "h200_nvlink", "datacenter_80g_nvlink"):
         return ParallelTopology(
             profile=key,
             interconnect="NVLink 900 GB/s",
@@ -125,21 +125,68 @@ def recommend_topology(profile: str, *, workload: str = "h3_576p") -> ParallelTo
             notes="NVLink enables Hybrid Ulysses SP + MoE EP All-to-All overlapped with shared attention.",
         )
 
-    if key in ("dgx_spark_unified", "spark", "gb10"):
+    if key in ("dgx_spark_unified", "spark", "gb10", "unified_128g_uma"):
         return ParallelTopology(
-            profile="dgx_spark_unified",
-            interconnect="NVLink-C2C Unified LPDDR5X (273 GB/s) + 10GbE LAN",
+            profile=key,
+            interconnect="Unified LPDDR5X (273 GB/s) + 10GbE LAN",
             vram_per_device_gib=128.0,
             world_size=1,
             sp_degree=1,
             ep_degree=1,
             dp_replicas=1,
             shared_weight_workers_per_gpu=1,
-            disaggregated_stages=("spark_128g_qwen3vl_ref_vae_pool", "lan_4090_dit_compute_pool"),
-            notes="Zero-offload 128G residency; bandwidth-bound -> NVFP4/W4A8/W3A8 + MoE + Fast10 + FastVAE yield 2-3x speedup; serve Qwen3-VL over LAN.",
+            disaggregated_stages=("uma_128g_encoder_ref_vae_pool", "discrete_dit_compute_pool"),
+            notes="Zero-offload 128G residency; bandwidth-bound -> quantized + cached kernels yield 2-3x speedup.",
+        )
+
+    if key == "heterogeneous_dual_pcie":
+        return ParallelTopology(
+            profile=key,
+            interconnect="PCIe (asymmetric devices)",
+            vram_per_device_gib=24.0,
+            world_size=2,
+            sp_degree=1,
+            ep_degree=1,
+            dp_replicas=1,
+            shared_weight_workers_per_gpu=1,
+            disaggregated_stages=("stage1_stage3_auxiliary_gpu", "stage2_dit_primary_gpu"),
+            notes="Avoid symmetric TP/SP across heterogeneous GPUs; isolate Stage-1/Stage-3 on auxiliary card or use weighted pipeline split.",
         )
 
     raise ValueError(f"Unknown cluster profile: {profile}")
+
+
+def recommend_topology_from_snapshot(hw: Any, *, workload: str = "h3_576p") -> ParallelTopology:
+    """Derive a ParallelTopology directly from a detected HardwareSnapshot without model-name hardcoding."""
+    from ..plugins.model_registry import get_builtin_workload_spec
+    from ..plugins.recommender import recommend_best_plan
+
+    wl_map = {
+        "h3_576p": "minimax_h3_svdq_576p",
+        "h3_1080p": "minimax_h3_svdq_1080p",
+        "h3_2k": "minimax_h3_svdq_1080p",
+    }
+    spec = get_builtin_workload_spec(wl_map.get(workload, "minimax_h3_svdq_576p"))
+    best = recommend_best_plan(hw, spec)
+    n_dev = len(getattr(hw, "devices", ()))
+    min_vram = min((float(d.vram_total_gib) for d in hw.devices), default=0.0)
+    interconnect = hw.devices[0].interconnect if n_dev >= 1 else "cpu"
+    sp_deg = int(best.recommended_config.get("sp_degree", 1))
+    ep_deg = int(best.recommended_config.get("ep_degree", 1))
+    dp_rep = int(best.recommended_config.get("dp_replicas", 1))
+    workers = int(best.recommended_config.get("shared_weight_workers_per_gpu", 1))
+    return ParallelTopology(
+        profile=str(hw.topology_kind),
+        interconnect=str(interconnect),
+        vram_per_device_gib=round(min_vram, 2),
+        world_size=max(1, n_dev),
+        sp_degree=sp_deg,
+        ep_degree=ep_deg,
+        dp_replicas=dp_rep,
+        shared_weight_workers_per_gpu=workers,
+        disaggregated_stages=(best.paradigm,),
+        notes="; ".join(best.reasons) if best.reasons else hw.heterogeneity_reason,
+    )
 
 
 class ExecutionBackend(ABC):

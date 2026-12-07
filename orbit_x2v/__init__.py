@@ -46,6 +46,26 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "Wan22DualExpertAdapter": (".adapters.wan22", "Wan22DualExpertAdapter"),
     "triton_tiered_nvfp4_mh_moe_fwd": (".kernels_nvfp4", "triton_tiered_nvfp4_mh_moe_fwd"),
     "unswizzle_nvfp4_to_device_layout": (".kernels_nvfp4", "unswizzle_nvfp4_to_device_layout"),
+    # Hardware probe, model family, LoRA mapper, and policy recommender plugins (v0.5)
+    "AcceleratorDevice": (".plugins", "AcceleratorDevice"),
+    "AcceleratorProbePlugin": (".plugins", "AcceleratorProbePlugin"),
+    "HardwareSnapshot": (".plugins", "HardwareSnapshot"),
+    "HostMemorySnapshot": (".plugins", "HostMemorySnapshot"),
+    "probe_hardware": (".plugins", "probe_hardware"),
+    "register_accelerator_probe": (".plugins", "register_accelerator_probe"),
+    "ModelFamilyPlugin": (".plugins", "ModelFamilyPlugin"),
+    "ModelWorkloadSpec": (".plugins", "ModelWorkloadSpec"),
+    "CheckpointSignature": (".plugins", "CheckpointSignature"),
+    "register_model_family": (".plugins", "register_model_family"),
+    "detect_model_family": (".plugins", "detect_model_family"),
+    "inspect_safetensors_signature": (".plugins", "inspect_safetensors_signature"),
+    "LoRAMapperPlugin": (".plugins", "LoRAMapperPlugin"),
+    "register_lora_mapper": (".plugins", "register_lora_mapper"),
+    "PolicyStrategyPlugin": (".plugins", "PolicyStrategyPlugin"),
+    "ExecutionRecommendation": (".plugins", "ExecutionRecommendation"),
+    "register_policy_strategy": (".plugins", "register_policy_strategy"),
+    "recommend_execution_plan": (".plugins", "recommend_execution_plan"),
+    "recommend_best_plan": (".plugins", "recommend_best_plan"),
 }
 
 

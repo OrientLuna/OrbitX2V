@@ -85,7 +85,128 @@ def _cmd_info(_args: argparse.Namespace) -> None:
             payload["gpu_hardware"] = uma_info.get("reason", "CUDA unavailable")
     except Exception as exc:
         payload["gpu_hardware"] = f"unavailable: {exc}"
+    try:
+        from .plugins import (
+            list_accelerator_probes,
+            list_lora_mappers,
+            list_model_families,
+            list_policy_strategies,
+            probe_hardware,
+        )
+
+        payload["hardware_snapshot"] = probe_hardware(measure_bandwidth=False).to_dict()
+        payload["registered_plugins"] = {
+            "accelerator_probes": list_accelerator_probes(),
+            "policy_strategies": list_policy_strategies(),
+            "model_families": list_model_families(),
+            "lora_mappers": list_lora_mappers(),
+        }
+    except Exception as exc:
+        payload["hardware_snapshot"] = f"unavailable: {exc}"
     print(json.dumps(payload, indent=2))
+
+
+def _cmd_probe(args: argparse.Namespace) -> None:
+    from .plugins import (
+        detect_model_family,
+        get_builtin_workload_spec,
+        inspect_safetensors_signature,
+        list_accelerator_probes,
+        list_lora_mappers,
+        list_model_families,
+        list_policy_strategies,
+        probe_hardware,
+        recommend_execution_plan,
+    )
+
+    hw = probe_hardware(
+        preferred_backend=args.backend,
+        measure_bandwidth=bool(args.measure_bandwidth),
+    )
+
+    checkpoint_info: dict[str, Any] | None = None
+    workloads = []
+    model_ref = str(args.model or "all").strip()
+    model_p = Path(model_ref)
+    if model_ref.lower() != "all" and model_p.exists() and model_p.is_file():
+        sig = inspect_safetensors_signature(model_p)
+        family, confidence = detect_model_family(sig)
+        spec = family.build_workload_spec(
+            sig,
+            width=int(args.width) if args.width is not None else (832 if family.arch_type == "moe_dit" else 1024),
+            height=int(args.height) if args.height is not None else (480 if family.arch_type == "moe_dit" else 576),
+            num_frames=int(args.frames) if args.frames is not None else (25 if family.arch_type == "moe_dit" else 124),
+        )
+        checkpoint_info = {
+            "path": str(model_p.resolve()),
+            "detected_family": family.family_id,
+            "display_name": family.display_name,
+            "confidence": round(float(confidence), 3),
+            "detected_variant": spec.variant,
+            "signature": sig.to_summary_dict(),
+        }
+        workloads = [(f"{spec.family_id}:{spec.variant}", spec)]
+    elif model_ref.lower() == "all":
+        for key in ("minimax_h3_svdq_576p", "minimax_h3_svdq_1080p", "lingbot_moe_30b", "magi2_moe_114b"):
+            workloads.append(
+                (key, get_builtin_workload_spec(key, width=args.width, height=args.height, num_frames=args.frames))
+            )
+    elif "/" in model_ref or model_ref.endswith((".safetensors", ".pt", ".bin", ".pth")):
+        raise FileNotFoundError(f"Checkpoint file not found: {model_ref}")
+    else:
+        workloads = [
+            (model_ref, get_builtin_workload_spec(model_ref, width=args.width, height=args.height, num_frames=args.frames))
+        ]
+
+    recommendations: dict[str, Any] = {}
+    for label, spec in workloads:
+        ranked = recommend_execution_plan(hw, spec)
+        recommendations[label] = {
+            "workload": spec.to_dict(),
+            "best_plan": ranked[0].to_dict() if ranked else None,
+            "candidates": [r.to_dict() for r in ranked],
+        }
+
+    out: dict[str, Any] = {
+        "hardware": hw.to_dict(),
+        "plugins": {
+            "accelerator_probes": list_accelerator_probes(),
+            "policy_strategies": list_policy_strategies(),
+            "model_families": list_model_families(),
+            "lora_mappers": list_lora_mappers(),
+        },
+        "recommendations": recommendations,
+    }
+    if checkpoint_info is not None:
+        out["checkpoint_inspection"] = checkpoint_info
+
+    if getattr(args, "human", False):
+        print(f"[OrbitX2V Probe] backend={hw.backend} vendor={hw.vendor} topology={hw.topology_kind}")
+        if hw.heterogeneity_reason:
+            print(f"  topology_note: {hw.heterogeneity_reason}")
+        print(
+            f"  host_ram: {hw.host.effective_available_gib:.2f}/{hw.host.ram_total_gib:.2f} GiB effective free, {hw.host.cpu_count_logical} CPUs"
+        )
+        for dev in hw.devices:
+            print(
+                f"  dev[{dev.index}]: {dev.name} | {dev.vram_total_gib:.2f} GiB | uma={dev.is_unified_memory} | "
+                f"arch={dev.arch_version} | fp8={dev.fp8_supported} | perf={dev.relative_perf_score}"
+            )
+        if checkpoint_info is not None:
+            print(
+                f"  checkpoint: {checkpoint_info['detected_family']} ({checkpoint_info['detected_variant']}, "
+                f"conf={checkpoint_info['confidence']}, {checkpoint_info['signature']['total_gib']} GiB, {checkpoint_info['signature']['num_blocks']} blocks)"
+            )
+        for label, item in recommendations.items():
+            best = item["best_plan"]
+            if best:
+                print(
+                    f"  -> {label}: paradigm={best['paradigm']} feasible={best['feasible']} "
+                    f"oom_risk={best['oom_risk']} peak_vram={best['estimated_peak_vram_gib']} GiB"
+                )
+        return
+
+    print(json.dumps(out, indent=2, ensure_ascii=False))
 
 
 def _cmd_topology(args: argparse.Namespace) -> None:
@@ -529,13 +650,26 @@ def main() -> None:
     p_topo.add_argument(
         "--profile",
         required=True,
-        help="Hardware profile (e.g. rtx5090_32g_pcie, pro6000_96g_pcie, h100_nvlink, dgx_spark_unified)",
+        help="Hardware profile tier (e.g. discrete_32g_pcie, discrete_48g_pcie, discrete_96g_pcie, datacenter_80g_nvlink, unified_128g_uma, heterogeneous_dual_pcie)",
     )
     p_topo.add_argument("--workload", default="h3_576p", choices=("h3_576p", "h3_1080p", "h3_2k"))
     p_topo.add_argument("--sp-seq-len", type=int, default=133000)
     p_topo.add_argument("--hidden-dim", type=int, default=5376)
     p_topo.add_argument("--num-blocks", type=int, default=50)
     p_topo.set_defaults(func=_cmd_topology)
+
+    p_probe = sub.add_parser(
+        "probe",
+        help="Probe local hardware via plugins, inspect checkpoint structure, and recommend OOM-safe execution plans",
+    )
+    p_probe.add_argument("--model", default="all", help="Safetensors checkpoint path, builtin workload key, or 'all'")
+    p_probe.add_argument("--width", type=int, default=None)
+    p_probe.add_argument("--height", type=int, default=None)
+    p_probe.add_argument("--frames", type=int, default=None)
+    p_probe.add_argument("--backend", default="auto", help="Preferred hardware backend plugin (auto, cuda, rocm, mps, cpu, or custom)")
+    p_probe.add_argument("--measure-bandwidth", action="store_true")
+    p_probe.add_argument("--human", action="store_true", help="Print concise human-readable summary instead of JSON")
+    p_probe.set_defaults(func=_cmd_probe)
 
     args = parser.parse_args()
     args.func(args)

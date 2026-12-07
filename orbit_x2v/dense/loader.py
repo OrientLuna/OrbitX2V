@@ -279,21 +279,22 @@ def load_pruned_diffusion_model(
     disable_dynamic: bool = False,
     parallel_workers: int = 8,
 ):
-    """Load heterogeneous block-pruned / mix-precision / SVDQuant MiniMax-H3 UNET."""
-    import comfy.ldm.minimax.model as mm_model
+    """Load heterogeneous block-pruned / mix-precision / SVDQuant dense or third-party DiT UNET."""
     import comfy.model_detection
     import comfy.model_management
     import comfy.model_patcher
     import comfy.ops
     import comfy.storage
     import comfy.utils
+    from ..plugins.model_registry import detect_model_family, inspect_state_dict_signature
     from .parallel_loader import load_safetensors_parallel, read_safetensors_header
 
     unet_path = str(unet_path)
     model_options = dict(model_options or {})
     if unet_path.endswith(".safetensors"):
         try:
-            header_meta = read_safetensors_header(unet_path).get("__metadata__")
+            header_dict, _ = read_safetensors_header(unet_path)
+            header_meta = header_dict.get("__metadata__")
         except Exception:
             header_meta = None
         validate_w3a8_int8_runtime(header_meta, unet_path)
@@ -330,7 +331,7 @@ def load_pruned_diffusion_model(
             lora_pairs.setdefault(k[:-7], {})["B"] = sd.pop(k)
     svd_scale = 1.0
     svd_key = next(
-        (k for k in ("orbit_x2v_svdquant", "orbitx2v_svdquant", "orient_svdquant") if metadata and k in metadata),
+        (k for k in ("orbit_x2v_svdquant", "orbitx2v_svdquant", "orient_svdquant", "svdquant") if metadata and k in metadata),
         "orient_svdquant",
     )
     if metadata and svd_key in metadata:
@@ -382,9 +383,12 @@ def load_pruned_diffusion_model(
     if tr_qkv is not None:
         model_config.unet_config["num_attention_heads"] = tr_qkv.shape[0] // (3 * head_dim)
 
+    sig = inspect_state_dict_signature(sd, metadata)
+    family_plugin, _ = detect_model_family(sig)
+
     model = model_config.get_model(sd, "")
 
-    # Rebuild any block whose MLP width or Attn head count differs from blocks.0
+    # Rebuild any heterogeneous pruned submodules via the detected ModelFamilyPlugin
     dm = model.diffusion_model
     if hasattr(dm, "blocks"):
         if model_config.custom_operations is None:
@@ -398,38 +402,14 @@ def load_pruned_diffusion_model(
         else:
             ops = model_config.custom_operations
 
-        hidden = dm.hidden_size
-        head_dim = model_config.unet_config.get("attention_head_dim", 128)
-        qk_eps = dm.blocks[0].attn.q_norm.eps
-        blk_dtype = model_config.unet_config.get("dtype", None)
-        rebuilt = 0
-        for i, blk in enumerate(dm.blocks):
-            fc1_w = sd.get(f"blocks.{i}.mlp.fc1.weight")
-            if fc1_w is not None:
-                ffn_i = fc1_w.shape[0] // 2
-                if ffn_i != blk.mlp.fc1.out_features // 2:
-                    blk.mlp = mm_model.MLP(hidden, ffn_i, dtype=blk_dtype, device=None, operations=ops)
-                    rebuilt += 1
-            qkv_w = sd.get(f"blocks.{i}.attn.qkv_proj.weight")
-            if qkv_w is not None:
-                heads_i = qkv_w.shape[0] // (3 * head_dim)
-                if heads_i != blk.attn.heads:
-                    blk.attn = mm_model.Attention(
-                        hidden,
-                        heads_i,
-                        head_dim,
-                        qk_eps,
-                        gate_compress=(blk.attn.to_gate_compress is not None),
-                        dtype=blk_dtype,
-                        device=None,
-                        operations=ops,
-                    )
-                    rebuilt += 1
+        rebuilt = family_plugin.rebuild_heterogeneous_blocks(dm, sd, model_config, ops)
         dm.requires_grad_(False)
         dm.eval()
         comfy.model_management.archive_model_dtypes(dm)
         if rebuilt:
-            logging.info(f"OrbitX2VLoadH3UNET rebuilt {rebuilt} heterogeneous submodules in {unet_path}")
+            logging.info(
+                f"OrbitX2VLoadH3UNET [{family_plugin.family_id}] rebuilt {rebuilt} heterogeneous submodules in {unet_path}"
+            )
 
     ModelPatcher = comfy.model_patcher.ModelPatcher if disable_dynamic else comfy.model_patcher.CoreModelPatcher
     model_patcher = ModelPatcher(
@@ -483,63 +463,10 @@ def _iter_linear_targets(dm: torch.nn.Module) -> dict[str, torch.nn.Module]:
 def build_svdquant_lora_key_map(
     model_or_dm: Any,
 ) -> dict[str, tuple[str, tuple[int, int] | None, bool]]:
-    """Build full LoRA key -> (module_path, out_slice, swap_halves) map covering all 310+ MiniMax-H3 modules.
+    """Build LoRA key -> (module_path, out_slice, swap_halves) map via registered LoRAMapperPlugin instances."""
+    from ..plugins.model_registry import build_lora_key_map_from_plugins
 
-    Supports:
-    - Native / ComfyUI keys (`lora_unet_*`, `diffusion_model.<path>`, `<path>`) even when wrapped in `SVDQuantBypassLinear`
-      (which shifts `.weight` to `.base.weight` and otherwise drops 100/310 keys in native `model_lora_keys_unet`);
-    - Diffusers MiniMax-H3 keys (`transformer.transformer_blocks.<i>.*`, `transformer.token_refiner.refiner_blocks.<i>.*`)
-      including `to_q/to_k/to_v -> qkv_proj` slicing and `ff.net.0.proj -> mlp.fc1` SwiGLU half-swap.
-    """
-    dm = getattr(getattr(model_or_dm, "model", model_or_dm), "diffusion_model", model_or_dm)
-    if hasattr(dm, "diffusion_model"):
-        dm = dm.diffusion_model
-
-    targets = _iter_linear_targets(dm)
-    key_map: dict[str, tuple[str, tuple[int, int] | None, bool]] = {}
-
-    for mod_path, mod in targets.items():
-        # Strip accidental ".base" if ever queried directly, and register standard + wrapped aliases
-        clean_path = mod_path[:-5] if mod_path.endswith(".base") else mod_path
-        flat = clean_path.replace(".", "_")
-        for alias in (
-            clean_path,
-            f"diffusion_model.{clean_path}",
-            f"lora_unet_{flat}",
-            f"lora_unet_{flat}_base",
-            f"transformer.{clean_path}",
-        ):
-            key_map[alias] = (mod_path, None, False)
-
-        # Diffusers MiniMax-H3 block / token_refiner aliases
-        m_blk = re.fullmatch(r"blocks\.(\d+)\.(attn\.(?:qkv_proj|out_proj)|mlp\.(?:fc1|fc2))", clean_path)
-        m_ref = re.fullmatch(r"token_refiner\.blocks\.(\d+)\.(attn\.(?:qkv_proj|out_proj)|mlp\.(?:fc1|fc2))", clean_path)
-        if m_blk or m_ref:
-            idx = (m_blk or m_ref).group(1)
-            leaf = (m_blk or m_ref).group(2)
-            diff_base = f"transformer.transformer_blocks.{idx}" if m_blk else f"transformer.token_refiner.refiner_blocks.{idx}"
-            if leaf == "attn.qkv_proj":
-                third = int(mod.out_features) // 3
-                for sl_idx, qkv_name in enumerate(("to_q", "to_k", "to_v")):
-                    spec = (mod_path, (sl_idx * third, third), False)
-                    key_map[f"{diff_base}.attn.{qkv_name}"] = spec
-                    key_map[f"{diff_base[len('transformer.'):]}.attn.{qkv_name}"] = spec
-                    key_map[f"lora_unet_{diff_base[len('transformer.'):].replace('.', '_')}_attn_{qkv_name}"] = spec
-            elif leaf == "attn.out_proj":
-                spec = (mod_path, None, False)
-                key_map[f"{diff_base}.attn.to_out.0"] = spec
-                key_map[f"{diff_base[len('transformer.'):]}.attn.to_out.0"] = spec
-            elif leaf == "mlp.fc1":
-                # Diffusers [val, gate] -> ComfyUI mlp.fc1 [gate, val]
-                spec = (mod_path, None, True)
-                key_map[f"{diff_base}.ff.net.0.proj"] = spec
-                key_map[f"{diff_base[len('transformer.'):]}.ff.net.0.proj"] = spec
-            elif leaf == "mlp.fc2":
-                spec = (mod_path, None, False)
-                key_map[f"{diff_base}.ff.net.2"] = spec
-                key_map[f"{diff_base[len('transformer.'):]}.ff.net.2"] = spec
-
-    return key_map
+    return build_lora_key_map_from_plugins(model_or_dm)
 
 
 def _extract_lora_pairs(lora_sd: dict[str, torch.Tensor]) -> dict[str, dict[str, Any]]:
