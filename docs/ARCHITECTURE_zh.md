@@ -52,7 +52,7 @@ orbit-x2v/
 │       ├── base.py               # 7 阶段 ExecutionBackend 生命周期接口与拓扑推荐
 │       └── comfy_kitchen_backend.py # PyTorch / Comfy-Kitchen 后端实现
 ├── configs/                      # 内置配置预设（随包安装至 share/orbit-x2v/configs）
-├── scripts/verify_16g.py         # 16G 显卡就绪检查与模型资产校验脚本
+├── orbit_x2v/plugins/            # 硬件探测、模型家族、LoRA 映射与策略推荐插件体系
 ├── docs/                         # 中英文文档、硬件矩阵、框架对标报告与演示归档
 └── tests/                        # 纯 CPU、UMA 策略、流式调度、核心原语及融合算子测试集
 ```

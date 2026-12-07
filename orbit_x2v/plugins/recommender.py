@@ -44,6 +44,11 @@ def estimate_dense_stage2_activation_gib(tokens: int, *, chunked_mlp: bool = Fal
     return round(base, 3)
 
 
+def estimate_step_cache_vram_gib(tokens: int) -> float:
+    """Estimate transient GPU buffer footprint (GiB) held by residual/hidden StepCache tensors."""
+    return round(max(0.25, 0.000009 * float(max(0, tokens))), 3)
+
+
 def solve_dense_keep_gpu_blocks(
     usable_vram_gib: float,
     *,
@@ -361,16 +366,29 @@ class DiscreteSingleGpuStrategy(PolicyStrategyPlugin):
 
         is_resident_stage2 = keep >= workload.num_blocks
         stage_isolated = True
-        headroom_vram = dev.vram_total_gib - peak_vram
         pin_host = hw.host.effective_available_gib >= (float(workload.unet_size_gib) + 6.0)
         parallel_mmap = hw.host.effective_available_gib >= (2.0 * float(workload.unet_size_gib) + 8.0)
         peak_ram = estimate_host_ram_need_gib(workload, stage_isolated=stage_isolated, pin_host=pin_host)
         ram_ok = hw.host.effective_available_gib >= (float(workload.unet_size_gib) + 2.0)
 
+        warnings: list[str] = []
+        step_cache_thresh = 0.0
+        if is_resident_stage2 and workload.supports_step_cache:
+            sc_gib = estimate_step_cache_vram_gib(tokens)
+            if peak_vram + sc_gib + 1.2 <= dev.vram_total_gib:
+                step_cache_thresh = 0.08
+                peak_vram = round(peak_vram + sc_gib, 2)
+            else:
+                warnings.append(
+                    f"StepCache (~{sc_gib:.2f} GiB) would tighten VRAM headroom below 1.2 GiB "
+                    f"(resident peak {peak_vram:.2f}/{dev.vram_total_gib:.2f} GiB); disabled by default "
+                    "(reserve headroom or stream a few blocks if enabling StepCache)."
+                )
+
+        headroom_vram = dev.vram_total_gib - peak_vram
         feasible = (peak_vram <= dev.vram_total_gib - 0.35) and ram_ok
         oom_risk = _oom_risk_from_headroom(min(headroom_vram, hw.host.effective_available_gib - peak_ram), feasible=feasible)
 
-        warnings: list[str] = []
         if not pin_host:
             warnings.append(
                 f"Effective host/cgroup RAM ({hw.host.effective_available_gib:.1f} GiB) is tight; disabling host page pinning to prevent cgroup OOM."
@@ -407,7 +425,7 @@ class DiscreteSingleGpuStrategy(PolicyStrategyPlugin):
                     "tiled_vae": dev.vram_total_gib < 28.0 or tokens >= 90000,
                     "sage_fp8_attention": bool(dev.fp8_supported and workload.supports_sage_fp8),
                     # 2-slot FixedSlotBlockStreamer & DenseStepCache are mutually exclusive
-                    "step_cache_thresh": (0.08 if (is_resident_stage2 and workload.supports_step_cache) else 0.0),
+                    "step_cache_thresh": step_cache_thresh,
                 },
                 warnings=warnings,
                 reasons=[

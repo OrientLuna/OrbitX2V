@@ -458,9 +458,84 @@ def test_cli_probe_command_cpu_and_synthetic_ckpt(tmp_path: Path, capsys) -> Non
         backend = "cpu"
         measure_bandwidth = False
         human = False
+        scan_dir = None
+        run_tests = False
 
     _cmd_probe(_Args())
     out = json.loads(capsys.readouterr().out)
     assert out["hardware"]["topology_kind"] == "cpu_only"
     assert out["checkpoint_inspection"]["detected_family"] == "minimax_h3_dense"
     assert "minimax_h3_dense" in list(out["recommendations"].keys())[0]
+
+
+def test_cli_probe_scan_dir_and_verify16g_removed(tmp_path: Path, capsys) -> None:
+    from orbit_x2v.cli import _cmd_probe
+
+    assert (REPO_ROOT / "scripts/verify_16g.py").exists() is False
+
+    _write_synthetic_safetensors(
+        tmp_path / "arbitrary_user_ckpt.safetensors",
+        {
+            "token_refiner.blocks.0.attn.qkv_proj.weight": ("BF16", [6144, 2048], 64),
+            "blocks.0.attn.qkv_proj.weight": ("I8", [6144, 2048], 64),
+            "blocks.0.mlp.fc1.weight": ("I8", [14336, 2048], 64),
+        },
+    )
+    sub_dir = tmp_path / "custom"
+    sub_dir.mkdir()
+    _write_synthetic_safetensors(
+        sub_dir / "third_party_model.safetensors",
+        {
+            "layers.0.attention.wqkv.weight": ("F8_E4M3", [3072, 1024], 128),
+            "layers.7.feed_forward.w1.weight": ("F8_E4M3", [4096, 1024], 128),
+        },
+    )
+
+    class _ScanArgs:
+        model = "all"
+        width = None
+        height = None
+        frames = None
+        backend = "cpu"
+        measure_bandwidth = False
+        human = False
+        scan_dir = str(tmp_path)
+        run_tests = False
+
+    _cmd_probe(_ScanArgs())
+    out = json.loads(capsys.readouterr().out)
+    scanned = out["scanned_checkpoints"]
+    assert len(scanned) == 2
+    by_rel = {item["rel_path"]: item for item in scanned}
+    assert by_rel["arbitrary_user_ckpt.safetensors"]["detected_family"] == "minimax_h3_dense"
+    assert by_rel["custom/third_party_model.safetensors"]["detected_family"] == "generic_dit"
+    assert by_rel["custom/third_party_model.safetensors"]["best_plan"] is not None
+
+
+def test_step_cache_vram_headroom_gate() -> None:
+    from orbit_x2v.plugins import estimate_latent_tokens, estimate_step_cache_vram_gib
+
+    # Tight resident margin: model fits resident without StepCache, but StepCache would push headroom < 1.2 GiB
+    wl_tight = ModelWorkloadSpec(
+        family_id="generic_dit",
+        variant="custom",
+        arch_type="dense_dit",
+        unet_size_gib=10.1,
+        num_blocks=50,
+        width=1024,
+        height=576,
+        num_frames=124,
+        supports_step_cache=True,
+    )
+    hw_15_5 = _make_hw([_make_dev(0, vram_gib=15.5, sm_count=36)])
+    rec_tight = recommend_best_plan(hw_15_5, wl_tight)
+    assert rec_tight.paradigm == "discrete_resident_staged"
+    assert rec_tight.recommended_config["step_cache_thresh"] == 0.0
+    assert any("StepCache" in w for w in rec_tight.warnings)
+
+    # Roomy margin: StepCache is enabled and its buffer is reflected in estimated_peak_vram_gib
+    hw_24 = _make_hw([_make_dev(0, vram_gib=24.0, sm_count=80)])
+    rec_roomy = recommend_best_plan(hw_24, wl_tight)
+    sc_gib = estimate_step_cache_vram_gib(estimate_latent_tokens(1024, 576, 124))
+    assert rec_roomy.recommended_config["step_cache_thresh"] == 0.08
+    assert rec_roomy.estimated_peak_vram_gib >= round(10.1 + sc_gib, 1)

@@ -30,7 +30,7 @@ This document records verified hardware measurements and target deployment prese
 
 ### 1.2 Budget-Simulated `8–16 GB` Runs on `48 GB` Reference GPU (`--vram-budget-gb` / `FixedSlotBlockStreamer`)
 
-Note: `--vram-budget-gb` tunes ComfyUI `reserve_vram` and `keep_gpu_blocks` to match `8G/12G/16G` VRAM allocations on test hardware; run `python scripts/verify_16g.py --run-fl2va` to validate on physical 16G cards directly.
+Note: `--vram-budget-gb` tunes ComfyUI `reserve_vram` and `keep_gpu_blocks` to match `8G/12G/16G` VRAM allocations on test hardware; run `orbit-x2v probe --human` or `orbit-x2v probe --scan-dir <models_dir> --human` to inspect local hardware & checkpoints directly.
 
 #### A. End-to-End Generation (`1024×576 × 124f` 20 steps `FL2VA`/`Ref2VA`; `1080p`/`2K` 3 steps `Regen2K`; `832×480` `LingBot-30B`)
 
@@ -99,7 +99,7 @@ Note: `--vram-budget-gb` tunes ComfyUI `reserve_vram` and `keep_gpu_blocks` to m
 
 | Target Tier | Recommended Preset / Flags | Expected Behavior |
 | :--- | :--- | :--- |
-| **`16 GB` Consumer Discrete GPUs** | `minimini_h3_fl2va_svdq_16g.json` (`keep_gpu_blocks: "auto"`) | All 50 FL2VA blocks resident on GPU; verify via `python scripts/verify_16g.py --run-fl2va` |
+| **`16 GB` Consumer Discrete GPUs** | `minimini_h3_fl2va_svdq_16g.json` (`keep_gpu_blocks: "auto"`) | All 50 FL2VA blocks resident on GPU; verify plan via `orbit-x2v probe --human` |
 | **`12 GB` Consumer Discrete GPUs** | `minimini_h3_fl2va_svdq_16g.json --vram-budget-gb 12.0` or `lingbot_lossless_12g.json` | Auto-resolves `keep_gpu_blocks=20` with 2-slot `FixedSlotBlockStreamer` (`dense_h3_ref2va_12g.json` peaked at `9.02 GiB`) |
 | **`8 GB` Entry Discrete GPUs** | `minimini_h3_fl2va_svdq_16g.json --vram-budget-gb 8.0` | Auto-resolves `keep_gpu_blocks=0` full streaming (`dense_h3_ref2va_8g.json` peaked at `4.89 GiB`) |
 | **`32–48 GB+` Workstation GPUs** | `minimini_h3_*_svdq_16g.json --resident --sage-fp8 --step-cache-thresh 0.08` + `orbit-x2v topology` | Full resident pipeline + `SharedWeightInferencePool` / `MultiGPUDenseWorkerPool` multi-GPU concurrency |

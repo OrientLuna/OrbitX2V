@@ -30,7 +30,7 @@
 
 ### 1.2 基于 `48 GB` 参考卡的 `8–16 GB` 显存预算模拟（`--vram-budget-gb` / `FixedSlotBlockStreamer`）
 
-说明：`--vram-budget-gb` 通过 ComfyUI `reserve_vram` 与 `keep_gpu_blocks` 约束活跃权重与缓存规模；物理 16G 显卡可使用 `python scripts/verify_16g.py --run-fl2va` 一键完成实机验收。
+说明：`--vram-budget-gb` 通过 ComfyUI `reserve_vram` 与 `keep_gpu_blocks` 约束活跃权重与缓存规模；各档位设备可直接运行 `orbit-x2v probe --human` 或 `orbit-x2v probe --scan-dir <models_dir> --human` 探测本机拓扑、识别模型结构并获取 OOM 安全建议。
 
 #### A. 端到端完整生成（`FL2VA` / `Ref2VA` 为 `1024×576 × 124f` 20 步；`Regen2K` 为 `1080p`/`2K` 3 步；`LingBot-30B` 为 `832×480`）
 
@@ -99,7 +99,7 @@
 
 | 目标分档 | 推荐配置 / 命令参数 | 预期行为 |
 | :--- | :--- | :--- |
-| **`16 GB` 消费级独显** | `minimini_h3_fl2va_svdq_16g.json`（`keep_gpu_blocks: "auto"`） | FL2VA 全 50 块常驻显存；可执行 `python scripts/verify_16g.py --run-fl2va` 实机验收 |
+| **`16 GB` 消费级独显** | `minimini_h3_fl2va_svdq_16g.json`（`keep_gpu_blocks: "auto"`） | FL2VA 全 50 块常驻显存；可执行 `orbit-x2v probe --human` 探测本机最优策略 |
 | **`12 GB` 消费级独显** | `minimini_h3_fl2va_svdq_16g.json --vram-budget-gb 12.0` 或 `lingbot_lossless_12g.json` | 自动切换 `keep_gpu_blocks=20` 双缓冲流式（`dense_h3_ref2va_12g.json` 实测 `9.02 GiB`） |
 | **`8 GB` 入门级独显** | `minimini_h3_fl2va_svdq_16g.json --vram-budget-gb 8.0` | 自动切换 `keep_gpu_blocks=0` 全块双槽位流式（`dense_h3_ref2va_8g.json` 实测 `4.89 GiB`） |
 | **`32–48 GB+` 工作站显卡** | `minimini_h3_*_svdq_16g.json --resident --sage-fp8 --step-cache-thresh 0.08` + `orbit-x2v topology` | 全常驻管线 + `SharedWeightInferencePool` / `MultiGPUDenseWorkerPool` 多卡并发 |

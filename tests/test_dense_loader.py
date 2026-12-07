@@ -422,6 +422,41 @@ def test_clear_vram_guards_fadvise_on_high_ram(monkeypatch, tmp_path) -> None:
     assert dropped == [str(dummy)]
 
 
+def test_load_pruned_diffusion_model_fails_fast_on_w3a8_header(monkeypatch, tmp_path) -> None:
+    import importlib.metadata
+    import json
+    import struct
+    import types
+    import pytest
+    import orbit_x2v.dense.parallel_loader as pl_mod
+
+    ckpt = tmp_path / "dummy_w3a8.safetensors"
+    hdr = {
+        "__metadata__": {"_quantization_metadata": json.dumps({"layers": {"blocks.0.mlp.fc1": {"format": "w3a8_int8"}}})},
+        "dummy": {"dtype": "F32", "shape": [2, 2], "data_offsets": [0, 16]},
+    }
+    hdr_bytes = json.dumps(hdr).encode("utf-8")
+    with ckpt.open("wb") as fd:
+        fd.write(struct.pack("<Q", len(hdr_bytes)))
+        fd.write(hdr_bytes)
+        fd.write(b"\x00" * 16)
+
+    for sub in ("model_detection", "model_management", "model_patcher", "ops", "storage", "utils", "quant_ops"):
+        monkeypatch.setitem(sys.modules, f"comfy.{sub}", types.ModuleType(f"comfy.{sub}"))
+    monkeypatch.setitem(sys.modules, "comfy", types.ModuleType("comfy"))
+    sys.modules["comfy.quant_ops"].QUANT_ALGOS = {"w3a8_int8": object()}
+
+    def _forbid_payload(*_a, **_kw):
+        raise AssertionError("must not read tensor payload before header validation")
+
+    sys.modules["comfy.utils"].load_torch_file = _forbid_payload
+    monkeypatch.setattr(pl_mod, "load_safetensors_parallel", _forbid_payload)
+    monkeypatch.setattr(importlib.metadata, "version", lambda pkg: "0.2.40" if pkg == "comfy-kitchen" else "0.0.0")
+
+    with pytest.raises(RuntimeError, match="w3a8_int8"):
+        load_pruned_diffusion_model(ckpt)
+
+
 if __name__ == "__main__":
     test_svdquant_bypass_linear_math()
     test_load_minimini_fl2va_unet()

@@ -52,7 +52,7 @@ orbit-x2v/
 │       ├── base.py               # 7-stage ExecutionBackend contract & recommend_topology()
 │       └── comfy_kitchen_backend.py # PyTorch / Comfy-Kitchen concrete ExecutionBackend
 ├── configs/                      # Named presets packaged via share/orbit-x2v/configs
-├── scripts/verify_16g.py         # 16G GPU readiness & asset check script
+├── orbit_x2v/plugins/            # Hardware probe, model family, LoRA mapper & policy plugins
 ├── docs/                         # HARDWARE_MATRIX.md, ARCHITECTURE.md, FRAMEWORK_COMPARISON.md, ...
 └── tests/                        # CPU-offline, UMA, streaming, engine core, and fusion test suites
 ```

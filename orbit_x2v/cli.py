@@ -106,6 +106,94 @@ def _cmd_info(_args: argparse.Namespace) -> None:
     print(json.dumps(payload, indent=2))
 
 
+def _scan_safetensors_dir(
+    root_dir: Path,
+    *,
+    hw: Any,
+    width: int | None,
+    height: int | None,
+    frames: int | None,
+    max_depth: int = 3,
+) -> list[dict[str, Any]]:
+    from .plugins import detect_model_family, inspect_safetensors_signature, recommend_execution_plan
+
+    base = root_dir.resolve()
+    if not base.exists() or not base.is_dir():
+        raise FileNotFoundError(f"Scan directory not found: {root_dir}")
+
+    found: list[Path] = []
+    for cur_root, dirnames, filenames in os.walk(base):
+        cur_path = Path(cur_root)
+        rel_parts = cur_path.relative_to(base).parts
+        if len(rel_parts) >= max_depth:
+            dirnames[:] = []
+        else:
+            dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+        for fname in sorted(filenames):
+            if fname.startswith(".") or not fname.endswith(".safetensors"):
+                continue
+            found.append(cur_path / fname)
+
+    scanned: list[dict[str, Any]] = []
+    for ckpt_p in found:
+        try:
+            sig = inspect_safetensors_signature(ckpt_p)
+            family, confidence = detect_model_family(sig)
+            spec = family.build_workload_spec(
+                sig,
+                width=int(width) if width is not None else (832 if family.arch_type == "moe_dit" else 1024),
+                height=int(height) if height is not None else (480 if family.arch_type == "moe_dit" else 576),
+                num_frames=int(frames) if frames is not None else (25 if family.arch_type == "moe_dit" else 124),
+            )
+            ranked = recommend_execution_plan(hw, spec)
+            scanned.append(
+                {
+                    "path": str(ckpt_p),
+                    "rel_path": str(ckpt_p.relative_to(base)),
+                    "detected_family": family.family_id,
+                    "detected_variant": spec.variant,
+                    "confidence": round(float(confidence), 3),
+                    "size_gib": round(float(sig.total_bytes) / (1024.0**3), 3),
+                    "num_blocks": int(sig.num_blocks),
+                    "quant_formats": list(sig.quant_formats),
+                    "best_plan": ranked[0].to_dict() if ranked else None,
+                }
+            )
+        except Exception as exc:
+            scanned.append({"path": str(ckpt_p), "rel_path": str(ckpt_p.relative_to(base)), "error": str(exc)})
+    return scanned
+
+
+def _run_probe_self_tests() -> dict[str, Any]:
+    import subprocess
+
+    repo_root = Path(__file__).resolve().parent.parent
+    tests_dir = repo_root / "tests"
+    if not tests_dir.is_dir():
+        return {"passed": False, "returncode": 1, "summary": f"Tests directory not found: {tests_dir}"}
+
+    existing_pp = os.environ.get("PYTHONPATH", "")
+    merged_pp = f"{repo_root}{os.pathsep}{existing_pp}" if existing_pp else str(repo_root)
+    env = {**os.environ, "PYTHONPATH": merged_pp, "CUDA_VISIBLE_DEVICES": ""}
+    cmd = [
+        sys.executable,
+        "-m",
+        "pytest",
+        "-q",
+        str(tests_dir),
+        "--ignore",
+        str(tests_dir / "test_orbit_x2v.py"),
+    ]
+    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+    lines = [ln.strip() for ln in (proc.stdout + "\n" + proc.stderr).splitlines() if ln.strip()]
+    summary = lines[-1] if lines else f"returncode={proc.returncode}"
+    return {
+        "passed": proc.returncode == 0,
+        "returncode": int(proc.returncode),
+        "summary": summary,
+    }
+
+
 def _cmd_probe(args: argparse.Namespace) -> None:
     from .plugins import (
         detect_model_family,
@@ -180,6 +268,23 @@ def _cmd_probe(args: argparse.Namespace) -> None:
     if checkpoint_info is not None:
         out["checkpoint_inspection"] = checkpoint_info
 
+    scan_dir_arg = getattr(args, "scan_dir", None)
+    scanned: list[dict[str, Any]] | None = None
+    if scan_dir_arg:
+        scanned = _scan_safetensors_dir(
+            Path(scan_dir_arg),
+            hw=hw,
+            width=args.width,
+            height=args.height,
+            frames=args.frames,
+        )
+        out["scanned_checkpoints"] = scanned
+
+    self_test_res: dict[str, Any] | None = None
+    if getattr(args, "run_tests", False):
+        self_test_res = _run_probe_self_tests()
+        out["self_test"] = self_test_res
+
     if getattr(args, "human", False):
         print(f"[OrbitX2V Probe] backend={hw.backend} vendor={hw.vendor} topology={hw.topology_kind}")
         if hw.heterogeneity_reason:
@@ -204,9 +309,25 @@ def _cmd_probe(args: argparse.Namespace) -> None:
                     f"  -> {label}: paradigm={best['paradigm']} feasible={best['feasible']} "
                     f"oom_risk={best['oom_risk']} peak_vram={best['estimated_peak_vram_gib']} GiB"
                 )
-        return
+        if scanned is not None:
+            print(f"  scanned_checkpoints ({len(scanned)} found under {scan_dir_arg}):")
+            for entry in scanned:
+                if "error" in entry:
+                    print(f"    * {entry['rel_path']}: ERROR {entry['error']}")
+                else:
+                    best = entry["best_plan"] or {}
+                    print(
+                        f"    * {entry['rel_path']}: family={entry['detected_family']} ({entry['detected_variant']}, "
+                        f"conf={entry['confidence']}, {entry['size_gib']} GiB, {entry['num_blocks']} blocks) "
+                        f"-> {best.get('paradigm')} (peak={best.get('estimated_peak_vram_gib')} GiB, risk={best.get('oom_risk')})"
+                    )
+        if self_test_res is not None:
+            print(f"  self_test: passed={self_test_res['passed']} ({self_test_res['summary']})")
+    else:
+        print(json.dumps(out, indent=2, ensure_ascii=False))
 
-    print(json.dumps(out, indent=2, ensure_ascii=False))
+    if self_test_res is not None and not self_test_res["passed"]:
+        raise SystemExit(int(self_test_res["returncode"]))
 
 
 def _cmd_topology(args: argparse.Namespace) -> None:
@@ -660,9 +781,11 @@ def main() -> None:
 
     p_probe = sub.add_parser(
         "probe",
-        help="Probe local hardware via plugins, inspect checkpoint structure, and recommend OOM-safe execution plans",
+        help="Probe local hardware via plugins, inspect checkpoints/directories, run self-tests, and recommend OOM-safe plans",
     )
     p_probe.add_argument("--model", default="all", help="Safetensors checkpoint path, builtin workload key, or 'all'")
+    p_probe.add_argument("--scan-dir", default=None, help="Directory to scan .safetensors headers and recommend plans per checkpoint")
+    p_probe.add_argument("--run-tests", action="store_true", help="Run CPU unit test suite via pytest (preserving PYTHONPATH)")
     p_probe.add_argument("--width", type=int, default=None)
     p_probe.add_argument("--height", type=int, default=None)
     p_probe.add_argument("--frames", type=int, default=None)
