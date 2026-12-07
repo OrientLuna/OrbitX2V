@@ -1,4 +1,4 @@
-# OrbitX2V Architecture & Repository Guide (`v0.4.1+`)
+# OrbitX2V Architecture & Repository Guide (`v0.4.2+`)
 
 **English** | [简体中文](ARCHITECTURE_zh.md)
 
@@ -10,8 +10,8 @@
 
 | Repository / Release Unit | Role | Version |
 | :--- | :--- | :---: |
-| **`OrientLuna/OrbitX2V`** (`orbit-x2v` on PyPI) | Core inference engine, plugin framework (`orbit_x2v/plugins/`), hardware/UMA policy, CLI (`orbit-x2v`), presets (`configs/`), and CPU/GPU test suites | `v0.4.1` |
-| **`OrientLuna/ComfyUI-OrbitX2V`** | Standalone ComfyUI custom nodes (`OrbitX2VLingBotLoader`, `OrbitX2VLingBotSampler`, `OrbitX2VLoadH3UNET`, `OrbitX2VMagi2Planner`, `OrbitX2VHardwareProbe`) and ready-to-drag `example_workflows/` | `v0.4.1` |
+| **`OrientLuna/OrbitX2V`** (`orbit-x2v` on PyPI) | Core inference engine, plugin framework (`orbit_x2v/plugins/`), hardware/UMA policy, CLI (`orbit-x2v`), presets (`configs/`), and CPU/GPU test suites | `v0.4.2` |
+| **`OrientLuna/ComfyUI-OrbitX2V`** | Standalone ComfyUI custom nodes (`OrbitX2VLingBotLoader`, `OrbitX2VLingBotSampler`, `OrbitX2VLoadH3UNET`, `OrbitX2VMagi2Planner`, `OrbitX2VHardwareProbe`) and ready-to-drag `example_workflows/` | `v0.4.2` |
 | **`MiniMini-H3-FL2VA`**, **`MiniMini-H3-Ref2VA`**, **`MiniMini-H3-Regen2K`** | Co-designed `8.8–9.29 GiB` mixed W3A8/W4A8 + SVDQuant dense H3 checkpoints dual-hosted on **HuggingFace** (`OrientLuna/MiniMini-H3-*`) and **ModelScope** (`OrientLuna/MiniMini-H3-*`) | `v1.0` |
 
 > Legacy duplicate node folders previously bundled inside `OrbitX2V` (`comfyui_node/` and `comfyui_orbitx2v/`) have been removed; `OrientLuna/ComfyUI-OrbitX2V` is the single source of truth for ComfyUI integration, and legacy `scripts/verify_16g.py` has been superseded by `orbit-x2v probe`.
@@ -23,7 +23,7 @@
 ```text
 orbit-x2v/
 ├── orbit_x2v/
-│   ├── __init__.py               # PEP 562 lazy exports (__version__ = "0.4.1"); safe without torch
+│   ├── __init__.py               # PEP 562 lazy exports (__version__ = "0.4.2"); safe without torch
 │   ├── uma.py                    # UMA detection & UMARuntimePolicy (discrete_offload vs uma_resident)
 │   ├── hardware.py               # GPU/cgroup/attention/DMA probing + UMA-aware auto_tune_plan()
 │   ├── cli.py                    # `orbit-x2v` CLI: info, probe, dense, run, magi2-plan, topology

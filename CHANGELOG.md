@@ -2,7 +2,7 @@
 
 All notable changes to **OrbitX2V (`orbit-x2v`)** are documented in this file.
 
-## [Unreleased] - 2026-12-07
+## [0.4.2] - 2026-12-07
 
 ### Added
 - **Plugin Architecture & Pre-Flight Recommender (`orbit_x2v/plugins/`, `orbit-x2v probe`)**:

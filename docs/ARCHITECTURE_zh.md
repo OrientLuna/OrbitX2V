@@ -1,4 +1,4 @@
-# OrbitX2V 仓库架构与代码布局指南（`v0.4.1+`）
+# OrbitX2V 仓库架构与代码布局指南（`v0.4.2+`）
 
 [English](ARCHITECTURE.md) | **简体中文**
 
@@ -10,8 +10,8 @@
 
 | 仓库 / 发布单元 | 职责 | 版本 |
 | :--- | :--- | :---: |
-| **`OrientLuna/OrbitX2V`**（PyPI 包名 `orbit-x2v`） | 核心推理引擎、插件体系（`orbit_x2v/plugins/`）、硬件/UMA 策略、`orbit-x2v` CLI、内置预设（`configs/`）与全套单测 | `v0.4.1` |
-| **`OrientLuna/ComfyUI-OrbitX2V`** | 官方独立 ComfyUI 插件仓库，提供 `OrbitX2VLoadH3UNET`、`OrbitX2VLingBotLoader`、`OrbitX2VLingBotSampler`、`OrbitX2VMagi2Planner`、`OrbitX2VHardwareProbe` 与 `example_workflows/` | `v0.4.1` |
+| **`OrientLuna/OrbitX2V`**（PyPI 包名 `orbit-x2v`） | 核心推理引擎、插件体系（`orbit_x2v/plugins/`）、硬件/UMA 策略、`orbit-x2v` CLI、内置预设（`configs/`）与全套单测 | `v0.4.2` |
+| **`OrientLuna/ComfyUI-OrbitX2V`** | 官方独立 ComfyUI 插件仓库，提供 `OrbitX2VLoadH3UNET`、`OrbitX2VLingBotLoader`、`OrbitX2VLingBotSampler`、`OrbitX2VMagi2Planner`、`OrbitX2VHardwareProbe` 与 `example_workflows/` | `v0.4.2` |
 | **`MiniMini-H3-FL2VA`**、**`MiniMini-H3-Ref2VA`**、**`MiniMini-H3-Regen2K`** | 与引擎联合定制的 `8.8–9.29 GiB` 混合精度 + SVDQuant 稠密权重仓，**HuggingFace 与 魔搭 ModelScope 双平台托管**（`OrientLuna/MiniMini-H3-*`） | `v1.0` |
 
 > `OrbitX2V` 主仓已清除早期并存的重复插件目录（`comfyui_node/`、`comfyui_orbitx2v/`）及硬编码脚本 `scripts/verify_16g.py`；ComfyUI 节点统一维护在 `OrientLuna/ComfyUI-OrbitX2V`，通用硬件与资产校验统一收口至 `orbit-x2v probe`。
@@ -23,7 +23,7 @@
 ```text
 orbit-x2v/
 ├── orbit_x2v/
-│   ├── __init__.py               # PEP 562 延迟导出（__version__ = "0.4.1"），未安装 torch 时仍可导入
+│   ├── __init__.py               # PEP 562 延迟导出（__version__ = "0.4.2"），未安装 torch 时仍可导入
 │   ├── uma.py                    # 统一内存（UMA）探测与 UMARuntimePolicy 策略解析
 │   ├── hardware.py               # GPU / cgroup / Attention / DMA 探测与 UMA 感知 auto_tune_plan()
 │   ├── cli.py                    # `orbit-x2v` 命令行入口：info, probe, dense, run, magi2-plan, topology
