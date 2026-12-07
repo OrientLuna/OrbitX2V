@@ -2,6 +2,20 @@
 
 All notable changes to **OrbitX2V (`orbit-x2v`)** are documented in this file.
 
+## [Unreleased] - 2026-12-07
+
+### Added
+- **Plugin Architecture & Pre-Flight Recommender (`orbit_x2v/plugins/`, `orbit-x2v probe`)**:
+  - Added vendor-agnostic `AcceleratorProbePlugin` registry (`cuda`, `rocm`, `mps`, `cpu`) and topology classifier (`single_discrete`, `single_uma`, `multi_homogeneous`, `multi_heterogeneous`).
+  - Added analytical OOM-safe `PolicyStrategyPlugin` recommender solving `keep_gpu_blocks`, `mlp_chunk_size`, `pin_memory`, `parallel_mmap_copy`, and `estimate_step_cache_vram_gib()` headroom gates without hardware model hardcoding, plus `HeterogeneousMultiGpuStrategy` (Stage-Split and Weighted Pipeline Parallel).
+  - Added `O(header)` structural `ModelFamilyPlugin` (`minimax_h3_dense`, `lingbot_moe`, `magi2_moe`, fallback `generic_dit`) and `LoRAMapperPlugin` registries (zero filename or SHA256 coupling).
+  - Added `orbit-x2v probe` CLI supporting `--scan-dir` directory discovery and `--run-tests` (`pytest` runner preserving external `PYTHONPATH` overlays), superseding the legacy hardcoded `scripts/verify_16g.py`.
+
+### Fixed
+- **Multi-GPU Non-Zero Device Context Binding (`loader.py`, `streaming.py`, `fast_attention.py`, `shared_weight_pool.py`)**: Automatically binds `torch.cuda.device(target_dev)` via `_cuda_device_ctx` when executing operators, streams, or events on secondary GPUs (`cuda:1..N`), eliminating `comfy_kitchen` `__dlpack__` device mismatch `BufferError`.
+- **`comfy_aimdo` & Tight-RAM Coexistence (`loader.py`, `runner.py`)**: Disabled anonymous parallel mmap copy when `aimdo_enabled=True` or RAM is constrained to preserve `ModelMMAP`; released `ModelPatcherDynamic` VBAR allocations via `unpatch_model(..., unpatch_weights=True)` on discard; guarded all `fadvise_dontneed()` calls with `_should_drop_page_cache()` to preserve hot page caches on high-RAM/UMA hosts.
+- **Fail-Fast Header & LoRA Guards (`loader.py`, `cli.py`)**: Unpacked `read_safetensors_header()` tuple so `w3a8_int8` runtime checks fail fast before tensor reads; added fail-fast shape checks in `SVDQuantBypassLinear.add_lora_adapter()` and `apply_lora_to_svdquant_model()`; fixed UMA CLI Video VAE & `resident=True` preset resolution.
+
 ## [0.4.1] - 2026-12-06
 
 ### Added
@@ -9,7 +23,7 @@ All notable changes to **OrbitX2V (`orbit-x2v`)** are documented in this file.
   - Upgraded `triton_sage_fp8_full_attn` in `orbit_x2v/fusion_kernels.py` with zero-copy strided QKV quantization and `mean(dim=1, dtype=torch.float32)` (`1.507×–1.559×` kernel speedup with `>50%` lower extra workspace VRAM) + `install_dense_sage_fp8` (`orbit_x2v/dense/fast_attention.py`).
   - Added `DenseStepCache` (`orbit_x2v/dense/step_cache.py`) with explicit `b0_out.detach().clone()` anti-`_mod_gate`-aliasing guard (`1.49×–1.52×` standalone DiT speedup; `1.95×–2.30×` stacked with SageFP8).
   - Extended `MiniMaxH3Runner` & `orbit-x2v dense` with persistent `resident=True`, Fast 24L BF16 VAE decode (`--fast-vae`), `--sage-fp8`, `--step-cache-thresh`, and `--ffmpeg-preset`.
-  - Added `MultiGPUDenseWorkerPool` (`orbit_x2v/parallel/multi_gpu_pool.py`), reaching **`89.64 videos/hr`** (`3.088 effective fps`, `1.994×` DP scaling, **`4.356×`** vs `v0.4.0` steady-state) across `2× RTX 4090 48 GiB`.
+  - Added `MultiGPUDenseWorkerPool` (`orbit_x2v/parallel/multi_gpu_pool.py`), reaching **`89.64 videos/hr`** (`3.088 effective fps`, `1.994×` DP scaling, **`4.356×`** vs `v0.4.0` steady-state) across `2× 48 GiB` workstation GPUs.
 - **Native `Ref2VA` CLI Routing**:
   - Added `--task {auto,fl2va,ref2va}`, repeatable `--ref-image` / `--ref-audio`, and `--ref-image-size` to `orbit-x2v dense` and `MiniMaxH3Runner`, and updated `configs/*ref2va*.json` presets with `"task": "ref2va"`.
 
@@ -27,10 +41,10 @@ All notable changes to **OrbitX2V (`orbit-x2v`)** are documented in this file.
   - Headless 3-stage `MiniMaxH3Runner`, `scripts/verify_16g.py`, and presets `minimini_h3_{fl2va,ref2va,regen2k}_svdq_16g.json` + `dense_h3_ref2va_{16g,12g,8g}.json`.
 - **Unified Memory (`uma_resident`) Support (`orbit_x2v/uma.py`, `orbit_x2v/hardware.py`)**:
   - Torch-optional UMA hardware detection + `resolve_runtime_policy()` + `auto_tune_plan(..., uma_resident=...)`.
-  - Verified on DGX Spark GB10 (`pin_memory=False` `6.842 s → 1.197 s` / `5.716×`, `-12.407 GiB` RSS; zero-swap `LingBot-30B`; DiT Step-Cache `1.517–1.779×`; untiled 2K Regen2K Hanzi).
+  - Verified on `128 GB` `SM_121` UMA (`pin_memory=False` `6.842 s → 1.197 s` / `5.716×`, `-12.407 GiB` RSS; zero-swap `LingBot-30B`; DiT Step-Cache `1.517–1.779×`; untiled 2K Regen2K Hanzi).
   - Dedicated presets `uma_spark_h3_nvfp4_resident.json`, `uma_spark_moe_zero_swap_cache.json`, and `uma_spark_disagg_hub.json`.
 - **Parallel, Disaggregated RPC & Backend Primitives (`orbit_x2v/parallel/`, `orbit_x2v/backends/`)**:
-  - `SharedWeightInferencePool`, `StageRPCServer`/`StageRPCClient` (HTTP + safetensors wire RPC verified on Spark loopback `K=1/2/4`), `UlyssesSP` primitives, `ExecutionBackend` (`ComfyKitchenBackend`), `orbit-x2v topology`, `DraftGuidedRouterHint`, and experimental `Wan22DualExpertAdapter` (`configs/wan22_a14b_*.json`).
+  - `SharedWeightInferencePool`, `StageRPCServer`/`StageRPCClient` (HTTP + safetensors wire RPC verified on UMA loopback `K=1/2/4`), `UlyssesSP` primitives, `ExecutionBackend` (`ComfyKitchenBackend`), `orbit-x2v topology`, `DraftGuidedRouterHint`, and experimental `Wan22DualExpertAdapter` (`configs/wan22_a14b_*.json`).
 
 ### Changed
 - Consolidated package exports in `orbit_x2v/__init__.py` via PEP 562 lazy loading so CLI inspection works cleanly without eager `torch` import.

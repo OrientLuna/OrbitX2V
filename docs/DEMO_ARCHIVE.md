@@ -2,7 +2,7 @@
 
 **English** | [简体中文](DEMO_ARCHIVE_zh.md)
 
-All archived demo videos (`assets/demos/`) and keyframe contact-sheet grids (`assets/grids/`) below were generated on verified consumer (`RTX 5060 Ti 16GB`, RTX 4090 `<16G` budget) and workstation (`RTX 4090 48GB`) hardware and inspected frame-by-frame for visual and audio integrity.
+All archived demo videos (`assets/demos/`) and keyframe contact-sheet grids (`assets/grids/`) below were generated on verified consumer (`16 GB` discrete GPU, `<16G` budget) and workstation (`48 GB` GPU) hardware and inspected frame-by-frame for visual and audio integrity.
 
 ---
 
@@ -20,12 +20,12 @@ All archived demo videos (`assets/demos/`) and keyframe contact-sheet grids (`as
 
 | File | Resolution / FPS | Frames / Duration | Size | Config & Verified Highlight |
 | :--- | :---: | :---: | :---: | :--- |
-| [`lingbot_5060ti_16g_3shot_lighthouse.mp4`](../assets/demos/lingbot_5060ti_16g_3shot_lighthouse.mp4) | `832×480 @ 24fps` | `219f` / `9.125s` | `2.59 MiB` | Real `RTX 5060 Ti 16GB` 3-shot storytelling (*Lighting the Storm Lighthouse*: Extinguished → Fresnel Ignition → Beacon sweep); `14,038 MiB` NVML peak, `553.98 s`/shot amortized |
+| [`lingbot_5060ti_16g_3shot_lighthouse.mp4`](../assets/demos/lingbot_5060ti_16g_3shot_lighthouse.mp4) | `832×480 @ 24fps` | `219f` / `9.125s` | `2.59 MiB` | Physical `16 GB` discrete GPU 3-shot storytelling (*Lighting the Storm Lighthouse*: Extinguished → Fresnel Ignition → Beacon sweep); `14,038 MiB` NVML peak, `553.98 s`/shot amortized |
 | [`arctic_73f_3way_vs_orig.mp4`](../assets/demos/arctic_73f_3way_vs_orig.mp4) | `1664×540 @ 24fps` | `73f` / `3.04s` | `1.23 MiB` | Legacy `v0.1.0`/`v0.2.0` Full-VRAM reference vs Lossless `16G` vs `v0.2.0` StepCache `16G` (`169.4s`) |
 | [`lanterns_73f_vs_orig.mp4`](../assets/demos/lanterns_73f_vs_orig.mp4) | `1664×540 @ 24fps` | `73f` / `3.04s` | `3.02 MiB` | Legacy `v0.2.0` side-by-side dense/fast-motion lantern scene (`167.9s`, `14,592 MiB` NVML) |
 | [`arctic_25f_12g_vs_orig.mp4`](../assets/demos/arctic_25f_12g_vs_orig.mp4) | `1664×540 @ 24fps` | `25f` / `1.04s` | `0.58 MiB` | Legacy `v0.2.0` `<12 GiB` consumer budget (`10,230 MiB` NVML peak, `SSIM 0.9682`) |
 
-### C. MAGI-2-preview-114B NVFP4 (`896×512 @ 12.5fps` Audio+Video, `RTX 4090 48GB`)
+### C. MAGI-2-preview-114B NVFP4 (`896×512 @ 12.5fps` Audio+Video, `48 GB` Workstation GPU)
 
 | File | Resolution / FPS | Frames / Duration | Audio | Size | Config & Verified Highlight |
 | :--- | :---: | :---: | :---: | :---: | :--- |
@@ -43,7 +43,7 @@ All archived demo videos (`assets/demos/`) and keyframe contact-sheet grids (`as
   - [`minimini_h3_ref2va_speech_strip.jpg`](../assets/grids/minimini_h3_ref2va_speech_strip.jpg) (`205 KB`) — Multi-image dialogue comparison (`Ref2VA v1.0` vs Official INT8)
   - [`minimini_h3_regen2k_hanzi_strip.jpg`](../assets/grids/minimini_h3_regen2k_hanzi_strip.jpg) (`813 KB`) — 2× zoomed CJK/English signage crop (`creative` vs `balanced` vs `text_preserve`)
 - **LingBot-30B**:
-  - [`lingbot_5060ti_16g_3shot_storyboard.jpg`](../assets/grids/lingbot_5060ti_16g_3shot_storyboard.jpg) (`159 KB`) — 3-shot Lighthouse storyboards on real `RTX 5060 Ti 16GB`
+  - [`lingbot_5060ti_16g_3shot_storyboard.jpg`](../assets/grids/lingbot_5060ti_16g_3shot_storyboard.jpg) (`159 KB`) — 3-shot Lighthouse storyboards on physical `16 GB` discrete GPU
   - [`arctic_73f_lossless_16g_vs_orig.png`](../assets/grids/arctic_73f_lossless_16g_vs_orig.png) (`882 KB`) · [`lanterns_73f_fastcache_16g_vs_orig.png`](../assets/grids/lanterns_73f_fastcache_16g_vs_orig.png) (`1.7 MiB`) · [`arctic_25f_lossless_12g_vs_orig.png`](../assets/grids/arctic_25f_lossless_12g_vs_orig.png) (`1.1 MiB`)
 - **MAGI-2-114B**:
   - [`magi2_540p_single48g_stepcache_30s.jpg`](../assets/grids/magi2_540p_single48g_stepcache_30s.jpg) (`543 KB`) — Single-GPU 48G (`30` steps, `29.84 s/step`, `24.84 dB` PSNR / `0.9890` Cosine)

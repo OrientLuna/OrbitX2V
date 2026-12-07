@@ -8,13 +8,13 @@ Full machine-readable records are archived in [`benchmarks/v0.3.0_framework_comp
 
 ## 1. Test Protocol & Fair Compatibility Notes
 
-- **Hardware**: NVIDIA RTX 4090 48GB (`PCIe Gen4 x8`, `~11.3 GB/s` pinned H2D), `125 GiB` Host RAM; Group 3 enforces a strict **`30 GiB / 0 swap`** cgroup v2 ceiling via `systemd-run --user --scope -p MemoryMax=30G -p MemorySwapMax=0`.
+- **Hardware**: `48 GB sm_89` workstation GPU (`PCIe Gen4 x8`, `~11.3 GB/s` pinned H2D), `125 GiB` Host RAM; Group 3 enforces a strict **`30 GiB / 0 swap`** cgroup v2 ceiling via `systemd-run --user --scope -p MemoryMax=30G -p MemorySwapMax=0`.
 - **Workload**: Identical checkpoint (`SDNQ UINT4`), prompt (`01_arctic_research_drone.json`), seed (`4201`), resolution (`832×480 @ 24fps`), `20` steps, `CFG=3.0`, `shift=3.0`, and identical isolated Stage-1 text encoding (`free_text_encoder=True`) and Stage-3 VAE decoding.
 - **Cross-GPU Calibration**: Running the same `orbitx2v_exact_25f_12g` config on both GPUs showed a **`3.1%` delta** (`46.1 s` vs. `44.7 s`); all within-group speed comparisons ran on the same GPU (`25f` on GPU 1, `73f` on GPU 0).
 - **Candid Compatibility Notes**:
   - **`mmgp 3.8.2`**: Out of the box, `offload.profile()` raises `AssertionError` (`model_dtype != dtype`) on mixed-dtype `SDNQ UINT4` (`uint8`/`bf16`/`fp32`). We applied `mmgp`'s native `_lock_dtype = None` + `convertWeightsFloatTo=None` shim (without modifying `mmgp` source) so it could run cleanly.
   - **`LightX2V`**: Upstream `LingBotVideoTransformerModel` raises `NotImplementedError` for both `cpu_offload` and non-BF16 quantized weights. To test LightX2V's real block/phase offloading architecture on identical weights, we attached LightX2V's unmodified `WeightAsyncStreamManager` + `ContiguousBlockTransfer` (`390.7 MB/block`, 256B aligned) directly to the 48 blocks.
-  - **SM 8.9 MoE Fallback**: On RTX 4090 (`sm_89`), `torch._grouped_mm` requires Hopper `SM 9.0`, so Baseline, `mmgp`, and `LightX2V` use upstream's official `_run_experts_for_loop` fallback, whereas `OrbitX2V` runs its zero-unpack Triton `fused_w4a16` grouped GEMM (`PSNR 21–22 dB / Cos 0.99` reflects benign BF16 accumulation-order differences across 20 steps, not visual degradation).
+  - **SM 8.9 MoE Fallback**: On `sm_89` GPUs, `torch._grouped_mm` requires Hopper `SM 9.0`, so Baseline, `mmgp`, and `LightX2V` use upstream's official `_run_experts_for_loop` fallback, whereas `OrbitX2V` runs its zero-unpack Triton `fused_w4a16` grouped GEMM (`PSNR 21–22 dB / Cos 0.99` reflects benign BF16 accumulation-order differences across 20 steps, not visual degradation).
 
 ---
 
@@ -65,6 +65,6 @@ Full machine-readable records are archived in [`benchmarks/v0.3.0_framework_comp
 
 ## 4. Recommendation: When Should You Choose OrbitX2V?
 
-- **Choose `OrbitX2V`** when you are running **large fine-grained Video / Audio-Video MoE models** (`LingBot-30B`, `MAGI-2-114B`, or custom multi-hundred/thousand-expert DiT-MoE checkpoints) on **1× consumer or workstation GPU (`12–48 GB VRAM`) with limited Host RAM (`30–64 GB`)**, especially on `sm_89` (RTX 4090) or `sm_120` (RTX 50-series) using native `SDNQ UINT4` or `NVFP4` weights.
+- **Choose `OrbitX2V`** when you are running **large fine-grained Video / Audio-Video MoE models** (`LingBot-30B`, `MAGI-2-114B`, or custom multi-hundred/thousand-expert DiT-MoE checkpoints) on **1× consumer or workstation GPU (`12–48 GB VRAM`) with limited Host RAM (`30–64 GB`)**, especially on `sm_89` or `sm_120` architectures using native `SDNQ UINT4` or `NVFP4` weights.
 - **Choose `mmgp` (`Wan2GP`)** when you want a one-line drop-in offloader for **general dense Diffusers pipelines** (Flux, Wan, Hunyuan, LTX) without writing a model-specific MoE adapter.
 - **Choose `LightX2V` / `vLLM-Omni` / `SGLang`** when you are serving **multi-GPU datacenter clusters** (e.g., `4×–8×` GPUs with TP/SP/Ulysses) or running **4-step distilled dense models** with full-VRAM residency.

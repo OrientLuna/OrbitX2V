@@ -12,12 +12,12 @@
 
 | 模型与预设 | 负载规模 | 峰值显存 (`NVML`) | 宿主内存 / 运行说明 | 实测速度与画质 |
 | :--- | :--- | :---: | :--- | :--- |
-| **`MiniMini-H3-Ref2VA v1.0`**（`minimini_h3_ref2va_svdq_16g.json`，无手工参数） | `1024×576 × 124f`，20 步（多图参考） | **`15.19 GiB`**（Alloc：`S1 11.73 / S2 11.29 / S3 14.66 GiB`） | 需 `comfy-kitchen>=0.2.42`（`w3a8_int8`）；`0` swap（非驻留阶段直接丢弃模型并清理页缓存，稳过 `20 GiB` cgroup） | **`638.0 s`**（`Stage 1: 22.9s / Stage 2: 585.2s / Stage 3: 29.9s`）；叠加 `--ref-audio` 与 `--stage1-vram-budget-gb 12.0` 耗时 `646.3 s`（S1 Alloc `11.22 GiB`） |
+| **`MiniMini-H3-Ref2VA v1.0`**（`minimini_h3_ref2va_svdq_16g.json`，无手工参数） | `1024×576 × 124f`，20 步（多图参考） | **`15.19 GiB`**（Alloc：`S1 11.73 / S2 11.29 / S3 14.66 GiB`） | 需 `comfy-kitchen>=0.2.42`（`w3a8_int8`）；`0` swap（页缓存门控 + 非驻留丢弃后最低余量提至 **`12.16 GiB`**） | **`633.4–638.0 s`**（`Stage 1: 20.6–22.9s / Stage 2: 577.9–585.2s / Stage 3: 29.6–29.9s`）；叠加 `--ref-audio` 耗时 `646.3 s` |
 | **`MiniMini-H3-FL2VA v1.0`**（SDPA 基线） | `1024×576 × 124f`，20 步 | `15.50 GiB`（`14.99 GiB` alloc） | 非驻留阶段隔离（`0` swap） | `598.3 s`（`17.8 / 550.0 / 30.5 s`） |
 | **`MiniMini-H3-FL2VA v1.0`**（`--step-cache-thresh 0.08`） | `1024×576 × 124f`，20 步（跳过 `7/20`） | `15.50 GiB`（`14.95 GiB` alloc） | 零额外显存增量 | `436.4 s`（S2 `388.0 s`）→ **`1.37×` 端到端 / `1.42×` Stage-2**，`32.34 dB` PSNR |
 | **`MiniMini-H3-FL2VA v1.0`**（`--sage-fp8 --step-cache-thresh 0.08`） | `1024×576 × 124f`，20 步（跳过 `7/20`） | `15.50 GiB`（`14.94 GiB` alloc） | Triton `sm_120` FP8（`0` NaN、`0` 额外显存增长） | **`371.4 s`**（S2 `322.9 s`）→ **`1.61×` 端到端 / `1.70×` Stage-2**，`28.73 dB` PSNR |
 | **`MiniMini-H3-FL2VA v1.0`**（+ `Fast 24L BF16 VAE`） | `1024×576 × 124f` / `1080p` Stage-3 解码 | **`15.18 GiB`**（`-318 MiB`） | BF16 Fast 24L 解码 VAE | `576p` 解码 `35.6 s`（对比 Std FP16 `31.0 s`）；`1080p` 解码 `29.6 s`（`8.32 GiB` alloc） |
-| **`MiniMini-H3-Regen2K v1.0`**（ComfyUI `OrbitX2VLoadH3UNET`，`keep_gpu_blocks=32`） | `1920×1088 × 124f`，Stage-2 `3 步`，`mlp_chunk_size=16384` | **`13.07 GiB`**（采样 `12.17 GiB` alloc） | 进入 `VAEDecode` 前自动释放 streamer；内存边界见下方说明 | **`761.8 s`**（采样 `619.2 s`，Fast 24L 解码 `29.6 s`） |
+| **`MiniMini-H3-Regen2K v1.0`**（ComfyUI `OrbitX2VLoadH3UNET`，`keep_gpu_blocks=32`，`aimdo` `is_dynamic=False`） | `1920×1088 × 124f`，Stage-2 `3 步`，`mlp_chunk_size=16384` | **`12.68 GiB`**（采样 `12.12 GiB` / **`VAEDecode` `5.98 GiB`**） | 进入 `VAEDecode` 前立即释放流式块缓存（CUDA 峰直降 **`-5,254 MiB`**，NVML 降 **`-1,984 MiB`**），解码后仅 `9.6 MiB` | **`743.7 s`**（采样 `672.1 s`，解码 `46.2 s`） |
 | **`sm_120` 单层 Linear 微基准**（`NVFP4` vs `w3a8_int8` vs `BF16`，研发数据） | `(M=4k..32k, K=3072/7168, N=9216/14336)` | — | 纯 GEMM vs 含在线动态量化 | `NVFP4` 纯 GEMM 峰 **`326.86 TFLOPS`**（在线较 `w3a8_int8` **`1.48×–1.72×`**；`(16384,7168,14336)` 存在 `0.95×` cuBLASLt tile 悬崖） |
 | **`LingBot-30B`**（`configs/lingbot_lossless_16g.json`，无损） | `832×480 × 73f`，20 步 | `12.5 GiB` | `17.8 GiB` cgroup 峰值（最低余量 `4.1 GiB`） | `685.5 s` 去噪（相对原版 `100%` 无损） |
 | **`LingBot-30B`**（`configs/lingbot_fastcache_16g.json`，加速） | `832×480 × 73f`，20 步（`sage_fp8`） | `14.6 GiB` | `13.5 GiB` cgroup 峰值 | **`284.3 s`** 去噪（提速 `1.62×`） |
@@ -55,7 +55,19 @@
 #### C. 少步与全量 LoRA 兼容性实测（`lightx2v/Minimax-H3-Turbo-Fusion` `lite_r32` 与 `SVDQuantBypassLinear` 动态分支）
 
 - 在 `48 GB` 参考卡基于 `ref2va_ctrl_w4a8.safetensors` 实测：`310/310` 个 LoRA 键完整挂载，热启 4 步耗时 **`34.90 s`**（相对 20 步提速 `4.35×`，`16.92 GiB`），热启 8 步耗时 **`77.77 s`**（提速 `1.95×`，`17.38 GiB`），人声口型与环境音保真。
-- 对于 `MiniMini-H3-* v1.0` SVDQuant 权重，原生 ComfyUI `load_lora_for_models` 可直接匹配 `210/310` 键（`100` 处包装在 `SVDQuantBypassLinear` `.base.weight` 下的层会漏挂）。`orbit_x2v.dense.loader` 现已合入 `apply_lora_to_svdquant_model()`（及 `clear_svdquant_lora_adapters()` 与随 `.to(device)` 迁移的 `_apply()`），在真实 SVDQuant 权重 + `open_h3_regenerate_2k_ic_lora` 上实测实现零重打包 **`312/312`** 完整命中。
+- 对于 `MiniMini-H3-* v1.0` SVDQuant 权重，原生 ComfyUI `load_lora_for_models` 可直接匹配 `210/310` 键（`100` 处包装在 `SVDQuantBypassLinear` `.base.weight` 下的层会漏挂）。`orbit_x2v.dense.loader` 现已合入 `apply_lora_to_svdquant_model()`（含 LoRA 形状前置快失败校验、`clear_svdquant_lora_adapters()` 与随 `.to(device)` 迁移的 `_apply()`），在真实 SVDQuant 权重 + `open_h3_regenerate_2k_ic_lora` 上实现零重打包 **`312/312`** 完整命中，并在 `SM_121` UMA 上实测 `Turbo-Fusion` 4 步 LoRA **`259/259`** 全中（4 步采样 **`82.0 s`**）。
+
+### 1.3 物理显存上限与 `cgroup v2` 内存硬限矩阵（`8–24 GB` 与异构双卡实测）
+
+在 `48 GB sm_89` 参考平台上通过独立进程物理锁死剩余显存，并叠加 `systemd-run --user --scope -p MemoryMax=... -p MemorySwapMax=0` 内核级内存硬限，全程采用 `orbit_x2v.plugins` 自动解算配置实测：
+
+| 物理硬限（可用显存 / cgroup RAM） | 验证模型与负载（`1024×576×124f`，20 步） | 插件推荐策略 | 实测 CUDA 峰值（Alloc / Reserved） | cgroup 内存峰值 | 状态 / 端到端耗时 |
+| :--- | :--- | :--- | :---: | :---: | :--- |
+| **`8 GB` 显存 / `16 GiB` 内存**（`7.62 GiB` 上限） | `8.75 GiB SVDQ` 全 50 块前向 | `discrete_block_stream`（`keep=15/50`、`chunk=16384`、`parallel=False`） | **`5.025 GiB`** / `5.080 GiB` | `8.43–16.0 GiB`（内核页回收零 OOM） | **PASS**（释放后 `0.0 MiB`） |
+| **`12 GB` 显存 / `20 GiB` 内存**（`11.62 GiB` 上限） | `9.29 GiB SVDQ` 端到端 MP4+音频（`Fast 24L VAE`、`SageFP8`） | `discrete_block_stream`（`keep=37/50`、`chunk=16384`、`step_cache=0.0`） | **`11.436 GiB`** / `11.634 GiB` | `20.0 GiB` | **PASS**（**`184.19 s`**，`24fps` + `32 kHz` 音频） |
+| **`16 GB` 显存 / `20 GiB` 内存**（`15.62 GiB` 上限） | `9.29 GiB SVDQ` 端到端 MP4+音频（`Fast 24L VAE`、`SageFP8 + StepCache`） | `discrete_resident_staged`（`keep=50/50`、`step_cache=0.08`，跳过 `7/20`） | **`14.679 GiB`** / `14.908 GiB` | `20.0 GiB` | **PASS**（**`150.60 s`**，S2 `76.70 s`） |
+| **`24 GB` 显存 / `32 GiB` 内存**（`23.62 GiB` 上限） | `19.53 GiB INT8` 剪枝权重端到端 MP4+音频（`Fast 24L VAE`、`SageFP8`） | `discrete_resident_staged`（`keep=50/50`、`chunk=16384`、**自动门控 `step_cache=0.0`**） | **`23.767 GiB`** / `23.880 GiB` | `25.570 GiB` | **PASS**（**`180.27 s`**，`1.2 GiB` 门控防爆显存） |
+| **异构双卡（`10 GB` + `24 GB`，`32 GiB` 内存）** | `8.75 GiB SVDQ` + `4.85 GiB VideoVAE`（副卡 `cuda:0` + 主卡 `cuda:1`） | `multi_gpu_heterogeneous_stage_split`（`cuda:0` 驻留 VAE，`cuda:1` 跑 DiT）；面对 `19.53 GiB INT8` 自动切 `weighted_pp`（`[0,39)` / `[39,50)`） | 主卡 `7.22–11.51 GiB` / 副卡 `4.85 GiB` | `10.46–20.87 GiB` | **PASS**（释放后双卡均 `0.0 MiB`） |
 
 ---
 
@@ -83,8 +95,9 @@
 
 | 实测项目 | 负载 / 预设 / 模块 | 实测数据 |
 | :--- | :--- | :--- |
-| **`uma_resident` 全组件常驻** | `install_uma_mem_info_patch` + `resident=True`（5 组件跨 `FL2VA` 与 `Ref2VA` 常驻） | `9.29 GiB` FL2VA 冷加载 **`6.842 s → 1.197 s`（`5.716×` 提速）**，峰值 RSS 省 **`12.407 GiB`**；热态 Stage 1 **`230.54 s → 3.98–4.70 s`（`49×` 提速）**，连续推理零重载 |
-| **`LingBot-30B` 全专家零 Swap 常驻** | `configs/uma_spark_moe_zero_swap_cache.json` | `6,144` 个专家零 Swap 全常驻；开启 FastCache 去噪提速 `32.6%` |
+| **`uma_resident` 全组件常驻** | `configs/uma_spark_h3_nvfp4_resident.json` 原样直跑（`resident=True`、`sage_fp8=True`、`step_cache=0.08`、`Fast 24L VAE`）与跨组件复用 | `9.29 GiB` FL2VA 冷加载 **`6.842 s → 1.197 s`（`5.716×` 提速）**，峰值 RSS 省 **`12.407 GiB`**；热态 Stage 1 **`49×`**；预设直跑 **`357.32 s`**（`0` swap、`0` 次缺页）；ComfyUI 默认 `DynamicVRAM`（`NORMAL_VRAM`）下 **`276.95 s`**（`FL2VA` 加速）、`414.29 s`（强制 `keep=32`）、`483.32 s`（`Ref2VA`） |
+| **`LingBot-30B` 全专家零 Swap 常驻** | `configs/uma_spark_moe_zero_swap_cache.json`（`prompts.json[0]`） | `6,144` 个专家零 DMA / 零 Swap 全常驻；`25f` 生成 **`204.19 s`**（跳过 `14/40` pass） |
+| **`Turbo-Fusion` 4 步 LoRA** | `ref2va_ctrl_w4a8` + `Turbo-Fusion 4-step`（`1024×576×124f`） | **`259/259`** LoRA 键完整命中；**4 步采样仅 `82.0 s`**（含编码解码总计 `352.05 s`） |
 | **`576p` FL2VA 加速矩阵**（`124f`，20 步，`seq_len=22,967`） | Baseline SDPA（`520.7 s` E2E / `422.2 s` S2）对比 `StepCache(0.08)`、`SageFP8` 与 **`SageFP8 + StepCache(0.08) + Fast 24L VAE`** | `StepCache(0.08)`：`339.6 s`（`1.533×` E2E / `1.585×` S2，`30.25 dB`）；`SageFP8`：`423.5 s`（`1.229×` / `1.121×`，`27.47 dB`）；**全叠加 + Fast 24L：`283.18 s` 端到端 / `251.63 s` S2（`1.839×` 端到端，`28.01 dB`，`MR=0.953`）** |
 | **无分块 `1080p` Regen2K**（`seq_len=75,946`，3 步，Fast 24L 无分块） | Baseline SDPA 对比热态 **`SageFP8`**（启用 `S_bucket` Triton 自动调优） | Baseline `398.91 s`（精修 `373.21 s`，`20.4 GiB` alloc）→ 热态 `SageFP8`：**`369.83 s`（精修 `339.09 s`，`1.101×`，`30.54 dB`，`21.2 GiB` alloc）**；孤立 Attention **`1.208×–1.231×`** |
 | **无分块原生 `2K`（`2560×1440`）Regen2K**（`seq_len=133,666`，3 步，Fast 24L 无分块） | Baseline SDPA 对比热态 **`SageFP8`**（清晰保留 `居酒屋 / RAMEN / ラーメン` 笔画） | Baseline `1075.99 s`（精修 `1019.51 s`，`26.8 GiB` alloc）→ 热态 `SageFP8`：**`982.05 s`（精修 `925.87 s`，`1.101×`，`30.64 dB`，`28.2 GiB` alloc）**；孤立 Attention `1.201×–1.221×`，`S_bucket` 彻底消除 `59–187 s` 重复编译毛刺 |

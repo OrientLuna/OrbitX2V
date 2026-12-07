@@ -2,25 +2,25 @@
 
 **English** | [简体中文](README_zh.md)
 
-> Video and audio-video diffusion inference engine built for consumer GPUs, desktop workstations, high-memory unified systems, and multi-GPU deployments.
+> Video and audio-video diffusion inference engine built for consumer GPUs, desktop workstations, high-memory unified systems, and homogeneous / heterogeneous multi-GPU deployments.
 
+- **Plugin-Based Hardware Probing & Analytical Pre-Flight Recommender (`orbit-x2v probe`)**: Vendor-agnostic `AcceleratorProbePlugin` (`cuda`, `rocm`, `mps`, `cpu`, plus extensible third-party backends) classifies `single_discrete`, `single_uma`, `multi_homogeneous`, and `multi_heterogeneous` topologies, solves OOM-safe `keep_gpu_blocks`, `mlp_chunk_size`, `pin_memory`, and `StepCache` VRAM headroom analytically, and scans checkpoint directories via `O(header)` structural `ModelFamilyPlugin` / `LoRAMapperPlugin` inspection with **zero filename or SHA256 hardcoding**.
 - **Co-Designed Compression & Zero-Unpack Quantization**: Combines engine co-designed `MiniMini-H3` (`W3A8/W4A8 + SVDQuant`) weights with zero-unpack Triton `UINT4`/`NVFP4` kernels and fused operators—no C++/CUDA build required.
-- **Zero-Swap Streaming & Non-Resident Stage Isolation**: Prefetches cold blocks/experts via 4 KiB pinned rings and cleanly discards unloaded stage weights & file caches between stages, staying zero-swap inside tight `≤20–32 GB` host memory envelopes.
-- **Discrete-GPU & Unified-Memory Dual-Paradigm Runtime**: Automatically adapts between block-streaming offload and full UMA residency (`5.7×` faster cold load, `-12.4 GiB` RSS, `49×` warm Stage-1 speedup, zero model reload across runs).
-- **Throughput Stack & LoRA Compatibility**: Zero-copy `SageFP8` (`S_bucket` autotune eliminating multi-minute recompilation stalls) + CPU-offloaded `StepCache` + `Fast 24L VAE` deliver **`1.61×` E2E (`1.70×` Stage-2)** on `16 GB sm_120` GPUs, **`1.84×` E2E** at `576p` and **`1.10×` E2E / `1.20–1.23×` Attention** on untiled `1080p`/`2K` under `SM_121` UMA, and **`89.64 videos/hr` (`4.36×`)** on dual `48 GB` workstation GPUs; includes **`312/312`** zero-repack runtime LoRA support on `SVDQuantBypassLinear` and proxy-bypass `StageRPCClient` direct RPC.
+- **Zero-Swap Streaming, `aimdo` Coexistence & Non-Resident Stage Isolation**: Prefetches cold blocks/experts via 4 KiB pinned rings and guards page-cache eviction & dynamic VBAR unpatch cleanly across ComfyUI `comfy_aimdo` DynamicVRAM (`-5.25 GiB` `VAEDecode` CUDA peak, **`12.68 GiB`** `1080p` NVML peak on `16 GB` GPUs) and strict `16–20 GiB` cgroup host memory envelopes.
+- **Multi-GPU & Unified-Memory Throughput Stack + Full LoRA Support**: Zero-copy `SageFP8` (`S_bucket` autotune) + `StepCache` + `Fast 24L VAE` deliver **`1.61×` E2E (`1.70×` Stage-2)** on `16 GB sm_120`, **`1.84×` E2E** at `576p` (`357.32 s` preset / **`276.95 s`** ComfyUI DynamicVRAM) and untiled `1080p`/`2K` under `128 GB` `SM_121` UMA, **`89.64 videos/hr` (`4.36×`)** on dual `48 GB` workstation GPUs, thread-safe secondary-GPU `cuda:1..N` context binding for Stage-Split / Weighted-PP heterogeneous clusters, and **`312/312`** zero-repack runtime LoRA support on `SVDQuantBypassLinear` (including `82.0 s` 4-step `Turbo-Fusion` sampling).
 
 ---
 
 ## Supported Models
 
-OrbitX2V supports compatible upstream checkpoints, same-architecture community fine-tunes / merged LoRAs, and engine co-designed derivative checkpoints:
+OrbitX2V inspects tensor structure and metadata dynamically (`ModelFamilyPlugin`), supporting official upstream checkpoints, arbitrarily renamed community fine-tunes / LoRAs, and engine co-designed derivative checkpoints:
 
 | Architecture Family | Representative Checkpoints & Compatibility | Supported Tasks | Entry Point |
 | :--- | :--- | :--- | :--- |
-| **`MiniMax-H3` Family** *(Dense Audio-Video)* | **Co-designed derivatives** (HF + ModelScope): **`MiniMini-H3-FL2VA`** ([HF](https://huggingface.co/OrientLuna/MiniMini-H3-FL2VA) / [MS](https://modelscope.cn/models/OrientLuna/MiniMini-H3-FL2VA)), **`MiniMini-H3-Ref2VA`** ([HF](https://huggingface.co/OrientLuna/MiniMini-H3-Ref2VA) / [MS](https://modelscope.cn/models/OrientLuna/MiniMini-H3-Ref2VA)), **`MiniMini-H3-Regen2K`** ([HF](https://huggingface.co/OrientLuna/MiniMini-H3-Regen2K) / [MS](https://modelscope.cn/models/OrientLuna/MiniMini-H3-Regen2K))<br>**Compatible upstream & same-arch weights**: official `MiniMax-H3` (`FL2VA` / `Ref2VA` INT8), `Open-H3-Regenerate-2K`, and same-architecture community fine-tunes | T2V / I2V / First-Last-Frame, Multi-Image & Audio Reference, 1080p/2K Stage-2 Refinement (+ 32 kHz stereo audio) | `orbit-x2v dense` · [`ComfyUI-OrbitX2V`](https://github.com/OrientLuna/ComfyUI-OrbitX2V) (`OrbitX2VLoadH3UNET`) |
+| **`MiniMax-H3` Family** *(Dense Audio-Video)* | **Co-designed derivatives** (HF + ModelScope): **`MiniMini-H3-FL2VA`** ([HF](https://huggingface.co/OrientLuna/MiniMini-H3-FL2VA) / [MS](https://modelscope.cn/models/OrientLuna/MiniMini-H3-FL2VA)), **`MiniMini-H3-Ref2VA`** ([HF](https://huggingface.co/OrientLuna/MiniMini-H3-Ref2VA) / [MS](https://modelscope.cn/models/OrientLuna/MiniMini-H3-Ref2VA)), **`MiniMini-H3-Regen2K`** ([HF](https://huggingface.co/OrientLuna/MiniMini-H3-Regen2K) / [MS](https://modelscope.cn/models/OrientLuna/MiniMini-H3-Regen2K))<br>**Compatible upstream & same-arch weights**: official `MiniMax-H3` (`FL2VA` / `Ref2VA` INT8), `Open-H3-Regenerate-2K`, `Turbo-Fusion` 4-step LoRAs, and same-architecture fine-tunes | T2V / I2V / First-Last-Frame, Multi-Image & Audio Reference, 1080p/2K Stage-2 Refinement (+ 32 kHz stereo audio) | `orbit-x2v dense` · [`ComfyUI-OrbitX2V`](https://github.com/OrientLuna/ComfyUI-OrbitX2V) (`OrbitX2VLoadH3UNET`) |
 | **`LingBot-Video-MoE` Family** *(Sparse Video MoE)* | `WaveCut/LingBot-Video-MoE-30B-A3B-SDNQ-uint4-static` and same-architecture MoE fine-tunes / merged LoRAs | Text-to-Video & continuous multi-shot generation (`832×480`, up to `219f`) | `orbit-x2v run` · [`ComfyUI-OrbitX2V`](https://github.com/OrientLuna/ComfyUI-OrbitX2V) (`OrbitX2VLingBotLoader`) |
 | **`MAGI-2` Family** *(Audio-Video MoE)* | `MAGI-2-preview` (`NVFP4`) and same-architecture audio-video MoE checkpoints | Single-GPU and dual-GPU `540p` synchronized audio-video generation (`125f`) | `Magi2MoEAdapter`, `orbit-x2v magi2-plan` · [`ComfyUI-OrbitX2V`](https://github.com/OrientLuna/ComfyUI-OrbitX2V) (`OrbitX2VMagi2Planner`) |
-| **`Wan2.2` Family** *(Dual-Expert MoE, Experimental)* | Dual High/Low-Noise Expert checkpoints (`configs/wan22_a14b_*.json`) | Timestep-boundary single-expert GPU switching | Python API (`orbit_x2v.adapters.Wan22DualExpertAdapter`) |
+| **`Wan2.2` / `GenericDiT`** *(Experimental & Third-Party)* | Dual High/Low-Noise Expert checkpoints (`configs/wan22_a14b_*.json`) & fallback `GenericDiTFamilyPlugin` / `GenericNativeLoRAMapper` | Timestep-boundary single-expert switching & structural hardware/VRAM fit probing | Python API (`Wan22DualExpertAdapter`) & `orbit-x2v probe` |
 
 ---
 
@@ -28,12 +28,12 @@ OrbitX2V supports compatible upstream checkpoints, same-architecture community f
 
 | Hardware Class | Recommended Models & Measured Performance Highlights |
 | :--- | :--- |
-| **Consumer Discrete GPUs (`8–16 GB` VRAM + `≥32 GB` RAM)** | **Co-designed `MiniMini-H3` (`FL2VA` / `Ref2VA` / `Regen2K`)** (`1024×576` A+V at `11.5–15.5 GiB` peak VRAM, **`1.61×` E2E / `1.70×` Stage-2** with `SageFP8 + StepCache(0.08)` at `28.73 dB` PSNR; `1080p` Stage-2 `keep=32` at `~13.1 GiB` NVML; scales to `8–12 GB`) and **`LingBot-Video-MoE`** (`480p` single & 3-shot) |
-| **Workstation Single / Multi-GPU (`24–48 GB+` VRAM)** | **Official `MiniMax-H3`**, full-resident **`MiniMini-H3`** (`1080p/2K` & `80.1 s/video` single-GPU / **`89.64 videos/hr` `4.36×` dual-GPU `DP=2`**), and **`LingBot-Video-MoE`** (`48 GB` setups also run **`MAGI-2`** `540p` at `23–30 s/step`) |
-| **Unified-Memory Systems (`128 GB+` Shared Memory)** | Zero-reload full-resident **`MiniMax-H3` / `MiniMini-H3`** (`49×` warm Stage-1 speedup; **`1.84×` `576p` E2E** with `SageFP8 + StepCache + Fast 24L VAE`; untiled `1080p` & native `2K` Regen2K **`1.10×` E2E / `1.20–1.23×` Attention** at `30.5–30.6 dB` PSNR) and zero-swap **`LingBot-Video-MoE`** |
-| **Heterogeneous Multi-Machine / Cluster Setups** | Large-memory hub hosting persistent encoders & VAEs (`StageRPCServer`, proxy-bypass `StageRPCClient` direct RPC) paired with discrete GPU compute workers (`orbit-x2v topology`) |
+| **Consumer Discrete GPUs (`8–16 GB` VRAM + `16–32 GB` RAM)** | **Co-designed `MiniMini-H3` (`FL2VA` / `Ref2VA` / `Regen2K`)** (`12 GB / 20 GiB` cgroup verified `1024×576` E2E MP4 in `184.19 s` at `11.44 GiB` CUDA; `16 GB / 20 GiB` cgroup **`150.60 s`** E2E with `SageFP8 + StepCache`; `1080p` Stage-2 `keep=32` under `aimdo` at **`12.68 GiB`** NVML; scales down to `8 GB VRAM / 16 GiB RAM`) and **`LingBot-Video-MoE`** (`480p` single & 3-shot) |
+| **Workstation Single / Multi-GPU (`24–48 GB+` VRAM)** | **Official `MiniMax-H3`** (`19.5 GiB` `INT8` verified on `24 GB / 32 GiB` in `180.27 s` with auto StepCache headroom gate), full-resident **`MiniMini-H3`** (`1080p/2K`, `80.1 s/video` single-GPU, **`89.64 videos/hr` `4.36×`** dual-GPU `DP=2`), **`LingBot-Video-MoE`**, and **`MAGI-2`** (`48 GB`, `23–30 s/step`) |
+| **Unified-Memory Systems (`128 GB+` Shared Memory)** | Zero-reload full-resident **`MiniMax-H3` / `MiniMini-H3`** (`49×` warm Stage-1 speedup; `configs/uma_spark_h3_nvfp4_resident.json` `357.32 s` zero-swap, ComfyUI DynamicVRAM **`276.95 s`** FL2VA; untiled `1080p` & native `2K` Regen2K **`1.10×` E2E / `1.20–1.23×` Attn**) and zero-swap **`LingBot-Video-MoE`** (`204.19 s`, `6,144/6,144` experts resident) |
+| **Heterogeneous Multi-GPU & Multi-Machine Clusters** | Asymmetric VRAM/compute GPUs automatically choose **Stage-Split** (auxiliary card holds encoder/VAE, primary `cuda:1..N` executes DiT with isolated CUDA device context) or capacity/compute **Weighted Pipeline Parallel**, paired with proxy-bypass `StageRPCServer` / `StageRPCClient` across LAN |
 
-For exact measurements, per-GPU VRAM/RAM budgets, and scheduling internals, see [`docs/HARDWARE_MATRIX.md`](docs/HARDWARE_MATRIX.md) and [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+For exact measurements, per-GPU VRAM/RAM budgets, and plugin internals, see [`docs/HARDWARE_MATRIX.md`](docs/HARDWARE_MATRIX.md) and [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
 ---
 
@@ -45,8 +45,12 @@ pip install -e ".[dense]"
 # Or with full LingBot Triton stack:
 # pip install -e ".[lingbot]"
 
-# 1. Inspect detected hardware, runtime policy, and built-in presets
-orbit-x2v info
+# 1. Probe hardware plugins, topology (single/homogeneous/heterogeneous/UMA), and OOM-safe recommendations
+orbit-x2v probe --human
+# Scan a directory of arbitrarily named .safetensors weights & inspect structural family/plan per file:
+orbit-x2v probe --scan-dir /path/to/models/minimax-h3 --human
+# Run full CPU unit self-tests (preserving existing PYTHONPATH overlays):
+orbit-x2v probe --backend cpu --run-tests --human
 
 # 2. Run Dense MiniMini-H3 / MiniMax-H3 checkpoints (FL2VA / Ref2VA; add --resident --sage-fp8 --step-cache-thresh 0.08 on >=32G GPUs)
 orbit-x2v dense \
@@ -63,9 +67,10 @@ orbit-x2v dense \
 # 3. Run LingBot-Video-MoE
 orbit-x2v run --preset configs/lingbot_fastcache_16g.json --prompt-file prompt.json --output outputs/lingbot_out.mp4
 
-# 4. CPU capacity & multi-GPU topology planners
+# 4. Legacy info / CPU capacity & cluster topology planners
+orbit-x2v info
 orbit-x2v magi2-plan --paradigm single --vram-budget-gb 44 --activation-reserve-gb 12.0
-orbit-x2v topology --profile dgx_spark_unified --workload h3_576p
+orbit-x2v topology --profile unified_128g_uma --workload h3_576p
 ```
 
 For ComfyUI drag-and-drop workflows (`MiniMini-H3 FL2VA / Ref2VA / Regen2K` and `LingBot-30B`), install [`OrientLuna/ComfyUI-OrbitX2V`](https://github.com/OrientLuna/ComfyUI-OrbitX2V).
@@ -88,8 +93,8 @@ See [`docs/DEMO_ARCHIVE.md`](docs/DEMO_ARCHIVE.md) for the complete asset catalo
 
 ## Technical Documentation & License
 
-- [`docs/HARDWARE_MATRIX.md`](docs/HARDWARE_MATRIX.md) — Complete hardware compatibility & measured benchmark matrix
-- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Package layout, execution paradigms, and system design
+- [`docs/HARDWARE_MATRIX.md`](docs/HARDWARE_MATRIX.md) — Complete hardware compatibility & measured benchmark matrix (including physical-cap `8–24 GB` & heterogeneous dual-GPU runs)
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Package layout, plugin architecture, execution paradigms, and multi-GPU safety
 - [`docs/FRAMEWORK_COMPARISON.md`](docs/FRAMEWORK_COMPARISON.md) — Controlled engine comparison methodology and metrics
 - [`docs/RELEASE_NOTES_v0.4.0.md`](docs/RELEASE_NOTES_v0.4.0.md) & [`CHANGELOG.md`](CHANGELOG.md) — Release history & engineering highlights
 - [`docs/DEMO_ARCHIVE.md`](docs/DEMO_ARCHIVE.md) · [`benchmarks/v0.3.0_baselines.json`](benchmarks/v0.3.0_baselines.json)

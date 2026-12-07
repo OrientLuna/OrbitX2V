@@ -2,7 +2,7 @@
 
 [English](DEMO_ARCHIVE.md) | **简体中文**
 
-本归档中的全部对比视频（`assets/demos/`）与关键帧预览图（`assets/grids/`）均在消费级显卡（`RTX 5060 Ti 16GB`、RTX 4090 `<16G` 预算）与工作站（`RTX 4090 48GB`）实机生成并经逐帧与音频人工检查。
+本归档中的全部对比视频（`assets/demos/`）与关键帧预览图（`assets/grids/`）均在消费级显卡（物理 `16 GB` 显存独显、`<16G` 预算模拟）与工作站（`48 GB` 显存显卡）实机生成并经逐帧与音频人工检查。
 
 ---
 
@@ -20,12 +20,12 @@
 
 | 文件 | 分辨率 / 帧率 | 帧数 / 时长 | 体积 | 实测配置与看点 |
 | :--- | :---: | :---: | :---: | :--- |
-| [`lingbot_5060ti_16g_3shot_lighthouse.mp4`](../assets/demos/lingbot_5060ti_16g_3shot_lighthouse.mp4) | `832×480 @ 24fps` | `219f` / `9.125s` | `2.59 MiB` | 物理 `RTX 5060 Ti 16GB` 连续 3 镜头（熄灯 → 菲涅尔点亮 → 扫描海面）；`14,038 MiB` NVML，均摊 `553.98 s`/镜头 |
+| [`lingbot_5060ti_16g_3shot_lighthouse.mp4`](../assets/demos/lingbot_5060ti_16g_3shot_lighthouse.mp4) | `832×480 @ 24fps` | `219f` / `9.125s` | `2.59 MiB` | 物理 `16 GB` 独显连续 3 镜头（熄灯 → 菲涅尔点亮 → 扫描海面）；`14,038 MiB` NVML，均摊 `553.98 s`/镜头 |
 | [`arctic_73f_3way_vs_orig.mp4`](../assets/demos/arctic_73f_3way_vs_orig.mp4) | `1664×540 @ 24fps` | `73f` / `3.04s` | `1.23 MiB` | 全显存原版 vs `16G` 无损 vs `StepCache 16G` 三路对比 |
 | [`lanterns_73f_vs_orig.mp4`](../assets/demos/lanterns_73f_vs_orig.mp4) | `1664×540 @ 24fps` | `73f` / `3.04s` | `3.02 MiB` | 高动态花灯密集运动对比 |
 | [`arctic_25f_12g_vs_orig.mp4`](../assets/demos/arctic_25f_12g_vs_orig.mp4) | `1664×540 @ 24fps` | `25f` / `1.04s` | `0.58 MiB` | `<12 GiB` 消费级显存预算对比（`10,230 MiB` NVML，`SSIM 0.9682`） |
 
-### C. `MAGI-2-preview-114B NVFP4`（`896×512 @ 12.5fps` 音画一体，`RTX 4090 48GB`）
+### C. `MAGI-2-preview-114B NVFP4`（`896×512 @ 12.5fps` 音画一体，`48 GB` 工作站显卡）
 
 | 文件 | 分辨率 / 帧率 | 帧数与音频 | 体积 | 实测配置与看点 |
 | :--- | :---: | :---: | :---: | :--- |
