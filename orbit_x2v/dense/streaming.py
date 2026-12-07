@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import ctypes
+from contextlib import nullcontext
 import ctypes.util
 import dataclasses
 import mmap
@@ -17,6 +19,19 @@ import torch
 
 def _align_up(n: int, align: int) -> int:
     return (n + align - 1) // align * align
+
+
+def _cuda_device_ctx(dev: torch.device | None):
+    """Switch active thread-local CUDA device when running on a non-current GPU (e.g. cuda:1)."""
+    if (
+        dev is not None
+        and dev.type == "cuda"
+        and dev.index is not None
+        and torch.cuda.is_available()
+        and torch.cuda.current_device() != dev.index
+    ):
+        return torch.cuda.device(dev)
+    return nullcontext()
 
 
 class SequenceChunkedMLP(torch.nn.Module):
@@ -34,17 +49,18 @@ class SequenceChunkedMLP(torch.nn.Module):
             return getattr(self.mlp, name)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        n = x.shape[0]
-        if self.chunk_size <= 0 or n <= self.chunk_size:
-            return self.mlp(x)
-        first = self.mlp(x[: self.chunk_size])
-        out = torch.empty((n, first.shape[-1]), dtype=first.dtype, device=first.device)
-        out[: first.shape[0]].copy_(first)
-        del first
-        for s in range(self.chunk_size, n, self.chunk_size):
-            e = min(s + self.chunk_size, n)
-            out[s:e].copy_(self.mlp(x[s:e]))
-        return out
+        with _cuda_device_ctx(x.device):
+            n = x.shape[0]
+            if self.chunk_size <= 0 or n <= self.chunk_size:
+                return self.mlp(x)
+            first = self.mlp(x[: self.chunk_size])
+            out = torch.empty((n, first.shape[-1]), dtype=first.dtype, device=first.device)
+            out[: first.shape[0]].copy_(first)
+            del first
+            for s in range(self.chunk_size, n, self.chunk_size):
+                e = min(s + self.chunk_size, n)
+                out[s:e].copy_(self.mlp(x[s:e]))
+            return out
 
 
 def install_sequence_chunked_mlp(model_patcher: Any, chunk_size: int = 16384) -> int:
@@ -334,13 +350,14 @@ class FixedSlotBlockStreamer:
                 self.slot_bindings[i] = per_slot
 
         if self.is_cuda:
-            self.copy_stream = torch.cuda.Stream(device=self.device)
-            self.ev_h2d_done = [torch.cuda.Event(), torch.cuda.Event()]
-            self.ev_compute_done = [torch.cuda.Event(), torch.cuda.Event()]
-            # Mark slots initially idle on compute stream
-            cur = torch.cuda.current_stream(self.device)
-            for ev in self.ev_compute_done:
-                ev.record(cur)
+            with torch.cuda.device(self.device):
+                self.copy_stream = torch.cuda.Stream(device=self.device)
+                self.ev_h2d_done = [torch.cuda.Event(), torch.cuda.Event()]
+                self.ev_compute_done = [torch.cuda.Event(), torch.cuda.Event()]
+                # Mark slots initially idle on compute stream
+                cur = torch.cuda.current_stream(self.device)
+                for ev in self.ev_compute_done:
+                    ev.record(cur)
         else:
             self.copy_stream = None
             self.ev_h2d_done = []
@@ -445,38 +462,40 @@ class FixedSlotBlockStreamer:
 
     def step_blocks(self, run_fn) -> None:
         """Execute run_fn(block_idx, block) over all blocks with 2-slot double-buffered prefetch."""
-        compute_stream = torch.cuda.current_stream(self.device) if self.is_cuda else None
-        if self.keep < self.n_blocks:
-            self._fill_slot(self.keep, self.keep % 2)
-        for i, block in enumerate(self.dm.blocks):
-            if i >= self.keep:
-                slot = i % 2
-                if self.is_cuda and compute_stream is not None:
-                    compute_stream.wait_event(self.ev_h2d_done[slot])
-                if i + 1 < self.n_blocks:
-                    self._fill_slot(i + 1, (i + 1) % 2)
-                self._bind_slot(i, slot)
-                run_fn(i, block)
-                if self.is_cuda and compute_stream is not None:
-                    self.ev_compute_done[slot].record(compute_stream)
-            else:
-                run_fn(i, block)
-        if self.is_cuda and self.keep < self.n_blocks and compute_stream is not None:
-            compute_stream.wait_stream(self.copy_stream)
-            compute_stream.synchronize()
+        with _cuda_device_ctx(self.device if self.is_cuda else None):
+            compute_stream = torch.cuda.current_stream(self.device) if self.is_cuda else None
+            if self.keep < self.n_blocks:
+                self._fill_slot(self.keep, self.keep % 2)
+            for i, block in enumerate(self.dm.blocks):
+                if i >= self.keep:
+                    slot = i % 2
+                    if self.is_cuda and compute_stream is not None:
+                        compute_stream.wait_event(self.ev_h2d_done[slot])
+                    if i + 1 < self.n_blocks:
+                        self._fill_slot(i + 1, (i + 1) % 2)
+                    self._bind_slot(i, slot)
+                    run_fn(i, block)
+                    if self.is_cuda and compute_stream is not None:
+                        self.ev_compute_done[slot].record(compute_stream)
+                else:
+                    run_fn(i, block)
+            if self.is_cuda and self.keep < self.n_blocks and compute_stream is not None:
+                compute_stream.wait_stream(self.copy_stream)
+                compute_stream.synchronize()
 
     def _run_blocks_streamed(self, h, t_emb, mod_segments, layout, transformer_options):
         import comfy.ldm.minimax.model as mm_model
 
-        rope_freqs = mm_model.rope_rotation_table(self.dm.rope_freqs(layout.position_ids, h.device), h.dtype)
+        with _cuda_device_ctx(self.device if self.is_cuda else None):
+            rope_freqs = mm_model.rope_rotation_table(self.dm.rope_freqs(layout.position_ids, h.device), h.dtype)
 
-        def run_one(i: int, block: torch.nn.Module) -> None:
-            nonlocal h
-            transformer_options["block_index"] = i
-            h = block(h, t_emb, mod_segments, rope_freqs, transformer_options=transformer_options)
+            def run_one(i: int, block: torch.nn.Module) -> None:
+                nonlocal h
+                transformer_options["block_index"] = i
+                h = block(h, t_emb, mod_segments, rope_freqs, transformer_options=transformer_options)
 
-        self.step_blocks(run_one)
-        return h
+            self.step_blocks(run_one)
+            return h
 
     def close(self) -> None:
         if getattr(self, "_orig_run_blocks", None) is not None and getattr(self, "dm", None) is not None:
@@ -484,7 +503,8 @@ class FixedSlotBlockStreamer:
             self._orig_run_blocks = None
         if getattr(self, "is_cuda", False) and self.keep < getattr(self, "n_blocks", 0):
             try:
-                torch.cuda.current_stream(self.device).synchronize()
+                with _cuda_device_ctx(self.device):
+                    torch.cuda.current_stream(self.device).synchronize()
             except Exception:
                 pass
         self.restore_host_refs()

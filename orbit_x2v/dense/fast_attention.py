@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import types
 from typing import Any
 
@@ -77,26 +78,32 @@ def install_dense_sage_fp8(model_patcher: Any, *, min_seq_len: int = 512) -> Den
                     if patches_replace.get("attn1"):
                         return orig_fn(x, rope_freqs=rope_freqs, transformer_options=transformer_options)
 
-                h = int(self_attn.heads)
-                d = int(self_attn.head_dim)
-                qkv = self_attn.qkv_proj(x)
-                q, k, v = qkv.split(h * d, dim=-1)
-                v_bshd = v.view(1, s, h, d)
-                if rope_freqs is not None:
-                    q_bshd = q.view(1, s, h, d)
-                    k_bshd = k.view(1, s, h, d)
-                    qw = comfy.model_management.cast_to(self_attn.q_norm.weight, device=x.device)
-                    kw = comfy.model_management.cast_to(self_attn.k_norm.weight, device=x.device)
-                    rot = int(rope_freqs.shape[-3]) * 2
-                    comfy.quant_ops.ck.rms_rope_split_half_(
-                        q_bshd, k_bshd, rope_freqs, qw, kw, epsilon=self_attn.q_norm.eps, rot_dim=rot
-                    )
-                else:
-                    q_bshd = self_attn.q_norm(q.view(1, s, h, d))
-                    k_bshd = self_attn.k_norm(k.view(1, s, h, d))
+                dev_ctx = (
+                    torch.cuda.device(x.device)
+                    if (x.is_cuda and x.device.index is not None and torch.cuda.current_device() != x.device.index)
+                    else nullcontext()
+                )
+                with dev_ctx:
+                    h = int(self_attn.heads)
+                    d = int(self_attn.head_dim)
+                    qkv = self_attn.qkv_proj(x)
+                    q, k, v = qkv.split(h * d, dim=-1)
+                    v_bshd = v.view(1, s, h, d)
+                    if rope_freqs is not None:
+                        q_bshd = q.view(1, s, h, d)
+                        k_bshd = k.view(1, s, h, d)
+                        qw = comfy.model_management.cast_to(self_attn.q_norm.weight, device=x.device)
+                        kw = comfy.model_management.cast_to(self_attn.k_norm.weight, device=x.device)
+                        rot = int(rope_freqs.shape[-3]) * 2
+                        comfy.quant_ops.ck.rms_rope_split_half_(
+                            q_bshd, k_bshd, rope_freqs, qw, kw, epsilon=self_attn.q_norm.eps, rot_dim=rot
+                        )
+                    else:
+                        q_bshd = self_attn.q_norm(q.view(1, s, h, d))
+                        k_bshd = self_attn.k_norm(k.view(1, s, h, d))
 
-                out_bshd = triton_sage_fp8_full_attn(q_bshd, k_bshd, v_bshd)
-                return self_attn.out_proj(out_bshd.view(s, h * d))
+                    out_bshd = triton_sage_fp8_full_attn(q_bshd, k_bshd, v_bshd)
+                    return self_attn.out_proj(out_bshd.view(s, h * d))
 
             return types.MethodType(_sage_forward, mod)
 

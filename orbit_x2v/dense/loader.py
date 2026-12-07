@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import importlib.metadata
 import json
 import logging
@@ -214,31 +215,37 @@ class SVDQuantBypassLinear(torch.nn.Module):
         return n
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        out = self.base(x)
-        x_2d = x.reshape(-1, x.shape[-1])
-        out_2d = out.reshape(-1, out.shape[-1])
-        if self.lora_A is not None and self.lora_B is not None:
-            a = (
-                self.lora_A
-                if (self.lora_A.device == x.device and self.lora_A.dtype == x.dtype)
-                else self.lora_A.to(device=x.device, dtype=x.dtype)
-            )
-            b = (
-                self.lora_B
-                if (self.lora_B.device == x.device and self.lora_B.dtype == x.dtype)
-                else self.lora_B.to(device=x.device, dtype=x.dtype)
-            )
-            out_2d.addmm_(x_2d @ a.t(), b.t(), alpha=self.scale)
-        for down_raw, up_raw, eff_scale, slc in self._lora_adapters:
-            a = down_raw if (down_raw.device == x.device and down_raw.dtype == x.dtype) else down_raw.to(device=x.device, dtype=x.dtype)
-            b = up_raw if (up_raw.device == x.device and up_raw.dtype == x.dtype) else up_raw.to(device=x.device, dtype=x.dtype)
-            h = x_2d @ a.t()
-            if slc is None:
-                out_2d.addmm_(h, b.t(), alpha=eff_scale)
-            else:
-                start, length = slc
-                out_2d[:, start : start + length].addmm_(h, b.t(), alpha=eff_scale)
-        return out_2d.view_as(out) if out_2d.data_ptr() != out.data_ptr() else out
+        dev_ctx = (
+            torch.cuda.device(x.device)
+            if (x.is_cuda and x.device.index is not None and torch.cuda.current_device() != x.device.index)
+            else nullcontext()
+        )
+        with dev_ctx:
+            out = self.base(x)
+            x_2d = x.reshape(-1, x.shape[-1])
+            out_2d = out.reshape(-1, out.shape[-1])
+            if self.lora_A is not None and self.lora_B is not None:
+                a = (
+                    self.lora_A
+                    if (self.lora_A.device == x.device and self.lora_A.dtype == x.dtype)
+                    else self.lora_A.to(device=x.device, dtype=x.dtype)
+                )
+                b = (
+                    self.lora_B
+                    if (self.lora_B.device == x.device and self.lora_B.dtype == x.dtype)
+                    else self.lora_B.to(device=x.device, dtype=x.dtype)
+                )
+                out_2d.addmm_(x_2d @ a.t(), b.t(), alpha=self.scale)
+            for down_raw, up_raw, eff_scale, slc in self._lora_adapters:
+                a = down_raw if (down_raw.device == x.device and down_raw.dtype == x.dtype) else down_raw.to(device=x.device, dtype=x.dtype)
+                b = up_raw if (up_raw.device == x.device and up_raw.dtype == x.dtype) else up_raw.to(device=x.device, dtype=x.dtype)
+                h = x_2d @ a.t()
+                if slc is None:
+                    out_2d.addmm_(h, b.t(), alpha=eff_scale)
+                else:
+                    start, length = slc
+                    out_2d[:, start : start + length].addmm_(h, b.t(), alpha=eff_scale)
+            return out_2d.view_as(out) if out_2d.data_ptr() != out.data_ptr() else out
 
 
 def _should_drop_page_cache(file_path: str | Path) -> bool:

@@ -32,11 +32,12 @@ class SharedWeightInferencePool:
         cap = capacity_spec.max_concurrent_workers if capacity_spec is not None else int(max_workers)
         self.max_workers = max(1, min(int(max_workers), int(cap)))
 
-        self._streams: list[Any] = (
-            [torch.cuda.Stream(device=self.device) for _ in range(self.max_workers)]
-            if self.is_cuda
-            else [None] * self.max_workers
-        )
+        self._streams: list[Any]
+        if self.is_cuda:
+            with torch.cuda.device(self.device):
+                self._streams = [torch.cuda.Stream(device=self.device) for _ in range(self.max_workers)]
+        else:
+            self._streams = [None] * self.max_workers
         self._slot_q: queue.Queue[int] = queue.Queue()
         for idx in range(self.max_workers):
             self._slot_q.put(idx)
@@ -70,11 +71,12 @@ class SharedWeightInferencePool:
             try:
                 stream = self._streams[slot]
                 if self.is_cuda and stream is not None:
-                    with torch.cuda.stream(stream):
-                        with torch.inference_mode():
-                            res = fn(self.model, *args, **kwargs)
-                    stream.synchronize()
-                    alloc = torch.cuda.max_memory_allocated(self.device)
+                    with torch.cuda.device(self.device):
+                        with torch.cuda.stream(stream):
+                            with torch.inference_mode():
+                                res = fn(self.model, *args, **kwargs)
+                        stream.synchronize()
+                        alloc = torch.cuda.max_memory_allocated(self.device)
                 else:
                     with torch.inference_mode():
                         res = fn(self.model, *args, **kwargs)

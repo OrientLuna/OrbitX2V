@@ -255,6 +255,34 @@ def test_ref2va_presets_and_keep_blocks_policy() -> None:
         assert data["mlp_chunk_size"] is None
 
 
+def test_cuda_device_context_guard_switches_on_secondary_gpu(monkeypatch) -> None:
+    import contextlib
+    from orbit_x2v.dense.streaming import _cuda_device_ctx
+
+    entered: list[int] = []
+
+    @contextlib.contextmanager
+    def _fake_dev_ctx(dev):
+        entered.append(dev.index)
+        yield
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "device", _fake_dev_ctx)
+
+    # Matching GPU or CPU stays a no-op
+    with _cuda_device_ctx(torch.device("cpu")):
+        pass
+    with _cuda_device_ctx(torch.device("cuda:0")):
+        pass
+    assert entered == []
+
+    # Secondary GPU activates torch.cuda.device(cuda:1)
+    with _cuda_device_ctx(torch.device("cuda:1")):
+        pass
+    assert entered == [1]
+
+
 if __name__ == "__main__":
     test_sequence_chunked_mlp_exact_cpu()
     test_mmap_host_pinned_region_cpu_slicing()
