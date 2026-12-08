@@ -5,7 +5,7 @@
 > 面向消费级显卡、桌面工作站、大容量统一内存设备以及同构/异构多卡部署的视频与音视频扩散推理引擎。
 
 - **插件化硬件探测与解析公式推荐引擎（`orbit-x2v probe`）**：通过跨生态 `AcceleratorProbePlugin`（内置 `cuda`、`rocm`、`mps`、`cpu` 探针及 `DeviceRuntime`/`HostMemoryManager`/`KernelDispatcher`/`CommBackend` 标准组件）自动识别 `single_discrete`、`single_uma`、`multi_homogeneous` 与 `multi_heterogeneous` 拓扑，UMA 按实时有效可用内存与 `cgroup v2` 余量共同钳制；配合 `O(Header)` `ModelFamilyPlugin` / `LoRAMapperPlugin` 实现**权重文件名零硬编码、零 SHA256 绑定**（注：ROCm/MPS/CPU 当前支持探测与规划，全量非 CUDA 推理内核计划于 `v0.5.0` 完成）。
-- **联合压缩、社区 H3 衍生兼容与机械硬盘保护**：覆盖引擎联合定制 `MiniMini-H3`（`W3A8/W4A8 + SVDQuant`）及零解包 Triton `UINT4`/`NVFP4` 算子，新增对社区衍生生态（`MiniMax-H3-Image`、`P-H3`、`H3-VAE-MT`、`Qwen3.5-9B TE-PK`、`INT8 ConvRot`、`16G-HiFi`、`Sulphur`）的结构探测与加载守卫；并新增 `detect_storage_kind()` 在机械硬盘（rotational）环境下自动降为顺序加载防止磁头抖动。
+- **联合压缩、社区 H3 衍生兼容与机械硬盘保护**：覆盖引擎联合定制 `MiniMini-H3`（`W3A8/W4A8 + SVDQuant`）及零解包 Triton `UINT4`/`NVFP4` 算子，新增对社区衍生生态（`MiniMax-H3-Image`、`P-H3`、`INT8 ConvRot`、`16G-HiFi`、`Sulphur`）的结构探测与加载守卫以及 `H3-VAE-MT`（`--video-vae-path`）与 `Qwen3.5-9B TE-PK`（`--clip-path` / `--te-profile`）显式路径覆盖与规划档案；并新增 `detect_storage_kind()` 在机械硬盘（rotational）环境下自动降为顺序加载防止磁头抖动。
 - **零 Swap 流式卸载、`aimdo` 共存与严格三阶段隔离**：支持 `DenseStepCache` 与 `FixedSlotBlockStreamer` 叠加加速；`orbit-x2v run` 在紧内存（`20–32 GiB`）下严格三阶段释放（Stage-1 后立即销毁 `text_encoder` 并清 OS 页缓存，Stage-3 按需加载 VAE）；`MiniMaxH3Runner.close()` 直接丢弃自持模型避免 UMA 上约 60s 的回拷开销。
 - **全场景多卡协同与完整 LoRA 兼容**：零拷贝 `SageFP8`（`S_bucket` 分桶调优）+ `StepCache` + `Fast 24L VAE` 在 `16 GB sm_120` 达成 **`1.61×` 端到端（Stage-2 `1.70×`）**、在 `128 GB SM_121` 统一内存实现 `576p` **`1.84×`**（预设直跑 `357.32 s` / ComfyUI DynamicVRAM **`276.95 s`**）与无分块 `1080p`/`2K` **`1.10×`**、双 `48 GB` 达 **`89.64 videos/hr`（`4.36×`）**；支持非零号 GPU（`cuda:1..N`）全链路设备上下文绑定及 **`312/312`** 零重打包动态 LoRA（含 4 步 `Turbo-Fusion` `82.0 s` 采样）。
 

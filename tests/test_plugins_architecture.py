@@ -1308,11 +1308,15 @@ def test_dense_cli_image_and_route_guards(tmp_path: Path) -> None:
     from orbit_x2v.cli import _cmd_dense, _preset_entry_point
 
     assert _preset_entry_point({"route": "experimental_x"}, "foo") == "unknown (experimental_x)"
+    assert _preset_entry_point({"route": "experimental_x"}, "minimini_custom") == "unknown (experimental_x)"
 
     bad_preset = tmp_path / "bad_route.json"
     bad_preset.write_text(json.dumps({"name": "custom_x", "route": "experimental_x"}), encoding="utf-8")
     with pytest.raises(ValueError, match="Unsupported preset route"):
         _cmd_dense(types.SimpleNamespace(preset=str(bad_preset)))
+
+    ph3_preset = tmp_path / "ph3_img.json"
+    ph3_preset.write_text(json.dumps({"name": "minimini_ph3", "route": "dense", "is_ph3": True}), encoding="utf-8")
 
     base_ns = dict(
         preset=None,
@@ -1337,6 +1341,8 @@ def test_dense_cli_image_and_route_guards(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError, match="--is-ph3"):
         _cmd_dense(types.SimpleNamespace(**base_ns))
+    with pytest.raises(ValueError, match="is_ph3"):
+        _cmd_dense(types.SimpleNamespace(**dict(base_ns, preset=str(ph3_preset), is_ph3=False)))
 
     for bad_out in ("out.json", "out_noext"):
         ns = dict(base_ns, task="image", is_ph3=False, output=bad_out)

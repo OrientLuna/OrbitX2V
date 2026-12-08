@@ -60,6 +60,8 @@ def _resolve_model_root(model_ref: str) -> Path:
 
 def _preset_entry_point(cfg: dict[str, Any], preset_stem: str) -> str:
     route = str(cfg.get("route", "")).strip().lower()
+    if route and route not in ("dense", "moe", "magi2", "rpc_hub"):
+        return f"unknown ({route})"
     name = str(cfg.get("name", preset_stem)).strip().lower()
     model_str = str(cfg.get("model", "")).strip().lower()
     if cfg.get("adapter") == "wan22" or name.startswith("wan22_") or preset_stem.startswith("wan22_"):
@@ -70,10 +72,6 @@ def _preset_entry_point(cfg: dict[str, Any], preset_stem: str) -> str:
         return "orbit-x2v magi2-plan / orbit_x2v.adapters.Magi2MoEAdapter"
     if route == "dense" or name.startswith(("dense_", "minimini_", "uma_128g_h3", "uma_spark_h3")):
         return "orbit-x2v dense"
-    if route == "moe":
-        return "orbit-x2v run"
-    if route and route not in ("dense", "moe", "magi2", "rpc_hub"):
-        return f"unknown ({route})"
     return "orbit-x2v run"
 
 
@@ -555,9 +553,9 @@ def _cmd_dense(args: argparse.Namespace) -> None:
     ref_images = args.ref_image if args.ref_image else cfg.get("ref_images")
     ref_audios = args.ref_audio if args.ref_audio else cfg.get("ref_audios")
     cfg_task = str(cfg.get("task", "")).strip().lower()
-    if getattr(args, "is_ph3", False) and args.task in ("fl2va", "ref2va"):
-        raise ValueError("--is-ph3 is only valid for image mode (--task image or --task auto), not video tasks.")
     is_ph3_flag = bool(getattr(args, "is_ph3", False) or cfg.get("is_ph3", False))
+    if is_ph3_flag and args.task in ("fl2va", "ref2va"):
+        raise ValueError("--is-ph3 / preset is_ph3=true is only valid for image mode (--task image or --task auto), not video tasks.")
     if args.task and args.task != "auto":
         eff_task = str(args.task)
     elif is_ph3_flag or cfg_task == "image":
