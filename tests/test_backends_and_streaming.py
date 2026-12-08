@@ -894,6 +894,134 @@ def test_round4_fusion_kernels_bidirectional_uninstall_and_rpc_limits(monkeypatc
         assert e500.value.code == 500
 
 
+def test_pruned_loader_sets_fp8_opt_and_cached_patcher_init(tmp_path: Path, monkeypatch) -> None:
+    """Round-9 P2 regressions: fp8_optimizations feeds model_config.optimizations['fp8'] and cached_patcher_init is set."""
+    import sys
+    import types
+    from orbit_x2v.dense import loader as loader_mod
+    from orbit_x2v.plugins import model_registry as reg_mod
+
+    seen_optimizations: list[dict] = []
+    init_kwargs: list[tuple[bool, int]] = []
+
+    class _FakeModelCfg:
+        def __init__(self) -> None:
+            self.supported_inference_dtypes = [torch.bfloat16]
+            self.quant_config = None
+            self.unet_config = {"dtype": torch.bfloat16}
+            self.custom_operations = None
+            self.optimizations: dict[str, bool] = {"fp8": False}
+
+        def set_inference_dtype(self, *_a, **_kw) -> None:
+            pass
+
+        def get_model(self, _sd, _prefix=""):
+            seen_optimizations.append(dict(self.optimizations))
+            return types.SimpleNamespace(
+                diffusion_model=torch.nn.Module(),
+                manual_cast_dtype=None,
+                load_model_weights=lambda sd, *_a, **_kw: sd.clear(),
+            )
+
+    class _FakeMP:
+        def __init__(self, model, load_device=None, offload_device=None, fast_disk=False):
+            self.model = model
+            self.load_device = load_device
+            self.offload_device = offload_device
+            self.fast_disk = fast_disk
+            self._dyn = False
+            self.cached_patcher_init = None
+
+        def is_dynamic(self) -> bool:
+            return self._dyn
+
+    class _DynMP(_FakeMP):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            self._dyn = True
+
+    comfy_mod = types.ModuleType("comfy")
+    comfy_det = types.ModuleType("comfy.model_detection")
+    comfy_det.model_config_from_unet = lambda *_a, **_kw: _FakeModelCfg()
+    comfy_det.unet_prefix_from_state_dict = lambda _sd: ""
+
+    comfy_mm = types.ModuleType("comfy.model_management")
+    comfy_mm.get_torch_device = lambda: torch.device("cpu")
+    comfy_mm.unet_offload_device = lambda: torch.device("cpu")
+    comfy_mm.unet_dtype = lambda **_kw: torch.bfloat16
+    comfy_mm.unet_manual_cast = lambda *_a, **_kw: None
+    comfy_mm.is_device_cpu = lambda d: torch.device(d).type == "cpu"
+    comfy_mm.archive_model_dtypes = lambda *_a, **_kw: None
+    comfy_mm.module_size = lambda *_a, **_kw: 0
+
+    comfy_mp = types.ModuleType("comfy.model_patcher")
+    comfy_mp.ModelPatcher = _FakeMP
+    comfy_mp.CoreModelPatcher = _DynMP
+
+    comfy_ops = types.ModuleType("comfy.ops")
+    comfy_ops.pick_operations = lambda *_a, **_kw: object()
+
+    comfy_storage = types.ModuleType("comfy.storage")
+    comfy_storage.state_dict_fast_disk = lambda _sd: False
+
+    comfy_utils = types.ModuleType("comfy.utils")
+    comfy_utils.load_torch_file = lambda *_a, **_kw: ({"x.weight": torch.zeros((2, 2))}, {})
+    comfy_utils.convert_old_quants = lambda sd, *_a, metadata=None, **_kw: (sd, metadata)
+    comfy_utils.state_dict_prefix_replace = lambda sd, *_a, **_kw: sd
+    comfy_utils.calculate_parameters = lambda _sd: 4
+    comfy_utils.weight_dtype = lambda _sd: torch.bfloat16
+
+    comfy_mod.model_detection = comfy_det
+    comfy_mod.model_management = comfy_mm
+    comfy_mod.model_patcher = comfy_mp
+    comfy_mod.ops = comfy_ops
+    comfy_mod.storage = comfy_storage
+    comfy_mod.utils = comfy_utils
+
+    monkeypatch.setitem(sys.modules, "comfy", comfy_mod)
+    monkeypatch.setitem(sys.modules, "comfy.model_detection", comfy_det)
+    monkeypatch.setitem(sys.modules, "comfy.model_management", comfy_mm)
+    monkeypatch.setitem(sys.modules, "comfy.model_patcher", comfy_mp)
+    monkeypatch.setitem(sys.modules, "comfy.ops", comfy_ops)
+    monkeypatch.setitem(sys.modules, "comfy.storage", comfy_storage)
+    monkeypatch.setitem(sys.modules, "comfy.utils", comfy_utils)
+    monkeypatch.setattr(loader_mod, "validate_h3_checkpoint_runtime", lambda *_a, **_kw: None)
+    monkeypatch.setattr(loader_mod, "_should_use_parallel_loader", lambda *_a, **_kw: False)
+    monkeypatch.setattr(
+        reg_mod,
+        "inspect_state_dict_signature",
+        lambda *_a, **_kw: object(),
+    )
+    monkeypatch.setattr(
+        reg_mod,
+        "detect_model_family",
+        lambda _s: (types.SimpleNamespace(rebuild_heterogeneous_blocks=lambda *_a, **_kw: 0), 1.0),
+    )
+
+    ckpt = tmp_path / "dummy_fp8.bin"
+    ckpt.write_bytes(b"0")
+    mp = loader_mod.load_pruned_diffusion_model(
+        ckpt,
+        model_options={"fp8_optimizations": True},
+        parallel_workers=3,
+    )
+    assert seen_optimizations == [{"fp8": True}]
+    assert mp.cached_patcher_init is not None
+
+    orig_loader = loader_mod.load_pruned_diffusion_model
+    monkeypatch.setattr(
+        loader_mod,
+        "load_pruned_diffusion_model",
+        lambda p, model_options=None, disable_dynamic=False, parallel_workers=8: init_kwargs.append(
+            (bool(disable_dynamic), int(parallel_workers))
+        ) or orig_loader(p, model_options=model_options, disable_dynamic=disable_dynamic, parallel_workers=parallel_workers),
+    )
+    # Invoke factory just like ComfyUI ModelPatcher.clone(disable_dynamic=True)
+    rebuilt_mp = mp.cached_patcher_init[0](*mp.cached_patcher_init[1], disable_dynamic=True)
+    assert init_kwargs == [(True, 3)]
+    assert rebuilt_mp.is_dynamic() is False
+
+
 if __name__ == "__main__":
     test_sequence_chunked_mlp_exact_cpu()
     test_mmap_host_pinned_region_cpu_slicing()

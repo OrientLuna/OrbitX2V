@@ -484,6 +484,20 @@ def _should_use_parallel_loader(file_path: str | Path, parallel_workers: int) ->
     return not _should_drop_page_cache(file_path)
 
 
+def _reinit_pruned_diffusion_model(
+    unet_path: str | Path,
+    model_options: dict[str, Any] | None,
+    parallel_workers: int = 8,
+    disable_dynamic: bool = False,
+):
+    return load_pruned_diffusion_model(
+        unet_path,
+        model_options=dict(model_options or {}),
+        disable_dynamic=disable_dynamic,
+        parallel_workers=int(parallel_workers),
+    )
+
+
 def load_pruned_diffusion_model(
     unet_path: str | Path,
     model_options: dict[str, Any] | None = None,
@@ -591,6 +605,9 @@ def load_pruned_diffusion_model(
     if custom_operations is not None:
         model_config.custom_operations = custom_operations
 
+    if model_options.get("fp8_optimizations", False):
+        model_config.optimizations["fp8"] = True
+
     # Ensure unpruned TokenRefiner retains its true dimensions even if blocks.0 was pruned
     head_dim = model_config.unet_config.get("attention_head_dim", 128)
     tr_fc1 = sd.get("token_refiner.blocks.0.mlp.fc1.weight")
@@ -661,6 +678,10 @@ def load_pruned_diffusion_model(
         comfy.model_management.archive_model_dtypes(dm)
         model_patcher.size = comfy.model_management.module_size(model)
         logging.info(f"OrbitX2VLoadH3UNET attached {wrapped_n} SVDQuant bypasses (scale={svd_scale}) for {unet_path}")
+    model_patcher.cached_patcher_init = (
+        _reinit_pruned_diffusion_model,
+        (unet_path, dict(model_options), int(parallel_workers)),
+    )
     return model_patcher
 
 
