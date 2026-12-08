@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 import importlib.metadata
+import inspect
 import json
 import logging
 import os
@@ -92,6 +93,69 @@ def validate_w3a8_int8_runtime(metadata: dict[str, Any] | None, unet_path: str =
         f"  2) 执行 `pip install -U \"comfy-kitchen>={min_ver}\"`"
         f"（Windows 整合包：`python_embeded\\\\python.exe -m pip install -U \"comfy-kitchen>={min_ver}\"`）。"
     )
+
+
+def validate_h3_checkpoint_runtime(
+    header_or_keys: Mapping[str, Any] | None,
+    metadata: dict[str, Any] | None,
+    unet_path: str = "",
+) -> None:
+    """Fail fast on checkpoints requiring newer ComfyUI/comfy-kitchen ops (w3a8_int8, adaln_curve_grid, int8_convrot)."""
+    validate_w3a8_int8_runtime(metadata, unet_path)
+    ckpt_label = Path(unet_path).name if unet_path else "checkpoint"
+    keys = set(header_or_keys.keys()) if header_or_keys else set()
+    meta = metadata or {}
+
+    # 1. AdaLN curve grid (e.g. l1ngzi HiFi / MATLOWAI / H3-Image) requires ComfyUI >= 0.31 MiniMaxH3Model support
+    cfg_raw = str(meta.get("config", ""))
+    needs_adaln_curve = (
+        any(k == "adaln_t_table" or k.endswith(".adaln_t_table") for k in keys)
+        or "h3_adaln_grid_size" in meta
+        or "adaln_curve_grid" in cfg_raw
+    )
+    if needs_adaln_curve:
+        try:
+            import comfy.ldm.minimax.model as mm_model
+
+            mm_cls = getattr(mm_model, "MiniMaxH3Model", None)
+            if mm_cls is not None:
+                params = inspect.signature(mm_cls.__init__).parameters
+                if "adaln_curve_grid" not in params:
+                    raise RuntimeError(
+                        f"[{ckpt_label}] Checkpoint uses `adaln_t_table` / `adaln_curve_grid`, "
+                        "which requires ComfyUI >= 0.31 (`MiniMaxH3Model(..., adaln_curve_grid=...)`).\n"
+                        f"[中文提示] 该权重使用 AdaLN 曲线表 (`adaln_curve_grid`)，需要更新 ComfyUI 至 >= 0.31 版本。"
+                    )
+        except ImportError:
+            import comfy
+
+            if getattr(comfy, "__file__", None):
+                raise RuntimeError(
+                    f"[{ckpt_label}] Checkpoint uses `adaln_t_table`, but `comfy.ldm.minimax.model` is unavailable. "
+                    "Please upgrade ComfyUI >= 0.31."
+                )
+
+    # 2. ComfyUI int8_convrot (.comfy_quant + ConvRot INT8) requires TensorWiseINT8Layout / int8_tensorwise
+    h3_q = str(meta.get("h3_quantization", "")).lower()
+    needs_convrot = (
+        any(k.endswith(".comfy_quant") for k in keys)
+        or "convrot-int8" in h3_q
+        or "int8_convrot" in h3_q
+    )
+    if needs_convrot:
+        try:
+            import comfy.quant_ops as qops
+
+            algos = getattr(qops, "QUANT_ALGOS", {})
+            has_i8 = ("int8_tensorwise" in algos) or hasattr(qops, "TensorWiseINT8Layout")
+            if not has_i8:
+                raise RuntimeError(
+                    f"[{ckpt_label}] Checkpoint uses `int8_convrot` (`comfy_quant`), "
+                    "which requires ComfyUI >= 0.27 with `TensorWiseINT8Layout` / `int8_tensorwise` support.\n"
+                    "[中文提示] 该权重使用 ComfyUI `int8_convrot`（ConvRot INT8），请将 ComfyUI 升级至 >= 0.27 版本。"
+                )
+        except ImportError:
+            pass
 
 
 @dataclass
@@ -298,13 +362,15 @@ def load_pruned_diffusion_model(
 
     unet_path = str(unet_path)
     model_options = dict(model_options or {})
+    header_dict: dict[str, Any] | None = None
     if unet_path.endswith(".safetensors"):
         try:
             header_dict, _ = read_safetensors_header(unet_path)
             header_meta = header_dict.get("__metadata__")
         except Exception:
+            header_dict = None
             header_meta = None
-        validate_w3a8_int8_runtime(header_meta, unet_path)
+        validate_h3_checkpoint_runtime(header_dict, header_meta, unet_path)
 
     use_parallel = _should_use_parallel_loader(unet_path, int(parallel_workers))
     if use_parallel:
@@ -315,7 +381,7 @@ def load_pruned_diffusion_model(
         from ..pinned_memory import fadvise_dontneed
 
         fadvise_dontneed(unet_path)
-    validate_w3a8_int8_runtime(metadata, unet_path)
+    validate_h3_checkpoint_runtime(sd, metadata, unet_path)
 
     dtype = model_options.get("dtype", None)
     custom_operations = model_options.get("custom_operations", None)

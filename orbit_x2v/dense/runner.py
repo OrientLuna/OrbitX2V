@@ -179,6 +179,10 @@ def resolve_keep_gpu_blocks(
     keep_gpu_blocks: int | str | None = None,
     *,
     runtime_paradigm: str | None = None,
+    unet_size_gib: float | None = None,
+    width: int = 1024,
+    height: int = 576,
+    length: int = 124,
 ) -> int:
     """Resolve how many DiT blocks stay GPU-resident before 2-slot FixedSlotBlockStreamer takes over."""
     n = max(0, int(n_blocks))
@@ -192,6 +196,23 @@ def resolve_keep_gpu_blocks(
         return max(0, min(int(keep_gpu_blocks), n))
     if runtime_paradigm == "uma_resident":
         return n
+    if unet_size_gib is not None and float(unet_size_gib) > 0.0 and n > 0:
+        from ..plugins.recommender import (
+            estimate_dense_stage2_activation_gib,
+            estimate_latent_tokens,
+            solve_dense_keep_gpu_blocks,
+        )
+
+        tokens = estimate_latent_tokens(width, height, length)
+        act_gib = estimate_dense_stage2_activation_gib(tokens, chunked_mlp=True)
+        usable = max(1.0, float(vram_budget_gb) - 0.5)
+        keep, _ = solve_dense_keep_gpu_blocks(
+            usable,
+            unet_size_gib=float(unet_size_gib),
+            num_blocks=n,
+            act_gib=act_gib,
+        )
+        return max(0, min(int(keep), n))
     if float(vram_budget_gb) >= 15.0:
         return n
     if float(vram_budget_gb) >= 10.0:
@@ -398,31 +419,63 @@ class MiniMaxH3Runner:
         del sd_fast
         return vae
 
-    def _get_clip(self, clip_name: str):
+    def _get_clip(self, clip_name: str, *, clip_path: str | Path | None = None):
+        import comfy.sd
+        import folder_paths
         import nodes
 
-        key = f"clip:{clip_name}"
-        if self.resident and key in self._resident_cache:
-            return self._resident_cache[key]
-        clip = nodes.CLIPLoader().load_clip(clip_name, type="minimax", device="default")[0]
+        if clip_path is not None:
+            cp = Path(clip_path).resolve()
+            key = f"clip_path:{cp}"
+            if self.resident and key in self._resident_cache:
+                return self._resident_cache[key]
+            clip_type = getattr(comfy.sd.CLIPType, "MINIMAX", comfy.sd.CLIPType.STABLE_DIFFUSION)
+            clip = comfy.sd.load_clip(
+                ckpt_paths=[str(cp)],
+                embedding_directory=folder_paths.get_folder_paths("embeddings"),
+                clip_type=clip_type,
+                model_options={},
+            )
+        else:
+            key = f"clip:{clip_name}"
+            if self.resident and key in self._resident_cache:
+                return self._resident_cache[key]
+            clip = nodes.CLIPLoader().load_clip(clip_name, type="minimax", device="default")[0]
         if self.resident:
             self._resident_cache[key] = clip
         return clip
 
-    def _get_std_video_vae(self, video_vae_name: str):
+    def _get_std_video_vae(self, video_vae_name: str, *, video_vae_path: str | Path | None = None):
+        import comfy.sd
+        import comfy.utils
         import nodes
 
-        key = f"std_vae:{video_vae_name}"
-        if self.resident and key in self._resident_cache:
-            return self._resident_cache[key]
-        vae = nodes.VAELoader().load_vae(video_vae_name)[0]
+        if video_vae_path is not None:
+            vp = Path(video_vae_path).resolve()
+            key = f"std_vae_path:{vp}"
+            if self.resident and key in self._resident_cache:
+                return self._resident_cache[key]
+            sd_v, meta_v = comfy.utils.load_torch_file(str(vp), return_metadata=True)
+            vae = comfy.sd.VAE(sd=sd_v, metadata=meta_v)
+            del sd_v
+        else:
+            key = f"std_vae:{video_vae_name}"
+            if self.resident and key in self._resident_cache:
+                return self._resident_cache[key]
+            vae = nodes.VAELoader().load_vae(video_vae_name)[0]
         if self.resident:
             self._resident_cache[key] = vae
         return vae
 
-    def _get_decode_video_vae(self, video_vae_name: str, fast_video_vae_path: str | Path | None):
+    def _get_decode_video_vae(
+        self,
+        video_vae_name: str,
+        fast_video_vae_path: str | Path | None,
+        *,
+        video_vae_path: str | Path | None = None,
+    ):
         if fast_video_vae_path is None:
-            return self._get_std_video_vae(video_vae_name)
+            return self._get_std_video_vae(video_vae_name, video_vae_path=video_vae_path)
         fvp = Path(fast_video_vae_path)
         key = f"fast_vae:{fvp.resolve()}"
         if self.resident and key in self._resident_cache:
@@ -480,7 +533,9 @@ class MiniMaxH3Runner:
         scheduler_name: str = "simple",
         seed: int = 9202,
         clip_name: str = "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+        clip_path: str | Path | None = None,
         video_vae_name: str = "minimax_h3_video_vae_fp16.safetensors",
+        video_vae_path: str | Path | None = None,
         audio_vae_name: str = "minimax_h3_audio_vae_fp32.safetensors",
         fast_video_vae_path: str | Path | None = None,
         pruned_loader: bool = True,
@@ -541,8 +596,8 @@ class MiniMaxH3Runner:
             except Exception:
                 return None
 
-        clip_file = _resolve_model_file("text_encoders", clip_name)
-        std_vae_file = _resolve_model_file("vae", video_vae_name)
+        clip_file = Path(clip_path).resolve() if clip_path else _resolve_model_file("text_encoders", clip_name)
+        std_vae_file = Path(video_vae_path).resolve() if video_vae_path else _resolve_model_file("vae", video_vae_name)
         audio_vae_file = _resolve_model_file("vae", audio_vae_name)
 
         # Stage 1: Qwen3-VL text/vision encode + keyframe/ref VAE encode (reserve extra VRAM on physical 16G GPUs)
@@ -559,14 +614,14 @@ class MiniMaxH3Runner:
             _apply_comfy_reserve_vram_gb(s1_reserve)
         torch.cuda.reset_peak_memory_stats()
         try:
-            clip = self._get_clip(clip_name)
+            clip = self._get_clip(clip_name, clip_path=clip_path)
             if not self.resident and clip_file is not None:
                 from .loader import _should_drop_page_cache
                 from ..pinned_memory import fadvise_dontneed
 
                 if _should_drop_page_cache(clip_file):
                     fadvise_dontneed(clip_file)
-            video_vae = self._get_std_video_vae(video_vae_name)
+            video_vae = self._get_std_video_vae(video_vae_name, video_vae_path=video_vae_path)
             if not self.resident and std_vae_file is not None:
                 from .loader import _should_drop_page_cache
                 from ..pinned_memory import fadvise_dontneed
@@ -632,8 +687,23 @@ class MiniMaxH3Runner:
         if blocks and (eff_chunk_size > 0 or hasattr(blocks[0].mlp, "chunk_size")):
             install_sequence_chunked_mlp(model_patcher, chunk_size=eff_chunk_size)
         n_blocks = len(blocks)
+        unet_size_gib = unet_p.stat().st_size / (1024.0**3) if unet_p.exists() else None
+        eff_budget_gb = self.vram_budget_gb
+        if not self.resident and torch.cuda.is_available():
+            try:
+                free_b, _ = torch.cuda.mem_get_info(0)
+                eff_budget_gb = min(eff_budget_gb, float(free_b) / (1024.0**3) + 0.5)
+            except Exception:
+                pass
         resolved_keep = resolve_keep_gpu_blocks(
-            self.vram_budget_gb, n_blocks, keep_gpu_blocks, runtime_paradigm=policy.paradigm
+            eff_budget_gb,
+            n_blocks,
+            keep_gpu_blocks,
+            runtime_paradigm=policy.paradigm,
+            unet_size_gib=unet_size_gib,
+            width=int(width),
+            height=int(height),
+            length=int(length),
         )
         streamer = FixedSlotBlockStreamer(dm, keep_gpu_blocks=resolved_keep) if (policy.offload and resolved_keep < n_blocks) else None
         orig_load = model_patcher.load
@@ -686,10 +756,10 @@ class MiniMaxH3Runner:
             self._clear_vram(discard_models=True, drop_cache_paths=[unet_p])
         s2_time = time.perf_counter() - t2
 
-        # Stage 3: Video VAE decode (Fast 24L or Std 36L) + Audio VAE decode -> mux MP4
+        # Stage 3: Video VAE decode (Fast 24L, custom H3-VAE-MT, or Std 36L) + Audio VAE decode -> mux MP4
         t3 = time.perf_counter()
         torch.cuda.reset_peak_memory_stats()
-        dec_vae = self._get_decode_video_vae(video_vae_name, fast_video_vae_path)
+        dec_vae = self._get_decode_video_vae(video_vae_name, fast_video_vae_path, video_vae_path=video_vae_path)
         images = nodes.VAEDecode().decode(dec_vae, out_latent)[0]
         frames_u8 = (torch.clamp(images, 0.0, 1.0) * 255.0).round().to(torch.uint8).cpu().numpy()
         del images
@@ -736,3 +806,131 @@ class MiniMaxH3Runner:
             sage_fp8=bool(sage_fp8_attention),
             resident=bool(self.resident),
         )
+
+    @torch.no_grad()
+    def generate_image(
+        self,
+        *,
+        unet_path: str | Path,
+        prompt: str,
+        output_png: str | Path,
+        ref_images: Sequence[str | Path] | None = None,
+        width: int = 1024,
+        height: int = 1024,
+        steps: int = 20,
+        sampler_name: str = "euler",
+        scheduler_name: str = "simple",
+        seed: int = 9202,
+        clip_name: str = "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+        clip_path: str | Path | None = None,
+        image_vae_name: str = "minimax_h3_image_vae_fp16.safetensors",
+        image_vae_path: str | Path | None = None,
+        is_ph3: bool = False,
+        pruned_loader: bool = True,
+        keep_gpu_blocks: int | str | None = None,
+        mlp_chunk_size: int | None = None,
+        runtime_paradigm: str | None = None,
+        sage_fp8_attention: bool = False,
+        step_cache_thresh: float = 0.0,
+        parallel_workers: int = 8,
+    ) -> dict[str, Any]:
+        """Stage-isolated or resident MiniMax-H3-Image / P-H3-Image inference producing a PNG image."""
+        self._bootstrap()
+
+        import folder_paths
+        import nodes
+        from comfy_extras.nodes_custom_sampler import BasicGuider, BasicScheduler, KSamplerSelect, RandomNoise, SamplerCustomAdvanced
+        from comfy_extras.nodes_minimax_h3 import MiniMaxH3ImageConditioning, PH3ImageConditioning
+        from ..uma import resolve_runtime_policy
+        from .fast_attention import install_dense_sage_fp8
+        from .step_cache import install_dense_step_cache
+        from .streaming import FixedSlotBlockStreamer, install_sequence_chunked_mlp
+
+        policy = resolve_runtime_policy(0, override_paradigm=runtime_paradigm)
+        eff_chunk_size = 0 if (policy.paradigm == "uma_resident" or self.vram_budget_gb >= 32.0) and mlp_chunk_size is None else (16384 if mlp_chunk_size is None else int(mlp_chunk_size))
+        torch.cuda.reset_peak_memory_stats()
+        t_all0 = time.perf_counter()
+
+        clip_file = Path(clip_path).resolve() if clip_path else None
+        vae_file = Path(image_vae_path).resolve() if image_vae_path else None
+        ref_imgs = {f"image_{i + 1}": _load_image_tensor_raw(p) for i, p in enumerate(ref_images or ()) if p}
+
+        # Stage 1: Text + optional reference image encode
+        t1 = time.perf_counter()
+        if not self.resident:
+            self._clear_vram()
+            _apply_comfy_reserve_vram_gb(resolve_stage_reserve_vram_gb(self._total_vram_gb, self.vram_budget_gb, stage=1, stage1_vram_budget_gb=self.stage1_vram_budget_gb, runtime_paradigm=policy.paradigm))
+        clip = self._get_clip(clip_name, clip_path=clip_path)
+        vae = self._get_std_video_vae(image_vae_name, video_vae_path=image_vae_path)
+        cond_node = PH3ImageConditioning if is_ph3 else MiniMaxH3ImageConditioning
+        positive, latent = cond_node.execute(clip, prompt, int(width), int(height), vae=vae, images=ref_imgs or None)
+        if not self.resident:
+            del clip, vae, ref_imgs
+            drop = [p for p in (clip_file, vae_file) if p is not None]
+            self._clear_vram(discard_models=True, drop_cache_paths=drop)
+            _apply_comfy_reserve_vram_gb(resolve_stage_reserve_vram_gb(self._total_vram_gb, self.vram_budget_gb, stage=2, runtime_paradigm=policy.paradigm))
+        s1_time = time.perf_counter() - t1
+
+        # Stage 2: Image DiT denoise
+        t2 = time.perf_counter()
+        unet_p = Path(unet_path)
+        if not unet_p.is_absolute():
+            unet_p = Path(folder_paths.get_full_path_or_raise("diffusion_models", str(unet_path)))
+        model_patcher = self._get_unet(unet_p, pruned_loader=pruned_loader, parallel_workers=parallel_workers)
+        dm = model_patcher.model.diffusion_model
+        blocks = getattr(dm, "blocks", [])
+        if blocks and (eff_chunk_size > 0 or hasattr(blocks[0].mlp, "chunk_size")):
+            install_sequence_chunked_mlp(model_patcher, chunk_size=eff_chunk_size)
+        n_blocks = len(blocks)
+        unet_size_gib = unet_p.stat().st_size / (1024.0**3) if unet_p.exists() else None
+        resolved_keep = resolve_keep_gpu_blocks(self.vram_budget_gb, n_blocks, keep_gpu_blocks, runtime_paradigm=policy.paradigm, unet_size_gib=unet_size_gib, width=width, height=height, length=1)
+        streamer = FixedSlotBlockStreamer(dm, keep_gpu_blocks=resolved_keep) if (policy.offload and resolved_keep < n_blocks) else None
+        orig_load, orig_size = model_patcher.load, model_patcher.model_size
+        if streamer is not None:
+            model_patcher.load = lambda *a, **kw: None
+            model_patcher.model_size = lambda: 0
+        sage_handle = install_dense_sage_fp8(model_patcher) if sage_fp8_attention else None
+        cache_handle = install_dense_step_cache(model_patcher, thresh=float(step_cache_thresh), total_steps=int(steps)) if float(step_cache_thresh) > 0.0 else None
+        try:
+            sigmas = BasicScheduler.execute(model_patcher, scheduler_name, int(steps), 1.0)[0]
+            sampler = KSamplerSelect.execute(sampler_name)[0]
+            noise = RandomNoise.execute(int(seed))[0]
+            guider = BasicGuider.execute(model_patcher, positive)[0]
+            out_latent, _ = SamplerCustomAdvanced.execute(noise, guider, sampler, sigmas, latent)
+        finally:
+            if cache_handle is not None:
+                cache_handle.uninstall()
+            if sage_handle is not None:
+                sage_handle.uninstall()
+            model_patcher.load = orig_load
+            model_patcher.model_size = orig_size
+            if streamer is not None:
+                streamer.close()
+        if not self.resident:
+            del dm, model_patcher
+            self._clear_vram(discard_models=True, drop_cache_paths=[unet_p])
+        s2_time = time.perf_counter() - t2
+
+        # Stage 3: Image VAE decode (no audio) -> PNG
+        t3 = time.perf_counter()
+        dec_vae = self._get_std_video_vae(image_vae_name, video_vae_path=image_vae_path)
+        images = nodes.VAEDecode().decode(dec_vae, out_latent)[0]
+        arr_u8 = (torch.clamp(images[0], 0.0, 1.0) * 255.0).round().to(torch.uint8).cpu().numpy()
+        out_p = Path(output_png)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        Image.fromarray(arr_u8).save(out_p)
+        if not self.resident:
+            del dec_vae, images, out_latent
+            self._clear_vram(discard_models=True, drop_cache_paths=[vae_file] if vae_file else ())
+        s3_time = time.perf_counter() - t3
+        return {
+            "output_png": str(out_p),
+            "width": int(arr_u8.shape[1]),
+            "height": int(arr_u8.shape[0]),
+            "steps": int(steps),
+            "seed": int(seed),
+            "stage1_encode_s": round(s1_time, 2),
+            "stage2_denoise_s": round(s2_time, 2),
+            "stage3_decode_s": round(s3_time, 2),
+            "total_seconds": round(time.perf_counter() - t_all0, 2),
+        }

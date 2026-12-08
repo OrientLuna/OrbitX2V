@@ -539,3 +539,90 @@ def test_step_cache_vram_headroom_gate() -> None:
     sc_gib = estimate_step_cache_vram_gib(estimate_latent_tokens(1024, 576, 124))
     assert rec_roomy.recommended_config["step_cache_thresh"] == 0.08
     assert rec_roomy.estimated_peak_vram_gib >= round(10.1 + sc_gib, 1)
+
+
+def test_community_h3_derivatives_and_h3_image_detection(tmp_path: Path) -> None:
+    from orbit_x2v.plugins import H3_TEXT_ENCODER_PROFILES, H3_VAE_PROFILES
+
+    assert H3_TEXT_ENCODER_PROFILES["qwen35_9b_te_pk"]["size_gib"] == 6.8
+    assert H3_VAE_PROFILES["h3_vae_mt"]["size_gib"] == 4.9
+
+    # 1. Sulphur-3 (asym_w4a8_int8)
+    s3_ckpt = _write_synthetic_safetensors(
+        tmp_path / "s3_w4a8_mock.safetensors",
+        {
+            "token_refiner.blocks.0.attn.qkv_proj.weight": ("BF16", [21504, 5376], 64),
+            "blocks.0.attn.qkv_proj.weight": ("I8", [21504, 5376], 64),
+            "blocks.0.mlp.fc1.weight": ("I8", [28672, 5376], 64),
+        },
+        metadata={"quantization": "asym_w4a8_int8"},
+    )
+    sig_s3 = inspect_safetensors_signature(s3_ckpt)
+    fam_s3, _ = detect_model_family(sig_s3)
+    assert fam_s3.family_id == "minimax_h3_dense"
+    assert fam_s3.detect_subvariant(sig_s3) == "w4a8"
+
+    # 2. MATLOWAI / Singularity v2 (int8_convrot + adaln_t_table)
+    mat_ckpt = _write_synthetic_safetensors(
+        tmp_path / "fused_turbo_convrot_mock.safetensors",
+        {
+            "adaln_t_table": ("BF16", [1025, 3072], 64),
+            "token_refiner.blocks.0.attn.qkv_proj.weight": ("BF16", [21504, 5376], 64),
+            "blocks.0.attn.qkv_proj.weight": ("I8", [21504, 5376], 64),
+            "blocks.0.attn.qkv_proj.weight_scale": ("F32", [21504, 1], 64),
+            "blocks.0.attn.qkv_proj.comfy_quant": ("U8", [64], 64),
+            "blocks.0.mlp.fc1.weight": ("I8", [28672, 5376], 64),
+        },
+    )
+    sig_mat = inspect_safetensors_signature(mat_ckpt)
+    fam_mat, _ = detect_model_family(sig_mat)
+    assert fam_mat.family_id == "minimax_h3_dense"
+    assert "int8_convrot" in sig_mat.quant_formats
+    assert "adaln_curve_grid" in sig_mat.quant_formats
+    assert fam_mat.detect_subvariant(sig_mat) == "int8_convrot"
+
+    # 3. l1ngzi 16G-HiFi (mixed BF16 + ConvRot INT8 + adaln_t_table)
+    hifi_ckpt = _write_synthetic_safetensors(
+        tmp_path / "hifi_mixed_mock.safetensors",
+        {
+            "adaln_t_table": ("BF16", [1025, 3072], 64),
+            "token_refiner.blocks.0.attn.qkv_proj.weight": ("BF16", [21504, 5376], 64),
+            "blocks.0.attn.qkv_proj.weight": ("BF16", [21504, 5376], 64),
+            "blocks.0.mlp.fc1.weight": ("I8", [28672, 5376], 64),
+            "blocks.0.mlp.fc1.weight_scale": ("F32", [28672, 1], 64),
+        },
+        metadata={
+            "h3_quantization": "rank-16 AdaLN curve + FL2VA-native direction-selected BF16/native ConvRot-INT8 W8A8",
+            "h3_int8_linear_count": "127",
+            "h3_bf16_linear_count": "73",
+            "h3_adaln_grid_size": "1025",
+        },
+    )
+    sig_hifi = inspect_safetensors_signature(hifi_ckpt)
+    fam_hifi, _ = detect_model_family(sig_hifi)
+    assert fam_hifi.family_id == "minimax_h3_dense"
+    assert "adaln_curve_grid" in sig_hifi.quant_formats
+    assert fam_hifi.detect_subvariant(sig_hifi) == "hifi_mixed_bf16_int8_convrot"
+
+    # 4. MiniMax-H3-Image (explicit pdd_sigmas / no audio stream)
+    img_ckpt = _write_synthetic_safetensors(
+        tmp_path / "h3_image_mock.safetensors",
+        {
+            "adaln_t_table": ("BF16", [1025, 3072], 64),
+            "token_refiner.blocks.0.attn.qkv_proj.weight": ("BF16", [21504, 5376], 64),
+            "blocks.0.attn.qkv_proj.weight": ("I8", [21504, 5376], 64),
+            "blocks.0.attn.qkv_proj.weight_scale": ("F32", [21504, 1], 64),
+            "final_layer.video_out.weight": ("BF16", [96, 5376], 64),
+        },
+        metadata={
+            "config": json.dumps({"transformer": {"pdd_steps": 6, "pdd_sigmas": [1.0, 0.5, 0.0]}}),
+        },
+    )
+    sig_img = inspect_safetensors_signature(img_ckpt)
+    fam_img, conf_img = detect_model_family(sig_img)
+    assert fam_img.family_id == "minimax_h3_image"
+    assert conf_img > 0.95
+    wl_img = fam_img.build_workload_spec(sig_img, te_profile="qwen35_9b_te_pk")
+    assert wl_img.num_frames == 1
+    assert wl_img.audio_vae_size_gib == 0.0
+    assert wl_img.text_encoder_size_gib == 6.8

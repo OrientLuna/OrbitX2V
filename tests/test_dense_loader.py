@@ -457,6 +457,49 @@ def test_load_pruned_diffusion_model_fails_fast_on_w3a8_header(monkeypatch, tmp_
         load_pruned_diffusion_model(ckpt)
 
 
+def test_validate_h3_checkpoint_runtime_guards_adaln_and_convrot(monkeypatch) -> None:
+    import types
+    import pytest
+    from orbit_x2v.dense.loader import validate_h3_checkpoint_runtime
+
+    comfy_pkg = types.ModuleType("comfy")
+    comfy_pkg.__file__ = "/fake/comfy/__init__.py"
+    mm_mod = types.ModuleType("comfy.ldm.minimax.model")
+
+    class _OldMiniMaxH3Model:
+        def __init__(self, hidden_size=5376):
+            pass
+
+    mm_mod.MiniMaxH3Model = _OldMiniMaxH3Model
+    qops_mod = types.ModuleType("comfy.quant_ops")
+    qops_mod.QUANT_ALGOS = {"float8_e4m3fn": object()}
+
+    monkeypatch.setitem(sys.modules, "comfy", comfy_pkg)
+    monkeypatch.setitem(sys.modules, "comfy.ldm", types.ModuleType("comfy.ldm"))
+    monkeypatch.setitem(sys.modules, "comfy.ldm.minimax", types.ModuleType("comfy.ldm.minimax"))
+    monkeypatch.setitem(sys.modules, "comfy.ldm.minimax.model", mm_mod)
+    monkeypatch.setitem(sys.modules, "comfy.quant_ops", qops_mod)
+
+    with pytest.raises(RuntimeError, match="adaln_curve_grid"):
+        validate_h3_checkpoint_runtime({"adaln_t_table": {}}, {}, "l1ngzi_fl2va_dit_16g.safetensors")
+
+    with pytest.raises(RuntimeError, match="int8_convrot"):
+        validate_h3_checkpoint_runtime({"blocks.0.mlp.fc1.comfy_quant": {}}, {}, "matlowai_int8_convrot.safetensors")
+
+    # Updated ComfyUI classes pass cleanly
+    class _NewMiniMaxH3Model:
+        def __init__(self, hidden_size=5376, adaln_curve_grid=None):
+            pass
+
+    mm_mod.MiniMaxH3Model = _NewMiniMaxH3Model
+    qops_mod.QUANT_ALGOS["int8_tensorwise"] = object()
+    validate_h3_checkpoint_runtime(
+        {"adaln_t_table": {}, "blocks.0.mlp.fc1.comfy_quant": {}},
+        {},
+        "modern_h3.safetensors",
+    )
+
+
 if __name__ == "__main__":
     test_svdquant_bypass_linear_math()
     test_load_minimini_fl2va_unet()

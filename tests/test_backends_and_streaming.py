@@ -283,6 +283,74 @@ def test_cuda_device_context_guard_switches_on_secondary_gpu(monkeypatch) -> Non
     assert entered == [1]
 
 
+def test_analytical_keep_gpu_blocks_and_streamed_step_cache_cpu(monkeypatch) -> None:
+    import types
+    from orbit_x2v.dense.step_cache import DenseStepCache
+
+    # Large 26.5G / 19.5G checkpoints must stream (<50) on 16G budget while 9.3G stays resident (50)
+    assert resolve_keep_gpu_blocks(16.0, 50, unet_size_gib=26.5) < 50
+    assert resolve_keep_gpu_blocks(16.0, 50, unet_size_gib=19.5) < 50
+    assert resolve_keep_gpu_blocks(16.0, 50, unet_size_gib=9.3) == 50
+
+    calls: list[int] = []
+
+    class _ToyBlk(torch.nn.Module):
+        def __init__(self, idx: int) -> None:
+            super().__init__()
+            self.idx = idx
+            self.lin = torch.nn.Linear(8, 8, bias=False)
+            with torch.no_grad():
+                self.lin.weight.copy_(torch.eye(8) * (1.0 + 0.01 * idx))
+
+        def forward(self, h, t_emb, mod_segments, rope_freqs, transformer_options=None, attention=None):
+            calls.append(self.idx)
+            return self.lin(h)
+
+    class _ToyStreamDM(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.blocks = torch.nn.ModuleList([_ToyBlk(i) for i in range(4)])
+
+        def rope_freqs(self, pos_ids, device):
+            return pos_ids
+
+        def _run_blocks(self, h, t_emb, mod_segments, layout, transformer_options):
+            for i, blk in enumerate(self.blocks):
+                h = blk(h, t_emb, mod_segments, None, transformer_options=transformer_options)
+            return h
+
+    fake_mm = types.ModuleType("comfy.ldm.minimax.model")
+    fake_mm.rope_rotation_table = lambda rf, dt: rf
+    monkeypatch.setitem(sys.modules, "comfy", types.ModuleType("comfy"))
+    monkeypatch.setitem(sys.modules, "comfy.ldm", types.ModuleType("comfy.ldm"))
+    monkeypatch.setitem(sys.modules, "comfy.ldm.minimax", types.ModuleType("comfy.ldm.minimax"))
+    monkeypatch.setitem(sys.modules, "comfy.ldm.minimax.model", fake_mm)
+
+    dm = _ToyStreamDM()
+    layout = types.SimpleNamespace(position_ids=torch.zeros(1, 2))
+    # Even keep_gpu_blocks=0 must work seamlessly with DenseStepCache stacked on top
+    streamer = FixedSlotBlockStreamer(dm, keep_gpu_blocks=0, device="cpu", pin_host=False, pack_workers=1)
+    cache = DenseStepCache(dm, thresh=0.5, warmup_steps=1, tail_steps=1, max_consecutive_skips=2, total_steps=4).install()
+    try:
+        x = torch.ones(2, 8)
+        sigmas = torch.tensor([1.0, 0.75, 0.5, 0.25, 0.0])
+        for step_idx in range(4):
+            calls.clear()
+            opts = {"sample_sigmas": sigmas, "sigmas": sigmas[step_idx : step_idx + 1]}
+            y = dm._run_blocks(x.clone(), None, None, layout, opts)
+            assert y.shape == x.shape
+            if step_idx in (1, 2):
+                # Cache hit runs ONLY block 0 and skips blocks 1..3 completely
+                assert calls == [0]
+            else:
+                assert calls == [0, 1, 2, 3]
+        assert cache.stats.steps_cached == 2
+        assert cache.stats.steps_total == 4
+    finally:
+        cache.uninstall()
+        streamer.close()
+
+
 if __name__ == "__main__":
     test_sequence_chunked_mlp_exact_cpu()
     test_mmap_host_pinned_region_cpu_slicing()

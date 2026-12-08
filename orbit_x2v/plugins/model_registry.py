@@ -47,6 +47,54 @@ def _dtype_to_token(dt: torch.dtype) -> str:
     return str(dt).replace("torch.", "").upper()
 
 
+def _has_mixed_bf16_int8_blocks(norm_keys: set[str], dtypes: Mapping[str, str]) -> bool:
+    has_bf16_linear = False
+    has_i8_scaled_linear = False
+    for key in norm_keys:
+        if not key.startswith("blocks.") or not key.endswith(".weight"):
+            continue
+        if not any(part in key for part in (".attn.qkv_proj.", ".attn.out_proj.", ".mlp.fc1.", ".mlp.fc2.")):
+            continue
+        dt = dtypes.get(key, "")
+        if dt == "BF16":
+            has_bf16_linear = True
+        elif dt == "I8" and f"{key}_scale" in norm_keys:
+            has_i8_scaled_linear = True
+        if has_bf16_linear and has_i8_scaled_linear:
+            return True
+    return False
+
+
+def _has_adaln_curve_grid(norm_keys: set[str], metadata: Mapping[str, str]) -> bool:
+    if "adaln_t_table" in norm_keys or "h3_adaln_grid_size" in metadata:
+        return True
+    cfg_raw = metadata.get("config")
+    if isinstance(cfg_raw, str) and "adaln_curve_grid" in cfg_raw:
+        return True
+    return False
+
+
+def _is_h3_image_checkpoint(sig: "CheckpointSignature") -> bool:
+    """Return True only when explicit MiniMax-H3-Image structural/metadata markers are present."""
+    has_audio = any(
+        k.startswith(("audio_in", "audio_out", "audio_embed")) or k == "final_layer.audio_out.weight"
+        for k in sig.keys
+    )
+    if has_audio:
+        return False
+    cfg_raw = sig.metadata.get("config")
+    if isinstance(cfg_raw, str) and cfg_raw.strip():
+        try:
+            tr = json.loads(cfg_raw).get("transformer", {})
+            if isinstance(tr, dict):
+                if tr.get("image_model") == "minimax_h3_image" or "pdd_sigmas" in tr:
+                    return True
+        except Exception:
+            if '"pdd_sigmas"' in cfg_raw or '"minimax_h3_image"' in cfg_raw:
+                return True
+    return "final_layer.video_out.weight" in sig.keys
+
+
 def _extract_quant_formats(
     norm_keys: set[str],
     dtypes: Mapping[str, str],
@@ -82,17 +130,41 @@ def _extract_quant_formats(
 
     quant_raw = metadata.get("quantization")
     if isinstance(quant_raw, str) and quant_raw.strip():
-        for known in ("w3a8_int8", "nvfp4", "mxfp4", "w4a8", "fp8_e4m3fn", "int8"):
+        for known in ("w3a8_int8", "asym_w4a8_int8", "nvfp4", "mxfp4", "w4a8", "fp8_e4m3fn", "int8_convrot", "int8"):
             if known in quant_raw.lower():
                 _add(known)
+
+    h3_q = str(metadata.get("h3_quantization", "")).lower()
+    if "convrot-int8" in h3_q or "int8_convrot" in h3_q or "convrot" in h3_q:
+        _add("int8_convrot")
 
     dtype_vals = set(dtypes.values())
     if "F8_E4M3" in dtype_vals or "F8_E5M2" in dtype_vals:
         _add("fp8")
-    if "I8" in dtype_vals and any(k.endswith((".scale_weight", ".weight_scale")) for k in norm_keys):
+    if any(k.endswith((".weight_codebook", ".weight_s_rel")) for k in norm_keys):
+        _add("w4a8")
+    has_comfy_quant = any(k.endswith(".comfy_quant") for k in norm_keys)
+    has_i8_scaled = "I8" in dtype_vals and any(k.endswith((".scale_weight", ".weight_scale")) for k in norm_keys)
+    if has_i8_scaled:
+        # ComfyUI int8_convrot checkpoints serialize `.comfy_quant` alongside `I8` weights + `.weight_scale`.
+        if has_comfy_quant or (
+            "U8" in dtype_vals and any(k.startswith("blocks.") and dtypes.get(k) == "U8" for k in norm_keys)
+        ):
+            _add("int8_convrot")
         _add("int8")
+
+    try:
+        bf16_cnt = int(metadata.get("h3_bf16_linear_count", 0))
+        i8_cnt = int(metadata.get("h3_int8_linear_count", 0))
+    except (TypeError, ValueError):
+        bf16_cnt, i8_cnt = 0, 0
+    if (bf16_cnt > 0 and i8_cnt > 0) or _has_mixed_bf16_int8_blocks(norm_keys, dtypes):
+        _add("bf16_int8_convrot")
+
     if "U8" in dtype_vals and any("nvfp4" in k or k.endswith(".weight_scale_2") for k in norm_keys):
         _add("nvfp4")
+    if _has_adaln_curve_grid(norm_keys, metadata):
+        _add("adaln_curve_grid")
     if not formats:
         if "BF16" in dtype_vals:
             _add("bf16")
@@ -300,7 +372,7 @@ class ModelFamilyPlugin(ABC):
 
 
 class MiniMaxH3FamilyPlugin(ModelFamilyPlugin):
-    """Structural plugin for MiniMax-H3 / MiniMini-H3 dense/pruned/SVDQuant/control variants."""
+    """Structural plugin for MiniMax-H3 / MiniMini-H3 dense/pruned/SVDQuant/control/community variants."""
 
     family_id = "minimax_h3_dense"
     display_name = "MiniMax-H3 / MiniMini-H3 Dense DiT"
@@ -314,7 +386,8 @@ class MiniMaxH3FamilyPlugin(ModelFamilyPlugin):
             for k in sig.keys
         )
         if has_native_refiner and has_native_block0:
-            return 0.99
+            # Let MiniMaxH3ImageFamilyPlugin (priority=105) win cleanly when explicit image markers exist.
+            return 0.50 if _is_h3_image_checkpoint(sig) else 0.99
         has_diffusers_refiner = any(k.startswith("token_refiner.refiner_blocks.") for k in sig.keys)
         has_diffusers_block0 = any(
             k.startswith("transformer_blocks.0.attn.to_q.") or k.startswith("transformer_blocks.0.ff.")
@@ -335,10 +408,14 @@ class MiniMaxH3FamilyPlugin(ModelFamilyPlugin):
             base = "svdquant"
         elif sig.has_heterogeneous_blocks:
             base = f"pruned_{sig.quant_formats[0]}" if sig.quant_formats else "pruned"
+        elif "bf16_int8_convrot" in qset:
+            base = "hifi_mixed_bf16_int8_convrot"
         elif "nvfp4" in qset:
             base = "nvfp4"
         elif "asym_w4a8_int8" in qset or "w4a8" in qset:
             base = "w4a8"
+        elif "int8_convrot" in qset:
+            base = "int8_convrot"
         elif "int8" in qset:
             base = "int8"
         elif "fp8" in qset:
@@ -419,6 +496,83 @@ class MiniMaxH3FamilyPlugin(ModelFamilyPlugin):
                     )
                     rebuilt += 1
         return rebuilt
+
+
+H3_TEXT_ENCODER_PROFILES: dict[str, dict[str, Any]] = {
+    "qwen3vl_32b_nvfp4": {"size_gib": 14.6, "label": "Qwen3-VL-32B NVFP4/AWQ"},
+    "qwen3vl_32b_int8": {"size_gib": 25.3, "label": "Qwen3-VL-32B INT8 ConvRot"},
+    "qwen3vl_32b_bf16_mixed": {"size_gib": 30.6, "label": "Qwen3-VL-32B High-Precision Quant"},
+    "qwen35_9b_te_pk": {"size_gib": 6.8, "label": "Qwen3.5-9B W4A8 + Plato's Key (TE-PK)"},
+}
+
+H3_VAE_PROFILES: dict[str, dict[str, Any]] = {
+    "std_video_vae_fp16": {"size_gib": 4.9, "label": "Standard H3 36L Video VAE FP16"},
+    "fast_24l_bf16": {"size_gib": 3.1, "label": "Fast 24L Non-Causal Video VAE BF16"},
+    "h3_vae_mt": {"size_gib": 4.9, "label": "H3-VAE-MT Multi-Turn Fidelity Video VAE"},
+    "h3_image_vae_fp16": {"size_gib": 1.1, "label": "MiniMax-H3-Image VAE FP16"},
+}
+
+
+class MiniMaxH3ImageFamilyPlugin(ModelFamilyPlugin):
+    """Structural plugin for MiniMax-H3-Image / P-H3-Image dense image DiT checkpoints (no audio stream)."""
+
+    family_id = "minimax_h3_image"
+    display_name = "MiniMax-H3-Image / P-H3-Image DiT"
+    arch_type = "dense_dit"
+    priority = 105
+
+    def match_signature(self, sig: CheckpointSignature) -> float:
+        has_native_refiner = any(k.startswith("token_refiner.blocks.") for k in sig.keys)
+        has_native_block0 = any(
+            k.startswith("blocks.0.attn.qkv_proj.") or k.startswith("blocks.0.mlp.fc1.")
+            for k in sig.keys
+        )
+        if has_native_refiner and has_native_block0 and _is_h3_image_checkpoint(sig):
+            return 0.99
+        return 0.0
+
+    def detect_subvariant(self, sig: CheckpointSignature) -> str:
+        qset = set(sig.quant_formats)
+        if "nvfp4" in qset:
+            return "image_nvfp4"
+        if "asym_w4a8_int8" in qset or "w4a8" in qset:
+            return "image_w4a8"
+        if "int8_convrot" in qset:
+            return "image_int8_convrot"
+        if "int8" in qset:
+            return "image_int8"
+        if "fp8" in qset:
+            return "image_fp8"
+        return "image_dense_bf16"
+
+    def build_workload_spec(
+        self,
+        sig: CheckpointSignature,
+        *,
+        width: int = 1024,
+        height: int = 1024,
+        num_frames: int = 1,
+        te_profile: str = "qwen3vl_32b_nvfp4",
+    ) -> ModelWorkloadSpec:
+        size_gib = max(0.1, round(sig.total_bytes / (1024.0**3), 3))
+        te_gib = float(H3_TEXT_ENCODER_PROFILES.get(te_profile, H3_TEXT_ENCODER_PROFILES["qwen3vl_32b_nvfp4"])["size_gib"])
+        return ModelWorkloadSpec(
+            family_id=self.family_id,
+            variant=self.detect_subvariant(sig),
+            arch_type="dense_dit",
+            unet_size_gib=size_gib,
+            num_blocks=sig.num_blocks or 50,
+            text_encoder_size_gib=te_gib,
+            video_vae_size_gib=float(H3_VAE_PROFILES["h3_image_vae_fp16"]["size_gib"]),
+            audio_vae_size_gib=0.0,
+            width=int(width),
+            height=int(height),
+            num_frames=max(1, int(num_frames)),
+            supports_block_streaming=True,
+            supports_sage_fp8=True,
+            supports_step_cache=True,
+            supports_stage_isolation=True,
+        )
 
 
 class LingBotMoEFamilyPlugin(ModelFamilyPlugin):
@@ -889,6 +1043,7 @@ def build_lora_key_map_from_plugins(
 
 
 for _builtin_family in (
+    MiniMaxH3ImageFamilyPlugin(),
     MiniMaxH3FamilyPlugin(),
     LingBotMoEFamilyPlugin(),
     Magi2MoEFamilyPlugin(),

@@ -21,6 +21,8 @@ from .hardware_probe import (
     unregister_accelerator_probe,
 )
 from .model_registry import (
+    H3_TEXT_ENCODER_PROFILES,
+    H3_VAE_PROFILES,
     CheckpointSignature,
     GenericDiTFamilyPlugin,
     GenericFusedQKVLoRAMapper,
@@ -30,6 +32,7 @@ from .model_registry import (
     Magi2MoEFamilyPlugin,
     MiniMaxH3DiffusersLoRAMapper,
     MiniMaxH3FamilyPlugin,
+    MiniMaxH3ImageFamilyPlugin,
     ModelFamilyPlugin,
     ModelWorkloadSpec,
     build_lora_key_map_from_plugins,
@@ -76,6 +79,8 @@ __all__ = [
     "GenericDiTFamilyPlugin",
     "GenericFusedQKVLoRAMapper",
     "GenericNativeLoRAMapper",
+    "H3_TEXT_ENCODER_PROFILES",
+    "H3_VAE_PROFILES",
     "HardwareSnapshot",
     "HardwareTopologyKind",
     "HeterogeneousMultiGpuStrategy",
@@ -86,6 +91,7 @@ __all__ = [
     "Magi2MoEFamilyPlugin",
     "MiniMaxH3DiffusersLoRAMapper",
     "MiniMaxH3FamilyPlugin",
+    "MiniMaxH3ImageFamilyPlugin",
     "ModelFamilyPlugin",
     "ModelWorkloadSpec",
     "MpsProbePlugin",

@@ -476,7 +476,9 @@ def _cmd_dense(args: argparse.Namespace) -> None:
             scheduler_name=str(args.scheduler or cfg.get("scheduler", "simple")),
             seed=int(args.seed if args.seed is not None else cfg.get("seed", 9202)),
             clip_name=str(args.clip_name or cfg.get("clip_name", "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors")),
+            clip_path=getattr(args, "clip_path", None) or cfg.get("clip_path"),
             video_vae_name=resolved_video_vae_name,
+            video_vae_path=getattr(args, "video_vae_path", None) or cfg.get("video_vae_path"),
             audio_vae_name=str(args.audio_vae or cfg.get("audio_vae_name", "minimax_h3_audio_vae_fp32.safetensors")),
             fast_video_vae_path=fast_vae_path,
             pruned_loader=bool(not args.no_pruned_loader and cfg.get("pruned_loader", True)),
@@ -720,7 +722,9 @@ def main() -> None:
     p_dense.add_argument("--scheduler", default=None)
     p_dense.add_argument("--seed", type=int, default=None)
     p_dense.add_argument("--clip-name", default=None)
+    p_dense.add_argument("--clip-path", default=None, help="Explicit path to text encoder safetensors (e.g. Qwen3.5-9B TE-PK)")
     p_dense.add_argument("--video-vae", default=None)
+    p_dense.add_argument("--video-vae-path", default=None, help="Explicit path to Video VAE (e.g. H3-VAE-MT)")
     p_dense.add_argument("--audio-vae", default=None)
     p_dense.add_argument("--no-pruned-loader", action="store_true")
     p_dense.add_argument("--keep-gpu-blocks", type=str, default=None)

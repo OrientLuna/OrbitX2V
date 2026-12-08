@@ -141,61 +141,90 @@ class DenseStepCache:
             return self._orig_run_blocks(h, t_emb, mod_segments, layout, transformer_options)
 
         import comfy.ldm.minimax.model as mm_model
-        import comfy.model_prefetch
+        from .streaming import _cuda_device_ctx
 
         st = self._state()
         step_idx, total_steps = self._resolve_step_progress(transformer_options, st, self.default_total_steps)
         in_tail = total_steps is not None and step_idx >= max(0, total_steps - self.tail_steps)
 
-        device = h.device
-        rope_freqs = mm_model.rope_rotation_table(dm_self.rope_freqs(layout.position_ids, device), h.dtype)
-        blocks_list = list(dm_self.blocks)
-        prefetch_queue = comfy.model_prefetch.make_prefetch_queue(blocks_list, device, transformer_options)
-
-        # Always run block 0 faithfully to measure relative dynamics
-        comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, blocks_list[0], malloc_scope="block")
-        b0_out = self._run_block_single(blocks_list[0], 0, h, t_emb, mod_segments, rope_freqs, transformer_options)
-        # CRITICAL: `_mod_gate` mutates `h` in place across blocks[1:]. Clone b0_out NOW before tail executes!
-        b0_snap = b0_out.detach().clone()
-
-        can_skip = (
-            step_idx >= self.warmup_steps
-            and not in_tail
-            and st["prev_b0"] is not None
-            and st["cached_residual"] is not None
-            and st["consec_skips"] < self.max_consecutive_skips
-            and st["prev_b0"].shape == b0_snap.shape
+        streamer = getattr(dm_self, "_orbit_block_streamer", None)
+        dev_ctx = (
+            _cuda_device_ctx(streamer.device if getattr(streamer, "is_cuda", False) else None)
+            if streamer is not None
+            else _cuda_device_ctx(h.device if h.is_cuda else None)
         )
 
-        hit = False
-        if can_skip:
-            diff = (b0_snap - st["prev_b0"]).float().abs().mean()
-            denom = b0_snap.float().abs().mean().clamp(min=1e-6)
-            rel_diff = float((diff / denom).item())
-            if rel_diff < self.thresh:
-                hit = True
-                st["consec_skips"] += 1
+        with dev_ctx:
+            device = h.device
+            rope_freqs = mm_model.rope_rotation_table(dm_self.rope_freqs(layout.position_ids, device), h.dtype)
+            blocks_list = list(dm_self.blocks)
+            if streamer is not None:
+                b0_out = streamer.run_single_block(
+                    0,
+                    lambda idx, blk: self._run_block_single(
+                        blk, idx, h, t_emb, mod_segments, rope_freqs, transformer_options
+                    ),
+                )
+                prefetch_queue = None
+            else:
+                import comfy.model_prefetch
+
+                prefetch_queue = comfy.model_prefetch.make_prefetch_queue(blocks_list, device, transformer_options)
+                # Always run block 0 faithfully to measure relative dynamics
+                comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, blocks_list[0], malloc_scope="block")
+                b0_out = self._run_block_single(blocks_list[0], 0, h, t_emb, mod_segments, rope_freqs, transformer_options)
+
+            # CRITICAL: `_mod_gate` mutates `h` in place across blocks[1:]. Clone b0_out NOW before tail executes!
+            b0_snap = b0_out.detach().clone()
+
+            can_skip = (
+                step_idx >= self.warmup_steps
+                and not in_tail
+                and st["prev_b0"] is not None
+                and st["cached_residual"] is not None
+                and st["consec_skips"] < self.max_consecutive_skips
+                and st["prev_b0"].shape == b0_snap.shape
+            )
+
+            if can_skip:
+                diff = (b0_snap - st["prev_b0"]).float().abs().mean()
+                denom = b0_snap.float().abs().mean().clamp(min=1e-6)
+                rel_diff = float((diff / denom).item())
+                if rel_diff < self.thresh:
+                    st["consec_skips"] += 1
+                    if prefetch_queue is not None:
+                        import comfy.model_prefetch
+
+                        comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, None, malloc_scope="block")
+                    out = b0_snap + st["cached_residual"].to(device=b0_snap.device, dtype=b0_snap.dtype)
+                    with self._lock:
+                        self._stats.steps_total += 1
+                        self._stats.steps_cached += 1
+                    return out
+
+            # Cache miss / warmup / tail: run blocks[1:] cleanly (streamed when active) and store fresh residual
+            h_tail = b0_out
+            if streamer is not None:
+                def _run_tail(idx: int, blk: Any) -> None:
+                    nonlocal h_tail
+                    h_tail = self._run_block_single(blk, idx, h_tail, t_emb, mod_segments, rope_freqs, transformer_options)
+
+                streamer.step_blocks(_run_tail, start_idx=1)
+            else:
+                import comfy.model_prefetch
+
+                for idx in range(1, len(blocks_list)):
+                    blk = blocks_list[idx]
+                    comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, blk, malloc_scope="block")
+                    h_tail = self._run_block_single(blk, idx, h_tail, t_emb, mod_segments, rope_freqs, transformer_options)
                 comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, None, malloc_scope="block")
-                out = b0_snap + st["cached_residual"].to(device=b0_snap.device, dtype=b0_snap.dtype)
-                with self._lock:
-                    self._stats.steps_total += 1
-                    self._stats.steps_cached += 1
-                return out
 
-        # Cache miss / warmup / tail: run blocks[1:] cleanly and store fresh residual
-        h_tail = b0_out
-        for idx in range(1, len(blocks_list)):
-            blk = blocks_list[idx]
-            comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, blk, malloc_scope="block")
-            h_tail = self._run_block_single(blk, idx, h_tail, t_emb, mod_segments, rope_freqs, transformer_options)
-        comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, None, malloc_scope="block")
-
-        st["prev_b0"] = b0_snap
-        st["cached_residual"] = (h_tail - b0_snap).detach().clone()
-        st["consec_skips"] = 0
-        with self._lock:
-            self._stats.steps_total += 1
-        return h_tail
+            st["prev_b0"] = b0_snap
+            st["cached_residual"] = (h_tail - b0_snap).detach().clone()
+            st["consec_skips"] = 0
+            with self._lock:
+                self._stats.steps_total += 1
+            return h_tail
 
     def install(self) -> "DenseStepCache":
         if not self._installed:

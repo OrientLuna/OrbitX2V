@@ -366,6 +366,7 @@ class FixedSlotBlockStreamer:
         self._orig_run_blocks = getattr(dm, "_run_blocks", None)
         if self._orig_run_blocks is not None:
             dm._run_blocks = self._run_blocks_streamed
+        dm._orbit_block_streamer = self
 
     def _pack_single_block(
         self, blk_idx: int, blk: torch.nn.Module
@@ -460,13 +461,34 @@ class FixedSlotBlockStreamer:
                 else:
                     sub._buffers[name] = orig_obj
 
-    def step_blocks(self, run_fn) -> None:
-        """Execute run_fn(block_idx, block) over all blocks with 2-slot double-buffered prefetch."""
+    def run_single_block(self, idx: int, run_fn):
+        """Run a single block (streamed via slot arena when idx >= keep, or directly when resident)."""
+        blk_idx = int(idx)
+        block = self.dm.blocks[blk_idx]
+        if blk_idx < self.keep:
+            return run_fn(blk_idx, block)
         with _cuda_device_ctx(self.device if self.is_cuda else None):
             compute_stream = torch.cuda.current_stream(self.device) if self.is_cuda else None
-            if self.keep < self.n_blocks:
-                self._fill_slot(self.keep, self.keep % 2)
-            for i, block in enumerate(self.dm.blocks):
+            slot = blk_idx % 2
+            self._fill_slot(blk_idx, slot)
+            if self.is_cuda and compute_stream is not None:
+                compute_stream.wait_event(self.ev_h2d_done[slot])
+            self._bind_slot(blk_idx, slot)
+            out = run_fn(blk_idx, block)
+            if self.is_cuda and compute_stream is not None:
+                self.ev_compute_done[slot].record(compute_stream)
+            return out
+
+    def step_blocks(self, run_fn, *, start_idx: int = 0) -> None:
+        """Execute run_fn(block_idx, block) for blocks[start_idx:] with 2-slot double-buffered prefetch."""
+        start = max(0, int(start_idx))
+        first_stream = max(self.keep, start)
+        with _cuda_device_ctx(self.device if self.is_cuda else None):
+            compute_stream = torch.cuda.current_stream(self.device) if self.is_cuda else None
+            if first_stream < self.n_blocks:
+                self._fill_slot(first_stream, first_stream % 2)
+            for i in range(start, self.n_blocks):
+                block = self.dm.blocks[i]
                 if i >= self.keep:
                     slot = i % 2
                     if self.is_cuda and compute_stream is not None:
@@ -479,7 +501,7 @@ class FixedSlotBlockStreamer:
                         self.ev_compute_done[slot].record(compute_stream)
                 else:
                     run_fn(i, block)
-            if self.is_cuda and self.keep < self.n_blocks and compute_stream is not None:
+            if self.is_cuda and first_stream < self.n_blocks and compute_stream is not None:
                 compute_stream.wait_stream(self.copy_stream)
                 compute_stream.synchronize()
 
@@ -498,6 +520,8 @@ class FixedSlotBlockStreamer:
             return h
 
     def close(self) -> None:
+        if getattr(self, "dm", None) is not None and getattr(self.dm, "_orbit_block_streamer", None) is self:
+            delattr(self.dm, "_orbit_block_streamer")
         if getattr(self, "_orig_run_blocks", None) is not None and getattr(self, "dm", None) is not None:
             self.dm._run_blocks = self._orig_run_blocks
             self._orig_run_blocks = None
