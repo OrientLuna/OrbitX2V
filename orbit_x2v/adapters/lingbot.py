@@ -716,9 +716,18 @@ class LingBotMoEAdapter:
                 if layer.cold_pos_dev is not None:
                     layer.cold_pos_dev = layer.cold_pos_dev.to(dev)
             if getattr(self, "_deferred_probe_attn", False):
-                from .hardware import probe_attention_backends
+                if dev.type == "cuda" and torch.cuda.is_available():
+                    from ..hardware import _resolve_attn_backend, probe_attention_backends
 
-                self.resolved_attn_backend = probe_attention_backends(dev.index if dev.index is not None else 0)
+                    best_exact, best_fast, fp8_speedup = probe_attention_backends(
+                        dev.index if dev.index is not None else 0
+                    )
+                    self.hw.best_exact_attn_backend = best_exact
+                    self.hw.best_fast_attn_backend = best_fast
+                    self.hw.sage_fp8_speedup = fp8_speedup
+                    self.resolved_attn_backend = _resolve_attn_backend(
+                        self.hw, precision_mode=self.precision_mode, attn_backend="auto"
+                    )
                 self._deferred_probe_attn = False
             self.store.tier1_allocated_bytes = total_gpu_bytes
             self.engine = LayerStreamingEngine(
