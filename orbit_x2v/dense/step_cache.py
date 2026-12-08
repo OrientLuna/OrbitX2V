@@ -49,18 +49,32 @@ class DenseStepCache:
             self._model_ref = weakref.ref(model_obj) if model_obj is not None else None
         except TypeError:
             self._model_ref = None
+        try:
+            self._mp_ref = weakref.ref(model_patcher) if model_patcher is not None and model_patcher is not self.dm else None
+        except TypeError:
+            self._mp_ref = None
 
+        self._max_branch_states = 4
+        self._wrapped_hook_attrs: list[tuple[Any, str, Any, Any]] = []
+        self._hook_cb_key = f"_orbit_step_cache_epoch_{id(self)}"
         self._orig_run_blocks = getattr(self.dm, "_orbit_step_cache_orig_run_blocks", self.dm._run_blocks)
         self._tls = threading.local()
         self._stats = StepCacheStats()
         self._lock = threading.Lock()
         self._installed = False
 
-    def _current_weight_sig(self, dm_self: Any) -> tuple[int, Any]:
+    def _current_weight_sig(self, dm_self: Any) -> tuple[int, Any, int, int]:
         m_obj = self._model_ref() if self._model_ref is not None else None
+        mp_cur = getattr(m_obj, "current_patcher", None) if m_obj is not None else None
+        if mp_cur is None and self._mp_ref is not None:
+            mp_cur = self._mp_ref()
+        cur_hooks = getattr(mp_cur, "current_hooks", None) if mp_cur is not None else None
+        hb = getattr(mp_cur, "hook_backup", None) if mp_cur is not None else None
         return (
             int(getattr(dm_self, "_orbit_weight_epoch", 0)),
             getattr(m_obj, "current_weight_patches_uuid", None) if m_obj is not None else None,
+            id(cur_hooks) if cur_hooks is not None else 0,
+            len(hb) if isinstance(hb, dict) else 0,
         )
 
     def _state(self, branch_key: Any = "__default__") -> dict[str, Any]:
@@ -68,7 +82,7 @@ class DenseStepCache:
         if states is None:
             states = {}
             self._tls.states = states
-        st = states.get(branch_key)
+        st = states.pop(branch_key, None)
         if st is None:
             st = {
                 "prev_b0": None,
@@ -80,7 +94,14 @@ class DenseStepCache:
                 "steps_cached": 0,
                 "weight_sig": None,
             }
-            states[branch_key] = st
+        states[branch_key] = st
+        while len(states) > self._max_branch_states:
+            old_k = next(iter(states))
+            if old_k == branch_key:
+                break
+            old_st = states.pop(old_k)
+            old_st["prev_b0"] = None
+            old_st["cached_residual"] = None
         return st
 
     def _resolve_branch_key(self, transformer_options: dict[str, Any] | None) -> Any:
@@ -99,6 +120,10 @@ class DenseStepCache:
             cur_s = round(float(cur_sigma_t.flatten()[0].item()), 6)
             last_s = getattr(self._tls, "last_call_sigma", None)
             counts = getattr(self._tls, "same_sigma_counts", None)
+            if last_s is not None and cur_s > last_s + 1e-6:
+                states = getattr(self._tls, "states", None)
+                if isinstance(states, dict):
+                    states.clear()
             if last_s is None or abs(cur_s - last_s) > 1e-6 or counts is None:
                 counts = {}
                 self._tls.last_call_sigma = cur_s
@@ -268,6 +293,8 @@ class DenseStepCache:
                     if prefetch_queue is not None:
                         import comfy.model_prefetch
 
+                        if isinstance(prefetch_queue, list) and len(prefetch_queue) > 1:
+                            prefetch_queue[:] = [prefetch_queue[0], None]
                         comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, None, malloc_scope="block")
                     out = b0_snap + st["cached_residual"].to(device=b0_snap.device, dtype=b0_snap.dtype)
                     with self._lock:
@@ -310,6 +337,99 @@ class DenseStepCache:
                 self._stats.steps_total += 1
             return h_tail
 
+    def _install_hook_epoch_guards(self) -> None:
+        mp = self._mp_ref() if self._mp_ref is not None else None
+        if mp is None:
+            return
+        try:
+            dm_ref = weakref.ref(self.dm)
+        except TypeError:
+            return
+        mp_ref = self._mp_ref
+
+        hook_attrs = (
+            ("patch_hooks", "unpatch_hooks")
+            if callable(getattr(mp, "patch_hooks", None))
+            else ("unpatch_hooks", "apply_hooks")
+        )
+        for attr_name in hook_attrs:
+            orig_attr = getattr(mp, attr_name, None)
+            if not callable(orig_attr) or getattr(orig_attr, "_orbit_step_cache_epoch_wrapper", False):
+                continue
+            is_meth = getattr(orig_attr, "__self__", None) is mp and hasattr(orig_attr, "__func__")
+            orig_fn = orig_attr.__func__ if is_meth else orig_attr
+
+            def _make_wrapper(_attr: str, _fn: Any, _is_m: bool):
+                def _epoch_hook_wrapper(*hargs, **hkwargs):
+                    mp_cur = mp_ref() if mp_ref is not None else None
+                    if _is_m and mp_cur is None:
+                        return None
+                    if _attr == "unpatch_hooks":
+                        noop = bool(mp_cur is not None and hasattr(mp_cur, "hook_backup") and not mp_cur.hook_backup)
+                    elif _attr == "patch_hooks":
+                        hooks_arg = hkwargs.get("hooks", hargs[0] if len(hargs) > 0 else None)
+                        noop = bool(
+                            hooks_arg is None
+                            and mp_cur is not None
+                            and hasattr(mp_cur, "hook_backup")
+                            and not mp_cur.hook_backup
+                        )
+                    else:
+                        noop = False
+                    try:
+                        return _fn(mp_cur, *hargs, **hkwargs) if _is_m else _fn(*hargs, **hkwargs)
+                    finally:
+                        if not noop:
+                            dm_obj = dm_ref()
+                            if dm_obj is not None:
+                                dm_obj._orbit_weight_epoch = int(getattr(dm_obj, "_orbit_weight_epoch", 0)) + 1
+
+                _epoch_hook_wrapper._orbit_step_cache_epoch_wrapper = True
+                return _epoch_hook_wrapper
+
+            wrapper = _make_wrapper(attr_name, orig_fn, is_meth)
+            setattr(mp, attr_name, wrapper)
+            self._wrapped_hook_attrs.append((mp_ref, attr_name, orig_attr, wrapper))
+
+        add_cb = getattr(mp, "add_callback_with_key", None)
+        if callable(add_cb):
+            try:
+                from comfy.patcher_extension import CallbacksMP  # type: ignore
+
+                cb_type = CallbacksMP.ON_APPLY_HOOKS
+            except ImportError:
+                cb_type = "on_apply_hooks"
+
+            def _on_apply_hooks_bump(_mp_cb: Any, _hooks: Any) -> None:
+                dm_obj = dm_ref()
+                if dm_obj is not None:
+                    dm_obj._orbit_weight_epoch = int(getattr(dm_obj, "_orbit_weight_epoch", 0)) + 1
+
+            try:
+                add_cb(cb_type, self._hook_cb_key, _on_apply_hooks_bump)
+            except Exception:
+                pass
+
+    def _remove_hook_epoch_guards(self) -> None:
+        for obj_ref, attr_name, orig_attr, wrapper in self._wrapped_hook_attrs:
+            obj = obj_ref() if obj_ref is not None else None
+            if obj is not None and getattr(obj, attr_name, None) is wrapper:
+                setattr(obj, attr_name, orig_attr)
+        self._wrapped_hook_attrs.clear()
+        mp = self._mp_ref() if self._mp_ref is not None else None
+        rem_cb = getattr(mp, "remove_callbacks_with_key", None) if mp is not None else None
+        if callable(rem_cb):
+            try:
+                from comfy.patcher_extension import CallbacksMP  # type: ignore
+
+                cb_type = CallbacksMP.ON_APPLY_HOOKS
+            except ImportError:
+                cb_type = "on_apply_hooks"
+            try:
+                rem_cb(cb_type, self._hook_cb_key)
+            except Exception:
+                pass
+
     def install(self) -> "DenseStepCache":
         if not self._installed:
             cache = self
@@ -319,11 +439,13 @@ class DenseStepCache:
 
             self.dm._orbit_step_cache_orig_run_blocks = self._orig_run_blocks
             self.dm._run_blocks = types.MethodType(_bound_run, self.dm)
+            self._install_hook_epoch_guards()
             self._installed = True
         return self
 
     def uninstall(self) -> None:
         if self._installed:
+            self._remove_hook_epoch_guards()
             restore_fn = getattr(self.dm, "_orbit_step_cache_orig_run_blocks", self._orig_run_blocks)
             if hasattr(self.dm, "_orbit_step_cache_orig_run_blocks"):
                 delattr(self.dm, "_orbit_step_cache_orig_run_blocks")

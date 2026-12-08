@@ -1162,6 +1162,141 @@ def test_step_cache_invalidates_on_weight_epoch_change(monkeypatch) -> None:
         streamer.close()
 
 
+def test_step_cache_standalone_hooks_bounded_lru_and_prefetch_pruning(monkeypatch) -> None:
+    """Round-13 regressions: standalone hook invalidation, bounded LRU/trajectory clearing, and zero skipped-block prefetch pins."""
+    import sys
+    import types
+    from orbit_x2v.dense.step_cache import install_dense_step_cache
+
+    pinned_modules: list[Any] = []
+    cleaned_modules: list[Any] = []
+
+    def _fake_prefetch_pop(queue, device, module, *_a, **_kw):
+        if queue is None:
+            return
+        consumed = queue.pop(0)
+        if consumed is not None:
+            cleaned_modules.append(consumed[1])
+        nxt = queue[0]
+        if nxt is not None:
+            pinned_modules.append(nxt)
+            queue[0] = (None, (nxt, [nxt]))
+
+    comfy_mod = types.ModuleType("comfy")
+    comfy_ldm = types.ModuleType("comfy.ldm")
+    comfy_mm_pkg = types.ModuleType("comfy.ldm.minimax")
+    comfy_mm_model = types.ModuleType("comfy.ldm.minimax.model")
+    comfy_mm_model.rope_rotation_table = lambda rf, _dt: rf
+    comfy_prefetch = types.ModuleType("comfy.model_prefetch")
+    comfy_prefetch.make_prefetch_queue = lambda blks, *_a, **_kw: [None, *blks, None]
+    comfy_prefetch.prefetch_queue_pop = _fake_prefetch_pop
+    comfy_mod.ldm = comfy_ldm
+    comfy_mod.model_prefetch = comfy_prefetch
+    comfy_ldm.minimax = comfy_mm_pkg
+    comfy_mm_pkg.model = comfy_mm_model
+    for mod_name, mod_obj in (
+        ("comfy", comfy_mod),
+        ("comfy.ldm", comfy_ldm),
+        ("comfy.ldm.minimax", comfy_mm_pkg),
+        ("comfy.ldm.minimax.model", comfy_mm_model),
+        ("comfy.model_prefetch", comfy_prefetch),
+    ):
+        monkeypatch.setitem(sys.modules, mod_name, mod_obj)
+
+    class _Blk(torch.nn.Module):
+        def __init__(self, val: float) -> None:
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.full((2, 2), val, dtype=torch.float32), requires_grad=False)
+
+        def forward(self, h, *_a, **_kw):
+            return h * self.weight.mean()
+
+    class _DM(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.blocks = torch.nn.ModuleList([_Blk(2.0), _Blk(3.0)])
+
+        def rope_freqs(self, pos_ids, _dev):
+            return pos_ids
+
+        def _run_blocks(self, h, t_emb, mod_segments, layout, transformer_options):
+            for blk in self.blocks:
+                h = blk(h, t_emb, mod_segments, None, transformer_options=transformer_options)
+            return h
+
+    class _StandaloneHookMP:
+        def __init__(self, dm_mod) -> None:
+            self.model = types.SimpleNamespace(diffusion_model=dm_mod, current_weight_patches_uuid=None)
+            self.current_hooks = None
+            self.hook_backup = {}
+
+        def patch_hooks(self, hooks) -> None:
+            dm_local = self.model.diffusion_model
+            if hooks is not None:
+                if "b1" not in self.hook_backup:
+                    self.hook_backup["b1"] = dm_local.blocks[1].weight.data.clone()
+                with torch.no_grad():
+                    dm_local.blocks[1].weight.fill_(float(hooks))
+            else:
+                self.unpatch_hooks()
+            self.current_hooks = hooks
+
+        def unpatch_hooks(self) -> None:
+            dm_local = self.model.diffusion_model
+            if "b1" in self.hook_backup:
+                with torch.no_grad():
+                    dm_local.blocks[1].weight.copy_(self.hook_backup.pop("b1"))
+            self.current_hooks = None
+
+        def apply_hooks(self, hooks, force_apply: bool = False) -> dict:
+            if self.current_hooks == hooks and (not force_apply or hooks is None):
+                return {}
+            self.patch_hooks(hooks)
+            return {}
+
+    dm = _DM()
+    mp = _StandaloneHookMP(dm)
+    cache = install_dense_step_cache(mp, thresh=0.1, warmup_steps=1, tail_steps=0, max_consecutive_skips=4, total_steps=10)
+    try:
+        layout = types.SimpleNamespace(position_ids=torch.zeros((1, 1)))
+        x = torch.ones((2, 2), dtype=torch.float32)
+
+        # Warm cache & trigger 1 cache hit; prefetch must pin ONLY block 0 on skip (NOT block 1!)
+        y0 = dm._run_blocks(x.clone(), None, None, layout, {})
+        assert torch.allclose(y0, torch.full((2, 2), 6.0))
+        pinned_modules.clear()
+        cleaned_modules.clear()
+        y1 = dm._run_blocks(x.clone(), None, None, layout, {})
+        assert torch.allclose(y1, torch.full((2, 2), 6.0))
+        assert cache.stats.steps_cached == 1
+        assert pinned_modules == [dm.blocks[0]]
+        assert len(cleaned_modules) == 1 and cleaned_modules[0][0] is dm.blocks[0]
+
+        # P1 #2: Standalone patch_hooks/apply_hooks without streamer invalidates cache immediately
+        mp.apply_hooks(5.0)
+        y2 = dm._run_blocks(x.clone(), None, None, layout, {})
+        assert torch.allclose(y2, torch.full((2, 2), 10.0))
+        assert cache.stats.steps_cached == 1
+
+        mp.apply_hooks(None)
+        y3 = dm._run_blocks(x.clone(), None, None, layout, {})
+        assert torch.allclose(y3, torch.full((2, 2), 6.0))
+
+        # P2 #3: 10 interrupted trajectories with distinct UUIDs stay bounded (<= _max_branch_states=4)
+        for idx in range(10):
+            dm._run_blocks(x.clone(), None, None, layout, {"uuids": f"job-{idx}"})
+        assert len(cache._tls.states) <= cache._max_branch_states
+
+        # P2 #3b: rising sigma across jobs clears previous interrupted branch states immediately
+        sched = torch.tensor([10.0, 5.0, 1.0])
+        dm._run_blocks(x.clone(), None, None, layout, {"uuids": "a", "sample_sigmas": sched, "sigmas": torch.tensor([10.0])})
+        dm._run_blocks(x.clone(), None, None, layout, {"uuids": "a", "sample_sigmas": sched, "sigmas": torch.tensor([5.0])})
+        dm._run_blocks(x.clone(), None, None, layout, {"uuids": "b", "sample_sigmas": sched, "sigmas": torch.tensor([10.0])})
+        assert len(cache._tls.states) == 1
+    finally:
+        cache.uninstall()
+
+
 if __name__ == "__main__":
     test_sequence_chunked_mlp_exact_cpu()
     test_mmap_host_pinned_region_cpu_slicing()
