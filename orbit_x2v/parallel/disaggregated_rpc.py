@@ -44,7 +44,10 @@ def unpack_tensor_bundle(blob: bytes) -> tuple[dict[str, torch.Tensor], dict[str
         raise ValueError("Corrupt safetensors header: __metadata__ must be an object")
     metadata = {str(k): str(v) for k, v in raw_meta.items()}
     has_tensors = any(k != "__metadata__" for k in header)
-    tensors = st_load_bytes(blob) if has_tensors else {}
+    try:
+        tensors = st_load_bytes(blob) if has_tensors else {}
+    except Exception as exc:
+        raise ValueError(f"Corrupt safetensors wire payload: {exc}") from exc
     return tensors, metadata
 
 

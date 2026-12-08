@@ -359,6 +359,8 @@ class MiniMaxH3Runner:
 
         orig_argv = list(sys.argv)
         boot_argv = [orig_argv[0], "--models-directory", str(self.models_dir), "--disable-comfy-compiler"]
+        if self.device.type == "cpu":
+            boot_argv.append("--cpu")
         if enable_fast_disk:
             boot_argv.append("--fast-disk")
         if use_highvram:
@@ -368,6 +370,8 @@ class MiniMaxH3Runner:
             import comfy.cli_args
             comfy.cli_args.args.models_directory = str(self.models_dir)
             comfy.cli_args.args.disable_comfy_compiler = True
+            if self.device.type == "cpu":
+                comfy.cli_args.args.cpu = True
             if enable_fast_disk:
                 comfy.cli_args.args.fast_disk = True
             if use_highvram:
@@ -397,6 +401,12 @@ class MiniMaxH3Runner:
     ) -> None:
         import comfy.model_management
         from ..pinned_memory import fadvise_dontneed
+
+        is_explicit_cpu = runtime is not None and getattr(runtime, "backend_name", None) == "cpu"
+        if runtime is None:
+            from ..backends.runtime import get_device_runtime
+
+            runtime = get_device_runtime("auto")
 
         if discard_models:
             # Drop only runner-owned models (or all when un-scoped) without spilling multi-GB back to CPU.
@@ -445,21 +455,17 @@ class MiniMaxH3Runner:
                 mp = None
                 lm = None
             del loaded, to_drop
-        else:
+        elif not is_explicit_cpu:
             comfy.model_management.unload_all_models()
 
-        comfy.model_management.soft_empty_cache()
+        if not is_explicit_cpu:
+            comfy.model_management.soft_empty_cache()
         if drop_cache_paths:
             from .loader import _should_drop_page_cache
 
             for p in drop_cache_paths:
                 if p and _should_drop_page_cache(p):
                     fadvise_dontneed(p)
-        if runtime is None:
-            from ..backends.runtime import get_device_runtime
-
-            runtime = get_device_runtime("auto")
-
         gc.collect()
         _malloc_trim_linux()
         runtime.empty_cache()

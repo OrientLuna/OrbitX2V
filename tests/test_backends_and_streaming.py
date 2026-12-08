@@ -808,6 +808,20 @@ def test_round4_fusion_kernels_bidirectional_uninstall_and_rpc_limits(monkeypatc
     with StageRPCServer({"fail_val": _raise_val}, host="127.0.0.1", port=0, max_payload_bytes=32, max_inflight=2) as srv:
         assert srv.max_payload_bytes == 32
         cli = StageRPCClient(srv.base_url, bypass_proxy=True)
+        # 66-byte payload exceeds max_payload_bytes=32 -> 413
+        bad_desc_hdr = b'{"x":{"dtype":"F32","shape":[4],"data_offsets":[0,99999]}}'
+        bad_desc_blob = struct.pack("<Q", len(bad_desc_hdr)) + bad_desc_hdr
+        req413_small = urllib.request.Request(
+            f"{srv.base_url}/stage/fail_val",
+            data=bad_desc_blob,
+            headers={"Content-Type": "application/octet-stream", "Content-Length": str(len(bad_desc_blob))},
+            method="POST",
+        )
+        with _pytest.raises(urllib.error.HTTPError) as e413_small:
+            cli._opener.open(req413_small, timeout=5.0)
+        assert e413_small.value.code == 413
+
+        srv.max_payload_bytes = 256
         # Header non-dict -> 400
         req400 = urllib.request.Request(
             f"{srv.base_url}/stage/fail_val",
@@ -818,6 +832,17 @@ def test_round4_fusion_kernels_bidirectional_uninstall_and_rpc_limits(monkeypatc
         with _pytest.raises(urllib.error.HTTPError) as e400:
             cli._opener.open(req400, timeout=5.0)
         assert e400.value.code == 400
+
+        # Valid JSON header with out-of-range tensor offset (SafetensorError) -> 400 (not 500)
+        req400_st = urllib.request.Request(
+            f"{srv.base_url}/stage/fail_val",
+            data=bad_desc_blob,
+            headers={"Content-Type": "application/octet-stream", "Content-Length": str(len(bad_desc_blob))},
+            method="POST",
+        )
+        with _pytest.raises(urllib.error.HTTPError) as e400_st:
+            cli._opener.open(req400_st, timeout=5.0)
+        assert e400_st.value.code == 400
 
         # Valid empty safetensors bundle -> handler ValueError -> 500
         empty_hdr = b"{}"

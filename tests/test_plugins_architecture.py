@@ -835,3 +835,25 @@ def test_round4_mi350_rocm_vendor_gate_and_lingbot_defer_gpu(monkeypatch) -> Non
     assert fake_adapter._gpu_tiers_ready is True
     assert fake_adapter._deferred_streaming_store is False
     assert fake_adapter.store.tier1_allocated_bytes > 0
+
+    # 3. Real ExactPinnedPool registered_bytes property works without TypeError; CPU _clear_vram isolates ComfyUI CUDA globals
+    from orbit_x2v.backends.runtime import CpuDeviceRuntime
+    from orbit_x2v.dense.runner import MiniMaxH3Runner
+    from orbit_x2v.pinned_memory import ExactPinnedPool
+
+    real_pool = ExactPinnedPool()
+    assert isinstance(real_pool.registered_bytes, int)
+    _ = real_pool.alloc(64, pin=False)
+    assert real_pool.registered_bytes == 0
+
+    mm_calls: list[str] = []
+    fake_mm = types.ModuleType("comfy.model_management")
+    fake_mm.current_loaded_models = []
+    fake_mm.unload_all_models = lambda: mm_calls.append("unload_all_models")
+    fake_mm.soft_empty_cache = lambda: mm_calls.append("soft_empty_cache")
+    fake_comfy = types.ModuleType("comfy")
+    fake_comfy.model_management = fake_mm
+    monkeypatch.setitem(sys.modules, "comfy", fake_comfy)
+    monkeypatch.setitem(sys.modules, "comfy.model_management", fake_mm)
+    MiniMaxH3Runner._clear_vram(discard_models=False, runtime=CpuDeviceRuntime())
+    assert mm_calls == []

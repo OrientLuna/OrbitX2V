@@ -229,8 +229,8 @@ class LingBotMoEAdapter:
         is_uma_host = bool(uma_pol is not None and uma_pol.is_unified_memory)
         hw = detect_hardware(
             dev_idx,
-            measure_pcie=measure_pcie,
-            probe_attention=(attn_backend == "auto"),
+            measure_pcie=(measure_pcie and not defer_gpu_alloc),
+            probe_attention=(attn_backend == "auto" and not defer_gpu_alloc),
         )
         if (
             torch.cuda.is_available()
@@ -470,9 +470,9 @@ class LingBotMoEAdapter:
 
                     eff_pin = (not is_uma_host) and (HostMemoryManager.effective_host_available_bytes() >= offset * 2 + 2 * (1024**3))
                     if plan.use_exact_page_pinning:
-                        reg_before = pinned_pool.registered_bytes()
+                        reg_before = pinned_pool.registered_bytes
                         flat_host = pinned_pool.alloc(offset, pin=eff_pin)
-                        did_pin = bool(pinned_pool.registered_bytes() > reg_before)
+                        did_pin = bool(pinned_pool.registered_bytes > reg_before)
                     else:
                         use_torch_pin = bool(eff_pin and torch.cuda.is_available() and dev.type == "cuda")
                         flat_host = torch.empty((offset,), dtype=torch.uint8, pin_memory=use_torch_pin)
@@ -553,6 +553,7 @@ class LingBotMoEAdapter:
             adapter.engine = None
             adapter._gpu_tiers_ready = False
             adapter._deferred_streaming_store = True
+            adapter._deferred_probe_attn = bool(attn_backend == "auto")
         else:
             adapter.engine = LayerStreamingEngine(
                 store,
@@ -562,6 +563,7 @@ class LingBotMoEAdapter:
             )
             adapter._gpu_tiers_ready = True
             adapter._deferred_streaming_store = False
+            adapter._deferred_probe_attn = False
             _release_cuda_cache()
         return adapter
 
@@ -713,6 +715,11 @@ class LingBotMoEAdapter:
                     layer.gpu_pos_dev = layer.gpu_pos_dev.to(dev)
                 if layer.cold_pos_dev is not None:
                     layer.cold_pos_dev = layer.cold_pos_dev.to(dev)
+            if getattr(self, "_deferred_probe_attn", False):
+                from .hardware import probe_attention_backends
+
+                self.resolved_attn_backend = probe_attention_backends(dev.index if dev.index is not None else 0)
+                self._deferred_probe_attn = False
             self.store.tier1_allocated_bytes = total_gpu_bytes
             self.engine = LayerStreamingEngine(
                 self.store,
