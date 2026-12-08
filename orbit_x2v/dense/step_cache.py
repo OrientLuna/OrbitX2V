@@ -12,6 +12,18 @@ from typing import Any
 import torch
 
 
+def _safe_version(t: Any) -> int:
+    if t is None:
+        return 0
+    is_inf = getattr(t, "is_inference", None)
+    if callable(is_inf) and is_inf():
+        return 0
+    try:
+        return int(getattr(t, "_version", 0))
+    except RuntimeError:
+        return 0
+
+
 _COMFY_MP_EPOCH_PATCHED_IDS: set[int] = set()
 
 
@@ -124,11 +136,11 @@ class DenseStepCache:
                     tail_versions.append(
                         (
                             id(p),
-                            int(getattr(p, "_version", 0)),
+                            _safe_version(p),
                             id(q) if q is not None else 0,
-                            int(getattr(q, "_version", 0)) if q is not None else 0,
+                            _safe_version(q),
                             id(s) if s is not None else 0,
-                            int(getattr(s, "_version", 0)) if s is not None else 0,
+                            _safe_version(s),
                         )
                     )
             bufs_fn = getattr(blk, "buffers", None)
@@ -139,11 +151,11 @@ class DenseStepCache:
                     tail_versions.append(
                         (
                             id(b),
-                            int(getattr(b, "_version", 0)),
+                            _safe_version(b),
                             id(q) if q is not None else 0,
-                            int(getattr(q, "_version", 0)) if q is not None else 0,
+                            _safe_version(q),
                             id(s) if s is not None else 0,
-                            int(getattr(s, "_version", 0)) if s is not None else 0,
+                            _safe_version(s),
                         )
                     )
         return (

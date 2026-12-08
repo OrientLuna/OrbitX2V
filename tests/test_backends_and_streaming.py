@@ -1355,6 +1355,70 @@ def test_lingbot_adapter_closed_state_guard() -> None:
         assert "closed" in str(exc).lower()
 
 
+def test_step_cache_inference_mode_tensors_no_version_error(monkeypatch) -> None:
+    """Round-15 P1 #1 regression: inference-mode weights inside torch.inference_mode() must not raise _version RuntimeError."""
+    import sys
+    import types
+    from orbit_x2v.dense.step_cache import install_dense_step_cache
+
+    comfy_mod = types.ModuleType("comfy")
+    comfy_ldm = types.ModuleType("comfy.ldm")
+    comfy_mm_pkg = types.ModuleType("comfy.ldm.minimax")
+    comfy_mm_model = types.ModuleType("comfy.ldm.minimax.model")
+    comfy_mm_model.rope_rotation_table = lambda rf, _dt: rf
+    comfy_prefetch = types.ModuleType("comfy.model_prefetch")
+    comfy_prefetch.make_prefetch_queue = lambda *_a, **_kw: None
+    comfy_prefetch.prefetch_queue_pop = lambda *_a, **_kw: None
+    comfy_mod.ldm = comfy_ldm
+    comfy_mod.model_prefetch = comfy_prefetch
+    comfy_ldm.minimax = comfy_mm_pkg
+    comfy_mm_pkg.model = comfy_mm_model
+    for mod_name, mod_obj in (
+        ("comfy", comfy_mod),
+        ("comfy.ldm", comfy_ldm),
+        ("comfy.ldm.minimax", comfy_mm_pkg),
+        ("comfy.ldm.minimax.model", comfy_mm_model),
+        ("comfy.model_prefetch", comfy_prefetch),
+    ):
+        monkeypatch.setitem(sys.modules, mod_name, mod_obj)
+
+    class _Blk(torch.nn.Module):
+        def __init__(self, fill_val: float) -> None:
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.full((2, 2), fill_val, dtype=torch.float32), requires_grad=False)
+
+        def forward(self, h, *_a, **_kw):
+            return h * self.weight.mean()
+
+    class _DM(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.blocks = torch.nn.ModuleList([_Blk(2.0), _Blk(3.0)])
+
+        def rope_freqs(self, pos_ids, _dev):
+            return pos_ids
+
+        def _run_blocks(self, h, t_emb, mod_segments, layout, transformer_options):
+            for blk in self.blocks:
+                h = blk(h, t_emb, mod_segments, None, transformer_options=transformer_options)
+            return h
+
+    with torch.inference_mode():
+        dm = _DM()
+        mp = types.SimpleNamespace(model=types.SimpleNamespace(diffusion_model=dm, current_weight_patches_uuid=None))
+        cache = install_dense_step_cache(mp, thresh=0.1, warmup_steps=1, tail_steps=0, max_consecutive_skips=4, total_steps=10)
+        try:
+            layout = types.SimpleNamespace(position_ids=torch.zeros((1, 1)))
+            x = torch.ones((2, 2), dtype=torch.float32)
+            y0 = dm._run_blocks(x.clone(), None, None, layout, {})
+            y1 = dm._run_blocks(x.clone(), None, None, layout, {})
+            assert torch.allclose(y0, torch.full((2, 2), 6.0))
+            assert torch.allclose(y1, torch.full((2, 2), 6.0))
+            assert cache.stats.steps_cached == 1
+        finally:
+            cache.uninstall()
+
+
 if __name__ == "__main__":
     test_sequence_chunked_mlp_exact_cpu()
     test_mmap_host_pinned_region_cpu_slicing()
