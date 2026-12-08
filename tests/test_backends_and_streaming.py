@@ -80,6 +80,19 @@ def test_sequence_chunked_mlp_exact_cpu() -> None:
     assert not torch.allclose(y_orig, y_copy)
     assert torch.allclose(y_copy, mlp_copy._orbit_orig_mlp_forward(x_probe), atol=1e-5)
 
+    # Round-8 P2 regression: instance-level 1-arg wrapper must NOT fail with TypeError after chunk installation
+    class _InstBlk(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.mlp = torch.nn.Module()
+            self.mlp.forward = lambda t: t + 1.0
+
+    dm_inst = torch.nn.Module()
+    dm_inst.blocks = torch.nn.ModuleList([_InstBlk()])
+    assert install_sequence_chunked_mlp(dm_inst, chunk_size=2) == 1
+    out_inst = dm_inst.blocks[0].mlp(torch.ones((5, 4)))
+    assert torch.allclose(out_inst, torch.full((5, 4), 2.0))
+
 
 def test_mmap_host_pinned_region_cpu_slicing() -> None:
     arr = torch.arange(0, 1024, dtype=torch.float32).reshape(32, 32)

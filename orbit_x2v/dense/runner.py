@@ -577,16 +577,19 @@ class MiniMaxH3Runner:
         key = f"unet:{unet_path.resolve()}:pruned={bool(pruned_loader)}"
         if self.resident and key in self._resident_cache:
             return self._resident_cache[key]
+        unet_opts: dict[str, Any] = {"load_device": self.device}
+        if not self.resident:
+            unet_opts["offload_device"] = torch.device("cpu")
         if pruned_loader:
             from .loader import load_pruned_diffusion_model
 
             mp = load_pruned_diffusion_model(
                 unet_path,
-                model_options={"load_device": self.device},
+                model_options=unet_opts,
                 parallel_workers=int(parallel_workers),
             )
         else:
-            mp = comfy.sd.load_diffusion_model(str(unet_path), model_options={"load_device": self.device})
+            mp = comfy.sd.load_diffusion_model(str(unet_path), model_options=unet_opts)
         self._track_owned(mp)
         if self.resident:
             self._resident_cache[key] = mp

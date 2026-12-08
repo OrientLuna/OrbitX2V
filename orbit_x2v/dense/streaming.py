@@ -92,7 +92,10 @@ class SequenceChunkedMLP(torch.nn.Module):
 def _chunked_mlp_bound_forward(self: torch.nn.Module, x: torch.Tensor) -> torch.Tensor:
     orig_fn = getattr(self, "_orbit_orig_mlp_fn", None)
     if callable(orig_fn):
-        orig_call = orig_fn.__get__(self, type(self)) if hasattr(orig_fn, "__get__") else orig_fn
+        if getattr(self, "_orbit_orig_mlp_is_bound", False) and hasattr(orig_fn, "__get__"):
+            orig_call = orig_fn.__get__(self, type(self))
+        else:
+            orig_call = orig_fn
     else:
         orig_call = type(self).forward.__get__(self, type(self))
     return _run_chunked_mlp_forward(orig_call, int(getattr(self, "chunk_size", 0)), x)
@@ -114,11 +117,15 @@ def install_sequence_chunked_mlp(model_patcher: Any, chunk_size: int = 16384) ->
                 mod.chunk_size = int(chunk_size)
             else:
                 orig_forward = mod.forward
-                orig_fn = getattr(orig_forward, "__func__", orig_forward)
-                mod._orbit_orig_mlp_fn = orig_fn
-                mod._orbit_orig_mlp_forward = (
-                    types.MethodType(orig_fn, mod) if getattr(orig_forward, "__self__", None) is mod else orig_forward
-                )
+                if getattr(orig_forward, "__self__", None) is mod:
+                    orig_fn = orig_forward.__func__
+                    mod._orbit_orig_mlp_fn = orig_fn
+                    mod._orbit_orig_mlp_is_bound = True
+                    mod._orbit_orig_mlp_forward = types.MethodType(orig_fn, mod)
+                else:
+                    mod._orbit_orig_mlp_fn = orig_forward
+                    mod._orbit_orig_mlp_is_bound = False
+                    mod._orbit_orig_mlp_forward = orig_forward
                 mod.chunk_size = int(chunk_size)
                 mod.forward = types.MethodType(_chunked_mlp_bound_forward, mod)
                 count += 1
