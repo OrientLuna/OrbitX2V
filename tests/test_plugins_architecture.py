@@ -742,3 +742,50 @@ def test_p0_p1_remediation_cgroup_moe_honesty_registry_and_selftest(tmp_path: Pa
 
     st_res = run_selftest()
     assert st_res["passed"] is True
+
+
+def test_round3_rocm_fp8_probe_recommender_and_cli_probe(monkeypatch, tmp_path) -> None:
+    import types
+    import torch
+    from orbit_x2v.cli import _scan_safetensors_dir
+    from orbit_x2v.plugins.hardware_probe import RocmProbePlugin
+
+    # 1. RocmProbePlugin excludes RDNA3 (11,0) from FP8, enables CDNA3 (9,4 -> e4m3fnuz) and RDNA4 (12,0 -> e4m3fn)
+    fake_props = {
+        0: types.SimpleNamespace(name="Radeon RX 7900 XTX", major=11, minor=0, multi_processor_count=96, total_memory=24 * (1024**3), integrated=False),
+        1: types.SimpleNamespace(name="AMD Instinct MI300X", major=9, minor=4, multi_processor_count=304, total_memory=192 * (1024**3), integrated=False),
+        2: types.SimpleNamespace(name="Radeon RDNA4", major=12, minor=0, multi_processor_count=64, total_memory=16 * (1024**3), integrated=False),
+    }
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 3)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda idx: fake_props[idx])
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda idx: (fake_props[idx].total_memory, fake_props[idx].total_memory))
+    snap = RocmProbePlugin().probe(measure_bandwidth=False)
+    assert snap.devices[0].fp8_supported is False and snap.devices[0].fp8_dtype is None
+    assert snap.devices[1].fp8_supported is True and snap.devices[1].fp8_dtype == "float8_e4m3fnuz"
+    assert snap.devices[2].fp8_supported is True and snap.devices[2].fp8_dtype == "float8_e4m3fn"
+
+    # 2. UmaResidentStrategy emits truthful uma_staged_resident under cgroup-constrained UMA
+    hw_small_uma = _make_hw(
+        [_make_dev(0, vram_gib=128.0, sm_count=40, is_uma=True)],
+        ram_total_gib=128.0,
+        ram_avail_gib=100.0,
+        cgroup_avail_gib=24.0,
+    )
+    recs_uma = recommend_execution_plan(hw_small_uma, get_builtin_workload_spec("minimax_h3_svdq_576p"))
+    uma_rec = next(r for r in recs_uma if r.strategy_name == "uma_resident")
+    assert uma_rec.paradigm == "uma_staged_resident"
+    assert uma_rec.recommended_config["runtime_paradigm"] == "uma_staged_resident"
+
+    # 3. _scan_safetensors_dir classifies non-DiT auxiliary safetensors with best_plan=None
+    scan_dir = tmp_path / "scan_aux"
+    scan_dir.mkdir()
+    _write_synthetic_safetensors(
+        scan_dir / "text_enc.safetensors",
+        {"model.layers.0.self_attn.q_proj.weight": ("BF16", [64, 64], 64), "model.embed_tokens.weight": ("BF16", [64, 64], 64)},
+    )
+    entries = _scan_safetensors_dir(scan_dir, hw=hw_small_uma, width=None, height=None, frames=None)
+    assert len(entries) == 1
+    assert entries[0]["asset_role"] == "non_dit_auxiliary"
+    assert entries[0]["best_plan"] is None
+

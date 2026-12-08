@@ -128,7 +128,7 @@ class LingBotMoEAdapter:
             sys.path.insert(0, root_str)
 
         index_path = root_path / "transformer" / "diffusion_pytorch_model.safetensors.index.json"
-        if low_ram_streaming and not defer_gpu_alloc and index_path.is_file():
+        if low_ram_streaming and index_path.is_file():
             return cls._from_pretrained_streaming(
                 root_path,
                 vram_budget_gb=vram_budget_gb,
@@ -220,7 +220,11 @@ class LingBotMoEAdapter:
 
         lingbot_sdnq_runtime.install_runtime_patch()
         dev = torch.device(device)
-        dev_idx = dev.index if dev.index is not None else 0
+        dev_idx = dev.index if dev.index is not None else (int(torch.cuda.current_device()) if torch.cuda.is_available() else 0)
+        from ..uma import resolve_runtime_policy
+
+        uma_pol = resolve_runtime_policy(dev_idx) if torch.cuda.is_available() else None
+        is_uma_host = bool(uma_pol is not None and uma_pol.is_unified_memory)
         hw = detect_hardware(
             dev_idx,
             measure_pcie=measure_pcie,
@@ -267,7 +271,10 @@ class LingBotMoEAdapter:
             with safe_open(str(shard_path), framework="pt", device="cpu") as f:
                 for k in shard_to_backbone_keys[shard_name]:
                     backbone_sd[k] = f.get_tensor(k)
-            fadvise_dontneed(shard_path)
+            from ..dense.loader import _should_drop_page_cache
+
+            if _should_drop_page_cache(shard_path):
+                fadvise_dontneed(shard_path)
 
         incompatible = transformer.load_state_dict(backbone_sd, strict=False, assign=True)
         missing_non_expert = [k for k in incompatible.missing_keys if ".ffn.experts." not in k]
@@ -457,12 +464,14 @@ class LingBotMoEAdapter:
                         )
                     from ..backends.runtime import HostMemoryManager
 
-                    eff_pin = HostMemoryManager.effective_host_available_bytes() >= offset + 2 * (1024**3)
+                    eff_pin = (not is_uma_host) and (HostMemoryManager.effective_host_available_bytes() >= offset * 2 + 2 * (1024**3))
                     if plan.use_exact_page_pinning:
                         flat_host = pinned_pool.alloc(offset, pin=eff_pin)
+                        did_pin = bool(eff_pin and flat_host.numel() > 0)
                     else:
                         use_torch_pin = bool(eff_pin and torch.cuda.is_available() and dev.type == "cuda")
                         flat_host = torch.empty((offset,), dtype=torch.uint8, pin_memory=use_torch_pin)
+                        did_pin = use_torch_pin
                     for name, cw, cs, czp in cold_chunks:
                         wo, wl, ws, wd, so, sl, ss, sd, zo, zl, zs, zd = layout[name]
                         flat_host[wo : wo + wl].copy_(cw.reshape(-1).view(torch.uint8))
@@ -474,7 +483,8 @@ class LingBotMoEAdapter:
                     payload.cold_flat_host = flat_host
                     payload.cold_flat_bytes = offset
                     payload.cold_flat_layout = layout
-                    total_pinned_bytes += offset
+                    if did_pin:
+                        total_pinned_bytes += offset
                 else:
                     payload.cold_flat_host = torch.empty((0,), dtype=torch.uint8)
                     payload.cold_flat_bytes = 0
@@ -486,12 +496,14 @@ class LingBotMoEAdapter:
                 payload.is_resident_list = [bool(x) for x in resident_mask[li].tolist()]
                 layers.append(payload)
 
+                from ..dense.loader import _should_drop_page_cache
+
                 for sname, last_li in list(shard_last_layer.items()):
                     if li == last_li and sname in open_shards:
                         open_shards.pop(sname)
-                        fadvise_dontneed(transformer_dir / sname)
-                for open_sname in list(open_shards):
-                    fadvise_dontneed(transformer_dir / open_sname)
+                        sp = transformer_dir / sname
+                        if _should_drop_page_cache(sp):
+                            fadvise_dontneed(sp)
                 gc.collect()
                 malloc_trim(0)
         except Exception:
@@ -505,8 +517,8 @@ class LingBotMoEAdapter:
         store = TieredExpertStore(
             layers,
             device=dev,
-            pin_cold_memory=True,
-            use_exact_page_pinning=plan.use_exact_page_pinning,
+            pin_cold_memory=(not is_uma_host),
+            use_exact_page_pinning=(plan.use_exact_page_pinning and not is_uma_host),
             pinned_pool=pinned_pool,
         )
         store.tier1_allocated_bytes = total_gpu_bytes

@@ -368,12 +368,14 @@ class TieredExpertStore:
                     )
                 from .backends.runtime import HostMemoryManager
 
-                eff_pin = bool(self.pin_cold_memory and HostMemoryManager.effective_host_available_bytes() >= offset + 2 * (1024**3))
+                eff_pin = bool(self.pin_cold_memory and HostMemoryManager.effective_host_available_bytes() >= offset * 2 + 2 * (1024**3))
                 if self.use_exact_page_pinning:
                     flat_host = self._pinned_pool.alloc(offset, pin=eff_pin)
+                    did_pin = bool(eff_pin and flat_host.numel() > 0)
                 else:
                     use_torch_pin = bool(eff_pin and torch.cuda.is_available() and self.device.type == "cuda")
                     flat_host = torch.empty((offset,), dtype=torch.uint8, pin_memory=use_torch_pin)
+                    did_pin = use_torch_pin
                 for name, cw, cs, czp in cold_chunks:
                     wo, wl, ws, wd, so, sl, ss, sd, zo, zl, zs, zd = layout[name]
                     flat_host[wo : wo + wl].copy_(cw.reshape(-1).view(torch.uint8))
@@ -386,7 +388,8 @@ class TieredExpertStore:
                 layer.cold_flat_host = flat_host
                 layer.cold_flat_bytes = offset
                 layer.cold_flat_layout = layout
-                total_pinned_bytes += offset
+                if did_pin:
+                    total_pinned_bytes += offset
             else:
                 layer.cold_flat_host = torch.empty((0,), dtype=torch.uint8)
                 layer.cold_flat_bytes = 0

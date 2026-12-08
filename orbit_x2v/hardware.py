@@ -79,13 +79,17 @@ class TierPlan:
 def _parse_stat_inactive_file(stat_path: Path, keys: tuple[str, ...]) -> int:
     if not stat_path.is_file():
         return 0
+    found: dict[str, int] = {}
     try:
         for line in stat_path.read_text(encoding="utf-8").splitlines():
             parts = line.split()
             if len(parts) == 2 and parts[0] in keys:
-                return max(0, int(parts[1]))
+                found[parts[0]] = max(0, int(parts[1]))
     except (OSError, ValueError):
         pass
+    for k in keys:
+        if k in found:
+            return found[k]
     return 0
 
 
@@ -386,8 +390,6 @@ def auto_tune_plan(
         hw.gpu_total_mb * 0.94,
     )
 
-    eff_ring_layers = 0 if is_uma else ring_layers
-    ring_staging_mb = eff_ring_layers * experts_per_layer * expert_size_mb
     act_ws_mb = estimate_activation_workspace_mb(
         num_tokens=num_tokens,
         hidden_size=hidden_size,
@@ -397,17 +399,28 @@ def auto_tune_plan(
         safety_margin_mb=safety_margin_mb,
         scalar_temb6=scalar_temb6,
     )
+    eff_ring_layers = 0 if is_uma else ring_layers
+    ring_staging_mb = eff_ring_layers * experts_per_layer * expert_size_mb
     tier1_budget_mb = max(
         0.0,
         effective_budget_mb - backbone_mb - act_ws_mb - ring_staging_mb,
     )
     gpu_cache_slots = min(total_experts, int(tier1_budget_mb // expert_size_mb))
+    if is_uma and gpu_cache_slots < total_experts:
+        # Constrained UMA budget cannot hold all experts -> keep ring staging for cold experts (no pinning).
+        eff_ring_layers = ring_layers
+        ring_staging_mb = eff_ring_layers * experts_per_layer * expert_size_mb
+        tier1_budget_mb = max(
+            0.0,
+            effective_budget_mb - backbone_mb - act_ws_mb - ring_staging_mb,
+        )
+        gpu_cache_slots = min(total_experts, int(tier1_budget_mb // expert_size_mb))
 
     effective_host_avail_mb = hw.host_available_mb
     if hw.host_cgroup_available_mb is not None:
         effective_host_avail_mb = min(effective_host_avail_mb, hw.host_cgroup_available_mb)
 
-    if is_uma:
+    if is_uma and gpu_cache_slots >= total_experts:
         remaining_experts = 0
         pinned_ram_slots = 0
         disk_cold_slots = 0

@@ -232,6 +232,52 @@ def test_uma_p0_discrete_64g_no_misclass_small_uma_staged_and_per_device_patch()
     assert resolve_stage_reserve_vram_gb(8.0, 8.0, stage=2, runtime_paradigm="discrete_offload") == 0.8
 
 
+def test_round3_cgroup_clamping_and_constrained_uma_tuning() -> None:
+    from unittest import mock
+    from orbit_x2v.uma import install_uma_mem_info_patch, uninstall_uma_mem_info_patch
+
+    # 1. Cgroup available memory caps resolve_runtime_policy even when raw GPU total is 128 GiB
+    with (
+        mock.patch(
+            "orbit_x2v.uma.detect_unified_memory",
+            return_value=(True, {"is_uma": True, "gpu_total_gib": 121.0, "reason": "GB10"}),
+        ),
+        mock.patch("orbit_x2v.hardware.read_cgroup_available_mb", return_value=10240.0),
+    ):
+        pol = resolve_runtime_policy(0)
+        assert pol.paradigm == "uma_staged_resident"
+        assert pol.offload is True
+
+    # 2. Cgroup cap prevents _uma_mem_get_info from returning raw CUDA free bytes above cgroup limit
+    fake_orig = mock.MagicMock(side_effect=lambda dev=None: (80 * (1024**3), 121 * (1024**3)))
+    with (
+        mock.patch.object(torch.cuda, "is_available", return_value=True),
+        mock.patch.object(torch.cuda, "current_device", return_value=0),
+        mock.patch.object(torch.cuda, "mem_get_info", fake_orig),
+        mock.patch("orbit_x2v.uma.detect_unified_memory", return_value=(True, {"is_uma": True, "device_index": 0})),
+        mock.patch("orbit_x2v.uma.effective_uma_free_bytes", return_value=9 * (1024**3)),
+        mock.patch("orbit_x2v.hardware.read_cgroup_available_mb", return_value=10240.0),
+    ):
+        assert install_uma_mem_info_patch(0, headroom_gib=1.0) is True
+        free_uma, _ = torch.cuda.mem_get_info(0)
+        assert free_uma == 9 * (1024**3)
+        uninstall_uma_mem_info_patch()
+
+    # 3. Constrained UMA auto_tune_plan keeps ring staging & cold slots when gpu_cache_slots < total_experts
+    plan = auto_tune_plan(
+        HardwareProfile("UMA", 0, 24576.0, 24576.0, 20480.0),
+        vram_budget_gb=16.0,
+        backbone_mb=8000.0,
+        expert_size_mb=5.8,
+        num_layers=48,
+        experts_per_layer=128,
+        uma_resident=True,
+    )
+    assert plan.gpu_cache_slots < plan.total_experts
+    assert plan.ring_layers > 0
+    assert plan.gpu_cache_slots + plan.pinned_ram_slots + plan.disk_cold_slots == plan.total_experts
+
+
 if __name__ == "__main__":
     test_classify_uma_vs_discrete()
     test_live_spark_policy_and_overrides()

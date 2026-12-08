@@ -31,10 +31,13 @@ def unpack_tensor_bundle(blob: bytes) -> tuple[dict[str, torch.Tensor], dict[str
     if len(blob) < 8:
         raise ValueError(f"Corrupt safetensors wire payload ({len(blob)} bytes)")
     hdr_len = struct.unpack("<Q", blob[:8])[0]
+    if hdr_len == 0 or hdr_len > len(blob) - 8:
+        raise ValueError(f"Corrupt safetensors header length ({hdr_len} bytes for {len(blob)}-byte payload)")
     header = json.loads(blob[8 : 8 + hdr_len].decode("utf-8"))
     raw_meta = header.get("__metadata__", {}) or {}
     metadata = {str(k): str(v) for k, v in raw_meta.items()}
-    tensors = st_load_bytes(blob) if len(tensors_keys := [k for k in header if k != "__metadata__"]) > 0 else {}
+    has_tensors = any(k != "__metadata__" for k in header)
+    tensors = st_load_bytes(blob) if has_tensors else {}
     return tensors, metadata
 
 
@@ -50,8 +53,13 @@ class StageRPCServer:
         *,
         host: str = "127.0.0.1",
         port: int = 0,
+        max_payload_bytes: int = 2 * (1024**3),
+        max_inflight: int = 4,
     ) -> None:
         self.handlers = dict(handlers)
+        self.max_payload_bytes = max(1024, int(max_payload_bytes))
+        self.max_inflight = max(1, int(max_inflight))
+        self._inflight_sem = threading.Semaphore(self.max_inflight)
         parent = self
 
         class _Handler(BaseHTTPRequestHandler):
@@ -85,17 +93,46 @@ class StageRPCServer:
                     self._send_json(404, {"ok": False, "error": f"unknown_stage:{stage_name}"})
                     return
 
-                content_len = int(self.headers.get("Content-Length", "0"))
+                try:
+                    content_len = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    self._send_json(400, {"ok": False, "error": "invalid_content_length"})
+                    return
+                if content_len <= 0:
+                    self._send_json(400, {"ok": False, "error": "empty_or_negative_content_length"})
+                    return
+                if content_len > parent.max_payload_bytes:
+                    self._send_json(
+                        413,
+                        {
+                            "ok": False,
+                            "error": "payload_too_large",
+                            "content_length": content_len,
+                            "max_payload_bytes": parent.max_payload_bytes,
+                        },
+                    )
+                    return
                 req_bytes = self.rfile.read(content_len)
-                t0 = time.perf_counter()
-                tensors, meta = unpack_tensor_bundle(req_bytes)
-                result = fn(tensors, meta)
-                if isinstance(result, tuple):
-                    out_tensors, out_meta = result
-                else:
-                    out_tensors, out_meta = result, None
-                resp_bytes = pack_tensor_bundle(out_tensors, out_meta)
-                dt_ms = (time.perf_counter() - t0) * 1000.0
+                if len(req_bytes) != content_len:
+                    self._send_json(400, {"ok": False, "error": "truncated_request_body"})
+                    return
+                try:
+                    with parent._inflight_sem:
+                        t0 = time.perf_counter()
+                        tensors, meta = unpack_tensor_bundle(req_bytes)
+                        result = fn(tensors, meta)
+                        if isinstance(result, tuple):
+                            out_tensors, out_meta = result
+                        else:
+                            out_tensors, out_meta = result, None
+                        resp_bytes = pack_tensor_bundle(out_tensors, out_meta)
+                        dt_ms = (time.perf_counter() - t0) * 1000.0
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+                    return
 
                 self.send_response(200)
                 self.send_header("Content-Type", "application/octet-stream")

@@ -186,7 +186,17 @@ def resolve_runtime_policy(
     is_uma, info = detect_unified_memory(device)
     if is_uma:
         pool_gib = float(info.get("gpu_total_gib") or info.get("host_total_gib") or 0.0)
-        if pool_gib > 0.0 and pool_gib < 64.0:
+        cg_gib: float | None = None
+        try:
+            from .hardware import read_cgroup_available_mb
+
+            cg_mb = read_cgroup_available_mb()
+            if cg_mb is not None:
+                cg_gib = float(cg_mb) / 1024.0
+        except Exception:
+            cg_gib = None
+        eff_pool_gib = min(pool_gib, cg_gib) if (pool_gib > 0.0 and cg_gib is not None) else (cg_gib if cg_gib is not None else pool_gib)
+        if eff_pool_gib > 0.0 and eff_pool_gib < 64.0:
             return UMARuntimePolicy(
                 paradigm="uma_staged_resident",
                 is_unified_memory=True,
@@ -198,7 +208,7 @@ def resolve_runtime_policy(
                 sequence_chunked_mlp=True,
                 tiled_vae=True,
                 memory_pool_headroom_gib=float(uma_headroom_gib),
-                reason=f"{info['reason']} (small unified pool {pool_gib:.1f} GiB -> staged UMA)",
+                reason=f"{info['reason']} (effective unified pool {eff_pool_gib:.1f} GiB -> staged UMA)",
             )
         return UMARuntimePolicy(
             paradigm="uma_resident",
@@ -288,7 +298,15 @@ def install_uma_mem_info_patch(device: torch.device | int = 0, *, headroom_gib: 
         if q_idx not in _UMA_PATCHED_DEVICES:
             return int(free_raw), int(total)
         avail_uma = effective_uma_free_bytes(q_idx, headroom_gib=_UMA_PATCHED_DEVICES[q_idx])
-        return min(int(total), max(int(free_raw), int(avail_uma))), int(total)
+        cg_capped = False
+        try:
+            from .hardware import read_cgroup_available_mb
+
+            cg_capped = read_cgroup_available_mb() is not None
+        except Exception:
+            cg_capped = False
+        eff_free = min(int(total), int(avail_uma)) if cg_capped else min(int(total), max(int(free_raw), int(avail_uma)))
+        return int(eff_free), int(total)
 
     _uma_mem_get_info._orbit_uma_patched = True  # type: ignore[attr-defined]
     _uma_mem_get_info._orbit_orig_mem_get_info = orig_fn  # type: ignore[attr-defined]

@@ -4,7 +4,7 @@
   "runtime_paradigm": "uma_resident",
   "hardware_profile": "uma_unified_128g",
   "rpc_protocol": "orbit_x2v.parallel.disaggregated_rpc.StageRPCServer",
-  "host": "0.0.0.0",
+  "host": "127.0.0.1",
   "port": 18920,
   "offload": false,
   "keep_gpu_blocks": "all",

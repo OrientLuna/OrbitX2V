@@ -339,6 +339,9 @@ class RocmProbePlugin(AcceleratorProbePlugin):
 
             is_uma = bool(getattr(props, "integrated", getattr(props, "is_integrated", False)))
             perf = round(max(0.25, cu_count / 64.0), 3)
+            # CDNA3/3+ (gfx94x/95x -> e4m3fnuz) and RDNA4+ (gfx12xx -> e4m3fn) have native FP8; RDNA3 (gfx11xx) does not.
+            fp8_ok = arch in ((9, 4), (9, 5)) or arch >= (12, 0)
+            fp8_dtype = ("float8_e4m3fn" if arch >= (12, 0) else "float8_e4m3fnuz") if fp8_ok else None
             devices.append(
                 AcceleratorDevice(
                     vendor="amd",
@@ -349,7 +352,7 @@ class RocmProbePlugin(AcceleratorProbePlugin):
                     vram_free_gib=free_gib,
                     is_unified_memory=is_uma,
                     arch_version=arch,
-                    fp8_supported=(arch >= (9, 4)),
+                    fp8_supported=fp8_ok,
                     bf16_supported=True,
                     nvfp4_supported=False,
                     sm_count=cu_count,
@@ -357,7 +360,7 @@ class RocmProbePlugin(AcceleratorProbePlugin):
                     interconnect="unified" if is_uma else "pcie",
                     h2d_gbps=None,
                     torch_device_type="cuda",
-                    fp8_dtype="float8_e4m3fnuz" if (arch >= (9, 4)) else None,
+                    fp8_dtype=fp8_dtype,
                     visible_devices_env_var="HIP_VISIBLE_DEVICES",
                     extra={"hip_version": str(getattr(torch.version, "hip", ""))},
                 )

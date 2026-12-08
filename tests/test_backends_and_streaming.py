@@ -382,7 +382,7 @@ def test_runtime_abstractions_comfy_backend_and_edge_cases(monkeypatch, tmp_path
     # 1. Non-CUDA Runtime abstractions & ROCm guard
     assert get_device_runtime("cpu").backend_name == "cpu"
     assert get_host_memory_manager("cpu").alloc_pinned(32, pin=False).numel() == 32
-    assert CommBackend.resolve_dist_backend("rocm") == "rccl"
+    assert CommBackend.resolve_dist_backend("rocm") == "nccl"
     assert CommBackend.resolve_dist_backend("npu") == "hccl"
     assert CommBackend.resolve_dist_backend("xpu") == "xccl"
     assert BackendCapabilities("test", ("rocm",), ("bf16",), supports_device_graph=True).supports_cuda_graph is True
@@ -557,6 +557,155 @@ def test_runtime_abstractions_comfy_backend_and_edge_cases(monkeypatch, tmp_path
     wan = Wan22DualExpertAdapter(_ToyMod(), _ToyMod(), Wan22DualExpertConfig(vram_budget_gb=8.0, keep_gpu_blocks=1), device="cpu", pin_host=False)
     assert wan(950, torch.ones(1, 4)).shape == (1, 4)
     wan.close()
+
+
+def test_round3_runtime_sdpa_scalar_and_stepcache_streamer_stack(monkeypatch, tmp_path) -> None:
+    import struct
+    import types
+    import urllib.error
+    import urllib.request
+    import pytest as _pytest
+
+    from orbit_x2v.backends.comfy_kitchen_backend import ComfyKitchenBackend
+    from orbit_x2v.backends.runtime import CpuDeviceRuntime, KernelDispatcher, get_device_runtime
+    from orbit_x2v.dense.step_cache import DenseStepCache
+    from orbit_x2v.dense.streaming import FixedSlotBlockStreamer
+    from orbit_x2v.parallel.disaggregated_rpc import StageRPCClient, StageRPCServer, unpack_tensor_bundle
+    from orbit_x2v.parallel.multi_gpu_pool import MultiGPUDenseWorkerPool
+
+    # 1. Indexed device runtime resolution & unknown backend error
+    rt_c1 = get_device_runtime("cuda:1")
+    assert rt_c1.backend_name in ("cuda", "rocm")
+    assert rt_c1.normalize_device("cuda:1") == torch.device("cuda", 1)
+    assert CpuDeviceRuntime().normalize_device("cuda:1") == torch.device("cpu")
+    with _pytest.raises(KeyError):
+        get_device_runtime("nonexistent_backend_xyz")
+
+    # 2. KernelDispatcher CPU SDPA [B, S, H, D] layout matches PyTorch reference
+    torch.manual_seed(0)
+    q = torch.randn(1, 5, 2, 8)
+    k = torch.randn(1, 5, 2, 8)
+    v = torch.randn(1, 5, 2, 8)
+    sdpa_fn = KernelDispatcher.select_kernel("sage_fp8_attention", "cpu")
+    assert sdpa_fn is not None
+    got = sdpa_fn(q, k, v)
+    ref = torch.nn.functional.scaled_dot_product_attention(
+        q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+    ).transpose(1, 2)
+    assert got.shape == q.shape
+    assert torch.allclose(got, ref, atol=1e-5, rtol=1e-5)
+
+    # 3. 0-D scalar packing/binding + transformer_options=None + DenseStepCache preserved across lazy streamer
+    fake_comfy = types.ModuleType("comfy")
+    fake_ldm = types.ModuleType("comfy.ldm")
+    fake_mm_pkg = types.ModuleType("comfy.ldm.minimax")
+    fake_mm = types.ModuleType("comfy.ldm.minimax.model")
+    fake_mm.rope_rotation_table = lambda rf, dt: rf
+    fake_prefetch = types.ModuleType("comfy.model_prefetch")
+    fake_prefetch.make_prefetch_queue = lambda *a, **kw: None
+    fake_prefetch.prefetch_queue_pop = lambda *a, **kw: None
+    fake_comfy.ldm = fake_ldm
+    fake_comfy.model_prefetch = fake_prefetch
+    fake_ldm.minimax = fake_mm_pkg
+    fake_mm_pkg.model = fake_mm
+    monkeypatch.setitem(sys.modules, "comfy", fake_comfy)
+    monkeypatch.setitem(sys.modules, "comfy.ldm", fake_ldm)
+    monkeypatch.setitem(sys.modules, "comfy.ldm.minimax", fake_mm_pkg)
+    monkeypatch.setitem(sys.modules, "comfy.ldm.minimax.model", fake_mm)
+    monkeypatch.setitem(sys.modules, "comfy.model_prefetch", fake_prefetch)
+
+    class _ScalarBlk(torch.nn.Module):
+        def __init__(self, mult: float) -> None:
+            super().__init__()
+            self.gain = torch.nn.Parameter(torch.tensor(mult, dtype=torch.float32), requires_grad=False)
+            self.register_buffer("bias_scalar", torch.tensor(0.5, dtype=torch.float32))
+
+        def forward(self, h, t_emb, mod_segments, rope_freqs, transformer_options=None, attention=None):
+            assert self.gain.shape == () and self.bias_scalar.shape == ()
+            return h * self.gain + self.bias_scalar
+
+    class _StackedDM(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.blocks = torch.nn.ModuleList([_ScalarBlk(2.0), _ScalarBlk(1.5)])
+
+        def rope_freqs(self, pos_ids, device):
+            return pos_ids
+
+        def _run_blocks(self, h, t_emb, mod_segments, layout, transformer_options):
+            return h
+
+    dm = _StackedDM()
+    orig_bound = dm._run_blocks
+    layout = types.SimpleNamespace(position_ids=torch.zeros(1, 2))
+    sc = DenseStepCache(dm, thresh=10.0, warmup_steps=1, tail_steps=0, max_consecutive_skips=2, total_steps=4).install()
+    st = FixedSlotBlockStreamer(dm, keep_gpu_blocks=0, device="cpu", pin_host=False, pack_workers=1)
+    try:
+        assert dm._orbit_step_cache_orig_run_blocks == st._run_blocks_streamed
+        res_direct = st._run_blocks_streamed(torch.ones(1, 4), None, None, layout, None)
+        assert res_direct.shape == (1, 4)
+        sigmas = torch.tensor([1.0, 0.75, 0.5, 0.25, 0.0])
+        y0 = dm._run_blocks(torch.ones(1, 4), None, None, layout, {"sample_sigmas": sigmas, "sigmas": sigmas[0:1], "cond_or_uncond": [0]})
+        y1 = dm._run_blocks(torch.ones(1, 4), None, None, layout, {"sample_sigmas": sigmas, "sigmas": sigmas[1:2], "cond_or_uncond": [0]})
+        assert torch.allclose(y1, y0)
+        assert sc.stats.steps_cached == 1
+    finally:
+        st.close()
+        assert dm._orbit_step_cache_orig_run_blocks == orig_bound
+        sc.uninstall()
+        assert dm._run_blocks == orig_bound
+
+    # 4. RPC bounds & max_payload_bytes (413) & corrupt payload JSON (400)
+    bad_hdr = struct.pack("<Q", 99999) + b"{}"
+    with _pytest.raises(ValueError, match="Corrupt safetensors header length"):
+        unpack_tensor_bundle(bad_hdr)
+
+    with StageRPCServer({"echo": lambda t, m: (t, m)}, host="127.0.0.1", port=0, max_payload_bytes=1024, max_inflight=2) as srv:
+        cli = StageRPCClient(srv.base_url, bypass_proxy=True)
+        big_req = urllib.request.Request(
+            f"{srv.base_url}/stage/echo",
+            data=b"x" * 2048,
+            headers={"Content-Type": "application/octet-stream", "Content-Length": "2048"},
+            method="POST",
+        )
+        with _pytest.raises(urllib.error.HTTPError) as exc413:
+            cli._opener.open(big_req, timeout=5.0)
+        assert exc413.value.code == 413
+
+        bad_req = urllib.request.Request(
+            f"{srv.base_url}/stage/echo",
+            data=bad_hdr,
+            headers={"Content-Type": "application/octet-stream", "Content-Length": str(len(bad_hdr))},
+            method="POST",
+        )
+        with _pytest.raises(urllib.error.HTTPError) as exc400:
+            cli._opener.open(bad_req, timeout=5.0)
+        assert exc400.value.code == 400
+
+    # 5. ComfyKitchenBackend forwards ref_images/ref_audios/ref_image_size/is_ph3 & MultiGPUDenseWorkerPool preserves empty env var
+    ckpt2 = tmp_path / "dummy2.safetensors"
+    ckpt2.write_bytes(b"{}")
+    ckb2 = ComfyKitchenBackend()
+    img_calls: list[dict] = []
+
+    class _FakeImgRunner:
+        def generate_image(self, **kw):
+            img_calls.append(kw)
+            return {"ok": True}
+
+    req_img = ckb2.canonicalize_request(
+        {"task": "image", "prompt": "p", "output_mp4": "o.png", "ref_images": ["r1.png"], "is_ph3": True}
+    )
+    ckb2.execute(
+        {"runner": _FakeImgRunner(), "assets": ckb2.resolve_assets({"unet_path": str(ckpt2)}), "streamer": None},
+        {},
+        req_img,
+    )
+    assert img_calls[0]["ref_images"] == ["r1.png"] and img_calls[0]["is_ph3"] is True
+
+    monkeypatch.setattr("orbit_x2v.backends.runtime.get_device_runtime", lambda *_a, **_kw: CpuDeviceRuntime())
+    pool_cpu = MultiGPUDenseWorkerPool(gpu_ids=[0])
+    assert pool_cpu._visible_env_var == ""
 
 
 if __name__ == "__main__":

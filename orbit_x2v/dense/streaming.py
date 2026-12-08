@@ -278,6 +278,7 @@ class FixedSlotBlockStreamer:
         self.runtime = rt
         self.device = rt.normalize_device(device)
         self.is_cuda = self.device.type == "cuda"
+        self.has_streams = bool(rt.supports_streams())
         self.host_mem: HostMemoryManager = get_host_memory_manager(self.device)
         self.pack_workers = max(1, int(pack_workers))
 
@@ -325,7 +326,7 @@ class FixedSlotBlockStreamer:
 
         total_pack_bytes = sum(self.block_nbytes.values())
         avail_bytes = self.host_mem.effective_host_available_bytes()
-        can_pin = bool(pin_host and self.is_cuda and avail_bytes >= total_pack_bytes * 2 + 4 * (1024**3))
+        can_pin = bool(pin_host and self.device.type != "cpu" and avail_bytes >= total_pack_bytes * 2 + 4 * (1024**3))
         self.pinned_host = False
         if can_pin:
             all_pinned = True
@@ -353,24 +354,24 @@ class FixedSlotBlockStreamer:
                     for sub, kind_slot, name, sp in block_specs[i]:
                         if sp["kind"] == "tensor":
                             off, shape, dtype, nbytes = sp["t"]
-                            v = arena[off : off + nbytes].view(dtype).view(*shape)
+                            v = arena[off : off + nbytes].view(dtype).reshape(shape)
                             obj = torch.nn.Parameter(v, requires_grad=False) if kind_slot == "param" else v
                         elif sp["kind"] == "lora_adapters":
                             obj = []
                             for d_spec, u_spec, eff_scale, slc in sp["items"]:
                                 d_off, d_shape, d_dtype, d_nb = d_spec
                                 u_off, u_shape, u_dtype, u_nb = u_spec
-                                dv = arena[d_off : d_off + d_nb].view(d_dtype).view(*d_shape)
-                                uv = arena[u_off : u_off + u_nb].view(u_dtype).view(*u_shape)
+                                dv = arena[d_off : d_off + d_nb].view(d_dtype).reshape(d_shape)
+                                uv = arena[u_off : u_off + u_nb].view(u_dtype).reshape(u_shape)
                                 obj.append((dv, uv, eff_scale, slc))
                         else:
                             from comfy_kitchen.tensor.base import QuantizedTensor
 
                             q_off, q_shape, q_dtype, q_nb = sp["q"]
-                            qv = arena[q_off : q_off + q_nb].view(q_dtype).view(*q_shape)
+                            qv = arena[q_off : q_off + q_nb].view(q_dtype).reshape(q_shape)
                             pkw = dict(sp["pstatic"])
                             for fn, (poff, pshape, pdtype, pnb) in sp["ptensors"]:
-                                pkw[fn] = arena[poff : poff + pnb].view(pdtype).view(*pshape)
+                                pkw[fn] = arena[poff : poff + pnb].view(pdtype).reshape(pshape)
                             pobj = sp["pcls"](**pkw)
                             qt = QuantizedTensor(qv, sp["layout_cls"], pobj)
                             if kind_slot == "param":
@@ -382,7 +383,7 @@ class FixedSlotBlockStreamer:
                     per_slot.append(bindings)
                 self.slot_bindings[i] = per_slot
 
-        if self.is_cuda:
+        if self.has_streams:
             with rt.device_context(self.device):
                 self.copy_stream = rt.create_stream(self.device)
                 self.ev_h2d_done = [rt.create_event(), rt.create_event()]
@@ -395,9 +396,13 @@ class FixedSlotBlockStreamer:
             self.ev_h2d_done = []
             self.ev_compute_done = []
 
-        self._orig_run_blocks = getattr(dm, "_run_blocks", None)
-        if self._orig_run_blocks is not None:
-            dm._run_blocks = self._run_blocks_streamed
+        if hasattr(dm, "_orbit_step_cache_orig_run_blocks"):
+            self._orig_run_blocks = dm._orbit_step_cache_orig_run_blocks
+            dm._orbit_step_cache_orig_run_blocks = self._run_blocks_streamed
+        else:
+            self._orig_run_blocks = getattr(dm, "_run_blocks", None)
+            if self._orig_run_blocks is not None:
+                dm._run_blocks = self._run_blocks_streamed
         dm._orbit_block_streamer = self
 
     def _pack_single_block(
@@ -467,14 +472,14 @@ class FixedSlotBlockStreamer:
         packed = torch.empty(blk_bytes, dtype=torch.uint8, device="cpu")
         for tc, off, nbytes in entries:
             if nbytes > 0:
-                packed[off : off + nbytes].copy_(tc.view(torch.uint8).reshape(-1))
+                packed[off : off + nbytes].copy_(tc.reshape(-1).view(torch.uint8))
         return blk_idx, packed, blk_bytes, origs, specs
 
     def _fill_slot(self, blk_idx: int, slot: int) -> None:
         nb = self.block_nbytes[blk_idx]
         src = self.host_packed[blk_idx]
         dst = self.slot_arenas[slot][:nb]
-        if self.is_cuda:
+        if self.has_streams:
             assert self.copy_stream is not None
             self.copy_stream.wait_event(self.ev_compute_done[slot])
             with self.runtime.stream_context(self.copy_stream):
@@ -511,15 +516,15 @@ class FixedSlotBlockStreamer:
         block = self._blocks[blk_idx]
         if blk_idx < self.keep:
             return run_fn(blk_idx, block)
-        with _cuda_device_ctx(self.device if self.is_cuda else None):
-            compute_stream = self.runtime.current_stream(self.device) if self.is_cuda else None
+        with self.runtime.device_context(self.device):
+            compute_stream = self.runtime.current_stream(self.device) if self.has_streams else None
             slot = blk_idx % 2
             self._fill_slot(blk_idx, slot)
-            if self.is_cuda and compute_stream is not None:
+            if self.has_streams and compute_stream is not None:
                 compute_stream.wait_event(self.ev_h2d_done[slot])
             self._bind_slot(blk_idx, slot)
             out = run_fn(blk_idx, block)
-            if self.is_cuda and compute_stream is not None:
+            if self.has_streams and compute_stream is not None:
                 self.ev_compute_done[slot].record(compute_stream)
             return out
 
@@ -527,38 +532,39 @@ class FixedSlotBlockStreamer:
         """Execute run_fn(block_idx, block) for blocks[start_idx:] with 2-slot double-buffered prefetch."""
         start = max(0, int(start_idx))
         first_stream = max(self.keep, start)
-        with _cuda_device_ctx(self.device if self.is_cuda else None):
-            compute_stream = self.runtime.current_stream(self.device) if self.is_cuda else None
+        with self.runtime.device_context(self.device):
+            compute_stream = self.runtime.current_stream(self.device) if self.has_streams else None
             if first_stream < self.n_blocks:
                 self._fill_slot(first_stream, first_stream % 2)
             for i in range(start, self.n_blocks):
                 block = self._blocks[i]
                 if i >= self.keep:
                     slot = i % 2
-                    if self.is_cuda and compute_stream is not None:
+                    if self.has_streams and compute_stream is not None:
                         compute_stream.wait_event(self.ev_h2d_done[slot])
                     if i + 1 < self.n_blocks:
                         self._fill_slot(i + 1, (i + 1) % 2)
                     self._bind_slot(i, slot)
                     run_fn(i, block)
-                    if self.is_cuda and compute_stream is not None:
+                    if self.has_streams and compute_stream is not None:
                         self.ev_compute_done[slot].record(compute_stream)
                 else:
                     run_fn(i, block)
-            if self.is_cuda and first_stream < self.n_blocks and compute_stream is not None:
+            if self.has_streams and first_stream < self.n_blocks and compute_stream is not None:
                 compute_stream.wait_stream(self.copy_stream)
                 compute_stream.synchronize()
 
     def _run_blocks_streamed(self, h, t_emb, mod_segments, layout, transformer_options):
         import comfy.ldm.minimax.model as mm_model
 
-        with _cuda_device_ctx(self.device if self.is_cuda else None):
+        opts = transformer_options if transformer_options is not None else {}
+        with self.runtime.device_context(self.device):
             rope_freqs = mm_model.rope_rotation_table(self.dm.rope_freqs(layout.position_ids, h.device), h.dtype)
-            blocks_replace = (transformer_options or {}).get("patches_replace", {}).get("dit", {})
+            blocks_replace = opts.get("patches_replace", {}).get("dit", {})
 
             def run_one(i: int, block: torch.nn.Module) -> None:
                 nonlocal h
-                transformer_options["block_index"] = i
+                opts["block_index"] = i
                 if ("double_block", i) in blocks_replace:
                     def block_wrap(args):
                         return {
@@ -579,12 +585,12 @@ class FixedSlotBlockStreamer:
                             "mod_segments": mod_segments,
                             "rope_freqs": rope_freqs,
                             "layout": layout,
-                            "transformer_options": transformer_options,
+                            "transformer_options": opts,
                         },
                         {"original_block": block_wrap},
                     )["img"]
                 else:
-                    h = block(h, t_emb, mod_segments, rope_freqs, transformer_options=transformer_options)
+                    h = block(h, t_emb, mod_segments, rope_freqs, transformer_options=opts)
 
             self.step_blocks(run_one)
             return h
@@ -593,11 +599,14 @@ class FixedSlotBlockStreamer:
         if getattr(self, "dm", None) is not None and getattr(self.dm, "_orbit_block_streamer", None) is self:
             delattr(self.dm, "_orbit_block_streamer")
         if getattr(self, "_orig_run_blocks", None) is not None and getattr(self, "dm", None) is not None:
-            self.dm._run_blocks = self._orig_run_blocks
+            if getattr(self.dm, "_orbit_step_cache_orig_run_blocks", None) == self._run_blocks_streamed:
+                self.dm._orbit_step_cache_orig_run_blocks = self._orig_run_blocks
+            elif getattr(self.dm, "_run_blocks", None) == self._run_blocks_streamed:
+                self.dm._run_blocks = self._orig_run_blocks
             self._orig_run_blocks = None
-        if getattr(self, "is_cuda", False) and self.keep < getattr(self, "n_blocks", 0):
+        if getattr(self, "has_streams", False) and self.keep < getattr(self, "n_blocks", 0):
             try:
-                with _cuda_device_ctx(self.device):
+                with self.runtime.device_context(self.device):
                     cur = self.runtime.current_stream(self.device)
                     if cur is not None:
                         cur.synchronize()

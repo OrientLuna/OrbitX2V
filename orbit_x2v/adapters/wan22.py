@@ -10,7 +10,7 @@ from typing import Any, Literal
 import torch
 
 from ..dense.runner import resolve_keep_gpu_blocks
-from ..dense.streaming import FixedSlotBlockStreamer, install_sequence_chunked_mlp
+from ..dense.streaming import FixedSlotBlockStreamer, _find_block_container, install_sequence_chunked_mlp
 
 
 @dataclass(frozen=True)
@@ -59,7 +59,8 @@ class Wan22DualExpertAdapter:
         self.runtime = get_device_runtime(device if device is not None else "auto")
         self.device = self.runtime.normalize_device(device)
         self.is_cuda = self.device.type == "cuda"
-        self.pin_host = bool(pin_host and self.is_cuda)
+        self.has_streams = bool(self.runtime.supports_streams())
+        self.pin_host = bool(pin_host and self.device.type != "cpu")
 
         self._active_name: Literal["high", "low"] | None = None
         self._active_streamer: FixedSlotBlockStreamer | None = None
@@ -113,8 +114,8 @@ class Wan22DualExpertAdapter:
         def make_pre(idx: int):
             def _pre(_blk: torch.nn.Module, _inputs: Any) -> None:
                 slot = idx % 2
-                cur_stream = self.runtime.current_stream(self.device) if self.is_cuda else None
-                if self.is_cuda and cur_stream is not None:
+                cur_stream = self.runtime.current_stream(self.device) if self.has_streams else None
+                if self.has_streams and cur_stream is not None:
                     cur_stream.wait_event(streamer.ev_h2d_done[slot])
                 if idx + 1 < n_blocks:
                     streamer._fill_slot(idx + 1, (idx + 1) % 2)
@@ -124,8 +125,8 @@ class Wan22DualExpertAdapter:
 
         def make_post(idx: int):
             def _post(_blk: torch.nn.Module, _inputs: Any, _outputs: Any) -> None:
-                cur_stream = self.runtime.current_stream(self.device) if self.is_cuda else None
-                if self.is_cuda and cur_stream is not None:
+                cur_stream = self.runtime.current_stream(self.device) if self.has_streams else None
+                if self.has_streams and cur_stream is not None:
                     streamer.ev_compute_done[idx % 2].record(cur_stream)
 
             return _post
@@ -160,7 +161,7 @@ class Wan22DualExpertAdapter:
         if int(self.config.mlp_chunk_size) > 0:
             install_sequence_chunked_mlp(mod, chunk_size=int(self.config.mlp_chunk_size))
 
-        blocks = getattr(mod, "blocks", None)
+        _, blocks = _find_block_container(mod)
         n_blocks = len(blocks) if blocks is not None else 0
         if n_blocks > 0:
             keep = resolve_keep_gpu_blocks(self.config.vram_budget_gb, n_blocks, self.config.keep_gpu_blocks)
@@ -200,7 +201,7 @@ class Wan22DualExpertAdapter:
         if st is not None and self._hook_mode and st.keep < st.n_blocks:
             st._fill_slot(st.keep, st.keep % 2)
         out = mod(*args, **kwargs)
-        if st is not None and self._hook_mode and self.is_cuda and st.keep < st.n_blocks:
+        if st is not None and self._hook_mode and self.has_streams and st.keep < st.n_blocks:
             cur = self.runtime.current_stream(self.device)
             if cur is not None:
                 cur.wait_stream(st.copy_stream)

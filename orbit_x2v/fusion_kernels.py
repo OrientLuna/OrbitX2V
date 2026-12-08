@@ -337,9 +337,10 @@ def triton_residual_gate_rmsnorm_(
     d = int(x_residual.shape[-1])
     _check_pow2(d, "hidden_dim")
     n_rows = int(x_residual.numel() // d)
-    assert x_residual.is_contiguous(), "x_residual must be contiguous for in-place update"
     if n_rows == 0:
         return x_residual
+    if not x_residual.is_contiguous():
+        raise ValueError("x_residual must be contiguous for in-place update")
     x2 = x_residual.reshape(n_rows, d)
     b2 = branch_out.contiguous().reshape(n_rows, d)
     _residual_gate_rmsnorm_kernel[(n_rows,)](
@@ -368,11 +369,10 @@ def triton_rmsnorm_rope_inplace(
     _require_triton()
     b, s, h, d = (int(v) for v in x.shape)
     _check_pow2(d, "head_dim")
-    assert x.is_contiguous(), "x must be contiguous for in-place QK-RoPE update"
-    half_d = d // 2
-    n_tok = b * s
     if n_tok == 0:
         return x
+    if not x.is_contiguous():
+        raise ValueError("x must be contiguous for in-place QK-RoPE update")
     x_v = x.reshape(n_tok, h, d)
     f_v = freqs_cis_real.contiguous().reshape(n_tok, half_d, 2)
     _rmsnorm_rope_inplace_kernel[(n_tok, h)](

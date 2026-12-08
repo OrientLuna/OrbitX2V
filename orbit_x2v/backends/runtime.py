@@ -45,6 +45,10 @@ class DeviceRuntime(ABC):
     torch_device_type: str = "cpu"
     visible_devices_env_var: str = ""
     fp8_dtype: torch.dtype | None = None
+    priority: int = 0
+
+    def supports_streams(self) -> bool:
+        return False
 
     @abstractmethod
     def is_available(self) -> bool:
@@ -92,6 +96,9 @@ class DeviceRuntime(ABC):
         return int(vm.available), int(vm.total)
 
     def max_memory_allocated(self, device: int | str | torch.device | None = None) -> int:
+        return 0
+
+    def max_memory_reserved(self, device: int | str | torch.device | None = None) -> int:
         return 0
 
     def reset_peak_memory_stats(self, device: int | str | torch.device | None = None) -> None:
@@ -169,6 +176,11 @@ class _TorchCudaBaseRuntime(DeviceRuntime):
             return 0
         return int(torch.cuda.max_memory_allocated(self.normalize_device(device)))
 
+    def max_memory_reserved(self, device: int | str | torch.device | None = None) -> int:
+        if not self.is_available():
+            return 0
+        return int(torch.cuda.max_memory_reserved(self.normalize_device(device)))
+
     def reset_peak_memory_stats(self, device: int | str | torch.device | None = None) -> None:
         if self.is_available():
             if device is None:
@@ -183,6 +195,9 @@ class _TorchCudaBaseRuntime(DeviceRuntime):
     def supports_device_graph(self) -> bool:
         return self.is_available()
 
+    def supports_streams(self) -> bool:
+        return self.is_available()
+
 
 class CudaDeviceRuntime(_TorchCudaBaseRuntime):
     """NVIDIA CUDA accelerator runtime."""
@@ -190,6 +205,7 @@ class CudaDeviceRuntime(_TorchCudaBaseRuntime):
     backend_name = "cuda"
     visible_devices_env_var = "CUDA_VISIBLE_DEVICES"
     fp8_dtype = getattr(torch, "float8_e4m3fn", None)
+    priority = 100
 
     def is_available(self) -> bool:
         return bool(torch.cuda.is_available() and getattr(torch.version, "hip", None) is None)
@@ -201,6 +217,7 @@ class RocmDeviceRuntime(_TorchCudaBaseRuntime):
     backend_name = "rocm"
     visible_devices_env_var = "HIP_VISIBLE_DEVICES"
     fp8_dtype = getattr(torch, "float8_e4m3fnuz", getattr(torch, "float8_e4m3fn", None))
+    priority = 95
 
     def is_available(self) -> bool:
         return bool(torch.cuda.is_available() and getattr(torch.version, "hip", None) is not None)
@@ -213,6 +230,7 @@ class MpsDeviceRuntime(DeviceRuntime):
     torch_device_type = "mps"
     visible_devices_env_var = ""
     fp8_dtype = None
+    priority = 80
 
     def is_available(self) -> bool:
         mps_mod = getattr(torch.backends, "mps", None)
@@ -237,6 +255,10 @@ class CpuDeviceRuntime(DeviceRuntime):
     torch_device_type = "cpu"
     visible_devices_env_var = ""
     fp8_dtype = None
+    priority = 0
+
+    def normalize_device(self, device: int | str | torch.device | None = None) -> torch.device:
+        return torch.device("cpu")
 
     def is_available(self) -> bool:
         return True
@@ -360,7 +382,11 @@ class CudaHostMemoryManager(HostMemoryManager):
     @staticmethod
     def _can_register() -> bool:
         try:
-            return bool(torch.cuda.is_available() and CudaHostMemoryManager._get_cudart() is not None)
+            return bool(
+                getattr(torch.version, "hip", None) is None
+                and torch.cuda.is_available()
+                and CudaHostMemoryManager._get_cudart() is not None
+            )
         except Exception:
             return False
 
@@ -413,7 +439,15 @@ class CudaHostMemoryManager(HostMemoryManager):
         if buf.device.type != "cpu" or not buf.is_contiguous() or buf.is_pinned():
             return buf
         nbytes = int(buf.numel()) * int(buf.element_size())
-        reg_bytes = int(exact_bytes) if exact_bytes is not None else align_page_bytes(nbytes, PAGE_SIZE)
+        if exact_bytes is not None:
+            reg_bytes = int(exact_bytes)
+        elif nbytes % PAGE_SIZE == 0:
+            reg_bytes = nbytes
+        else:
+            # Do not over-register past the actual tensor backing buffer length.
+            return buf
+        if reg_bytes <= 0 or reg_bytes > nbytes:
+            return buf
         self._register_buffer(buf, backing if backing is not None else buf, reg_bytes)
         return buf
 
@@ -481,12 +515,21 @@ class KernelDispatcher:
 
     @staticmethod
     def supports_sage_fp8(device: torch.device | str | int | None = None) -> bool:
-        """Return True only for NVIDIA CUDA sm89+ GPUs (excludes ROCm CDNA3 float8_e4m3fnuz & CPU/MPS)."""
+        """Return True only for NVIDIA CUDA sm89+ GPUs with Triton installed (excludes ROCm & CPU/MPS)."""
         if getattr(torch.version, "hip", None) is not None:
+            return False
+        try:
+            from ..fusion_kernels import HAS_TRITON
+
+            if not HAS_TRITON:
+                return False
+        except Exception:
             return False
         if not torch.cuda.is_available():
             return False
         if device is not None and not isinstance(device, int):
+            if isinstance(device, str) and device.strip().lower().split(":", 1)[0] in ("rocm", "hip", "mps", "xpu", "npu", "cpu"):
+                return False
             dev = torch.device(device) if isinstance(device, str) else device
             if dev.type != "cuda":
                 return False
@@ -503,13 +546,18 @@ class KernelDispatcher:
     def detect_backend_for_device(cls, device: torch.device | str | int | None = None) -> str:
         if isinstance(device, str):
             low = device.strip().lower()
-            if low in ("rocm", "hip", "mps", "xpu", "npu", "cpu"):
-                return "rocm" if low == "hip" else low
-            dev = torch.device(low)
-        elif isinstance(device, torch.device):
+            prefix = low.split(":", 1)[0]
+            if prefix == "hip":
+                return "rocm"
+            if prefix == "cuda":
+                return "rocm" if getattr(torch.version, "hip", None) is not None else "cuda"
+            if prefix in _DEVICE_RUNTIMES or prefix in ("rocm", "mps", "xpu", "npu", "mlu", "musa", "cpu"):
+                return prefix
+            raise KeyError(f"Unknown accelerator backend in device specification: {device!r}")
+        if isinstance(device, torch.device):
             dev = device
         elif isinstance(device, int):
-            return "rocm" if getattr(torch.version, "hip", None) is not None else "cuda"
+            return get_device_runtime("auto").backend_name
         else:
             return get_device_runtime("auto").backend_name
 
@@ -549,8 +597,10 @@ class KernelDispatcher:
         if entry is not None and entry.get("fallback") is not None:
             return entry["fallback"]
         fb_entry = cls._registry.get((op, "cpu"))
-        if fb_entry is not None and fb_entry.get("fn") is not None:
-            return fb_entry["fn"]
+        if fb_entry is not None:
+            fn = fb_entry.get("fn") or fb_entry.get("fallback")
+            if fn is not None:
+                return fn
         return default_fallback
 
 
@@ -559,11 +609,13 @@ class CommBackend:
 
     _BACKEND_MAP = {
         "cuda": "nccl",
-        "rocm": "rccl",
-        "hip": "rccl",
+        "rocm": "nccl",
+        "hip": "nccl",
         "npu": "hccl",
         "ascend": "hccl",
         "xpu": "xccl",
+        "mlu": "cncl",
+        "musa": "mccl",
         "mps": "gloo",
         "cpu": "gloo",
     }
@@ -607,22 +659,20 @@ def register_host_memory_manager(manager: HostMemoryManager) -> None:
     _HOST_MANAGERS[key] = manager
 
 
-def get_device_runtime(backend_or_device: str | torch.device | None = None) -> DeviceRuntime:
-    """Resolve the active or named DeviceRuntime ('auto', 'cuda', 'rocm', 'mps', 'cpu', or torch.device)."""
+def get_device_runtime(backend_or_device: int | str | torch.device | None = None) -> DeviceRuntime:
+    """Resolve active or named DeviceRuntime ('auto', 'cuda:1', 'rocm:0', 'mps', 'cpu', int, or torch.device)."""
     if backend_or_device is None or (isinstance(backend_or_device, str) and backend_or_device.strip().lower() == "auto"):
-        for cand in ("cuda", "rocm", "mps", "cpu"):
-            rt = _DEVICE_RUNTIMES.get(cand)
-            if rt is not None and rt.is_available():
+        ordered = sorted(_DEVICE_RUNTIMES.values(), key=lambda r: (-int(r.priority), r.backend_name))
+        for rt in ordered:
+            if rt.is_available():
                 return rt
         return CpuDeviceRuntime()
 
-    if isinstance(backend_or_device, torch.device):
-        key = KernelDispatcher.detect_backend_for_device(backend_or_device)
-    else:
-        key = backend_or_device.strip().lower()
-        if key == "cuda" and getattr(torch.version, "hip", None) is not None:
-            key = "rocm"
-    return _DEVICE_RUNTIMES.get(key) or CpuDeviceRuntime()
+    key = KernelDispatcher.detect_backend_for_device(backend_or_device)
+    rt = _DEVICE_RUNTIMES.get(key)
+    if rt is None:
+        raise KeyError(f"Unknown device runtime {backend_or_device!r}; registered: {list_device_runtimes()}")
+    return rt
 
 
 def get_host_memory_manager(backend_or_device: str | torch.device | None = None) -> HostMemoryManager:
@@ -648,7 +698,12 @@ for _hm in (
 
 def _init_builtin_kernels() -> None:
     def _sdpa_fallback(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        return torch.nn.functional.scaled_dot_product_attention(q, k, v, **kwargs)
+        # Match triton_sage_fp8_full_attn [B, S, H, D] layout by transposing S <-> H around SDPA [B, H, S, D].
+        qt = q.transpose(1, 2)
+        kt = k.transpose(1, 2)
+        vt = v.transpose(1, 2)
+        out = torch.nn.functional.scaled_dot_product_attention(qt, kt, vt, **kwargs)
+        return out.transpose(1, 2).contiguous()
 
     KernelDispatcher.register("sage_fp8_attention", "cpu", None, fallback=_sdpa_fallback)
     KernelDispatcher.register("sage_fp8_attention", "rocm", None, fallback=_sdpa_fallback)

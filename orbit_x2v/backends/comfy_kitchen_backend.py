@@ -77,6 +77,10 @@ class ComfyKitchenBackend(ExecutionBackend):
             "task": task,
             "prompt": str(request["prompt"]),
             "image": request.get("image"),
+            "ref_images": request.get("ref_images"),
+            "ref_audios": request.get("ref_audios"),
+            "ref_image_size": str(request.get("ref_image_size", "match")),
+            "is_ph3": bool(request.get("is_ph3", False)),
             "output_mp4": str(request.get("output_mp4") or request.get("output") or ""),
             "width": int(request.get("width", 1024)),
             "height": int(request.get("height", 1024 if task == "image" else 576)),
@@ -113,9 +117,13 @@ class ComfyKitchenBackend(ExecutionBackend):
             "step_cache_thresh": float(profile.get("step_cache_thresh", 0.0)),
         }
         if canonical_req["task"] == "image":
+            ref_imgs = canonical_req.get("ref_images") or (
+                [canonical_req["image"]] if canonical_req.get("image") else None
+            )
             return runner.generate_image(
                 output_png=canonical_req["output_mp4"],
-                ref_images=[canonical_req["image"]] if canonical_req["image"] else None,
+                ref_images=ref_imgs,
+                is_ph3=bool(canonical_req.get("is_ph3", False)),
                 **common_kw,
             )
         return runner.generate(
@@ -123,6 +131,9 @@ class ComfyKitchenBackend(ExecutionBackend):
             output_mp4=canonical_req["output_mp4"],
             length=canonical_req["frames"],
             task=canonical_req["task"],
+            ref_images=canonical_req.get("ref_images"),
+            ref_audios=canonical_req.get("ref_audios"),
+            ref_image_size=canonical_req.get("ref_image_size", "match"),
             custom_sigmas=canonical_req.get("custom_sigmas"),
             **common_kw,
         )

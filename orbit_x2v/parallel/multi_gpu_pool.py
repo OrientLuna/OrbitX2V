@@ -145,7 +145,7 @@ class MultiGPUDenseWorkerPool:
         self._ctx = mp.get_context("spawn")
         from ..backends.runtime import get_device_runtime
 
-        self._visible_env_var = get_device_runtime("auto").visible_devices_env_var or "CUDA_VISIBLE_DEVICES"
+        self._visible_env_var = get_device_runtime("auto").visible_devices_env_var
         self._job_q: Any = None
         self._res_q: Any = None
         self._procs: list[mp.Process] = []

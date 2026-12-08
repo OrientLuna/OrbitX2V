@@ -95,13 +95,13 @@
 
 | 实测项目 | 负载 / 预设 / 模块 | 实测数据 |
 | :--- | :--- | :--- |
-| **`uma_resident` 全组件常驻** | `configs/uma_spark_h3_nvfp4_resident.json` 原样直跑（`resident=True`、`sage_fp8=True`、`step_cache=0.08`、`Fast 24L VAE`）与跨组件复用 | `9.29 GiB` FL2VA 冷加载 **`6.842 s → 1.197 s`（`5.716×` 提速）**，峰值 RSS 省 **`12.407 GiB`**；热态 Stage 1 **`49×`**；预设直跑 **`357.32 s`**（`0` swap、`0` 次缺页）；ComfyUI 默认 `DynamicVRAM`（`NORMAL_VRAM`）下 **`276.95 s`**（`FL2VA` 加速）、`414.29 s`（强制 `keep=32`）、`483.32 s`（`Ref2VA`） |
-| **`LingBot-30B` 全专家零 Swap 常驻** | `configs/uma_spark_moe_zero_swap_cache.json`（`prompts.json[0]`） | `6,144` 个专家零 DMA / 零 Swap 全常驻；`25f` 生成 **`204.19 s`**（跳过 `14/40` pass） |
+| **`uma_resident` 全组件常驻** | `configs/uma_128g_h3_nvfp4_resident.json` 原样直跑（`resident=True`、`sage_fp8=True`、`step_cache=0.08`、`Fast 24L VAE`）与跨组件复用 | `9.29 GiB` FL2VA 冷加载 **`6.842 s → 1.197 s`（`5.716×` 提速）**，峰值 RSS 省 **`12.407 GiB`**；热态 Stage 1 **`49×`**；预设直跑 **`357.32 s`**（`0` swap、`0` 次缺页）；ComfyUI 默认 `DynamicVRAM`（`NORMAL_VRAM`）下 **`276.95 s`**（`FL2VA` 加速）、`414.29 s`（强制 `keep=32`）、`483.32 s`（`Ref2VA`） |
+| **`LingBot-30B` 全专家零 Swap 常驻** | `configs/uma_128g_moe_zero_swap_cache.json`（`prompts.json[0]`） | `6,144` 个专家零 DMA / 零 Swap 全常驻；`25f` 生成 **`204.19 s`**（跳过 `14/40` pass） |
 | **`Turbo-Fusion` 4 步 LoRA** | `ref2va_ctrl_w4a8` + `Turbo-Fusion 4-step`（`1024×576×124f`） | **`259/259`** LoRA 键完整命中；**4 步采样仅 `82.0 s`**（含编码解码总计 `352.05 s`） |
 | **`576p` FL2VA 加速矩阵**（`124f`，20 步，`seq_len=22,967`） | Baseline SDPA（`520.7 s` E2E / `422.2 s` S2）对比 `StepCache(0.08)`、`SageFP8` 与 **`SageFP8 + StepCache(0.08) + Fast 24L VAE`** | `StepCache(0.08)`：`339.6 s`（`1.533×` E2E / `1.585×` S2，`30.25 dB`）；`SageFP8`：`423.5 s`（`1.229×` / `1.121×`，`27.47 dB`）；**全叠加 + Fast 24L：`283.18 s` 端到端 / `251.63 s` S2（`1.839×` 端到端，`28.01 dB`，`MR=0.953`）** |
 | **无分块 `1080p` Regen2K**（`seq_len=75,946`，3 步，Fast 24L 无分块） | Baseline SDPA 对比热态 **`SageFP8`**（启用 `S_bucket` Triton 自动调优） | Baseline `398.91 s`（精修 `373.21 s`，`20.4 GiB` alloc）→ 热态 `SageFP8`：**`369.83 s`（精修 `339.09 s`，`1.101×`，`30.54 dB`，`21.2 GiB` alloc）**；孤立 Attention **`1.208×–1.231×`** |
 | **无分块原生 `2K`（`2560×1440`）Regen2K**（`seq_len=133,666`，3 步，Fast 24L 无分块） | Baseline SDPA 对比热态 **`SageFP8`**（清晰保留 `居酒屋 / RAMEN / ラーメン` 笔画） | Baseline `1075.99 s`（精修 `1019.51 s`，`26.8 GiB` alloc）→ 热态 `SageFP8`：**`982.05 s`（精修 `925.87 s`，`1.101×`，`30.64 dB`，`28.2 GiB` alloc）**；孤立 Attention `1.201×–1.221×`，`S_bucket` 彻底消除 `59–187 s` 重复编译毛刺 |
-| **`StageRPCServer` + 绕过代理直连客户端** | `configs/uma_spark_disagg_hub.json`（回环与 Tailscale 跨机） | 本机回环 `qwen3vl_encode` P50 **`1502 ms`**（传输开销 `1.29 ms`）；`bypass_proxy=True` 跨机直连：`qwen3vl_encode` `1344.7 ms`、`fast_vae_decode` `6862.7 ms`（`31.63 MB/s`，hub 常驻 `18.21 GiB`） |
+| **`StageRPCServer` + 绕过代理直连客户端** | `configs/uma_128g_disagg_hub.json`（回环与 Tailscale 跨机） | 本机回环 `qwen3vl_encode` P50 **`1502 ms`**（传输开销 `1.29 ms`）；`bypass_proxy=True` 跨机直连：`qwen3vl_encode` `1344.7 ms`、`fast_vae_decode` `6862.7 ms`（`31.63 MB/s`，hub 常驻 `18.21 GiB`） |
 | **Blackwell `SM_121` NVFP4 混合边保护** *（研发候选项）* | `nvfp4_hybrid_edge_w4a8` | 较 `W4A8` 基线提速 **`1.20–1.21×`**（`300.4–301.4 s` vs `362.0–364.7 s`，`14.84 GiB`），汉字锐利，待后续蒸馏版合入 |
 
 ---

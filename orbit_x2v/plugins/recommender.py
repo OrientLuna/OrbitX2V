@@ -118,8 +118,13 @@ def _evaluate_moe_device(
     total_expert_pool_gib = experts_total * expert_gib
 
     if is_uma:
+        eff_pool = (
+            min(dev.vram_total_gib, hw.host.cgroup_available_gib)
+            if hw.host.cgroup_available_gib is not None
+            else dev.vram_total_gib
+        )
         need = float(workload.moe_backbone_gib) + total_expert_pool_gib + float(workload.text_encoder_size_gib) + act_gib + os_headroom_gib
-        feasible = need <= dev.vram_total_gib
+        feasible = need <= eff_pool
         est_ram = round(need, 2)
         return feasible, round(need - os_headroom_gib, 2), est_ram, experts_total, 0, 0, []
 
@@ -178,18 +183,24 @@ class UmaResidentStrategy(PolicyStrategyPlugin):
             feasible, peak_vram, peak_ram, t1, t2, t3, warn = _evaluate_moe_device(
                 dev, hw, workload, is_uma=True, os_headroom_gib=os_headroom
             )
-            headroom = dev.vram_total_gib - peak_ram
+            eff_pool = (
+                min(dev.vram_total_gib, hw.host.cgroup_available_gib)
+                if hw.host.cgroup_available_gib is not None
+                else dev.vram_total_gib
+            )
+            headroom = eff_pool - peak_ram
+            eff_paradigm = "uma_resident" if feasible else "uma_staged_moe"
             return [
                 ExecutionRecommendation(
                     strategy_name=self.name,
-                    paradigm="uma_resident" if feasible else "uma_staged_moe",
+                    paradigm=eff_paradigm,
                     feasible=feasible,
                     oom_risk=_oom_risk_from_headroom(headroom, feasible=feasible),
                     score=98.0 if feasible else 35.0,
                     estimated_peak_vram_gib=peak_vram,
                     estimated_peak_ram_gib=peak_ram,
                     recommended_config={
-                        "runtime_paradigm": "uma_resident",
+                        "runtime_paradigm": eff_paradigm,
                         "offload": not feasible,
                         "gpu_cache_slots": t1,
                         "pinned_ram_slots": t2,
@@ -201,12 +212,17 @@ class UmaResidentStrategy(PolicyStrategyPlugin):
                     },
                     warnings=warn,
                     reasons=[
-                        f"Unified memory pool {dev.vram_total_gib:.1f} GiB holds {t1}/{workload.moe_total_experts} experts with zero host DMA swap."
+                        f"Unified memory pool {eff_pool:.1f} GiB holds {t1}/{workload.moe_total_experts} experts with zero host DMA swap."
                     ],
                 )
             ]
 
         act_gib = estimate_dense_stage2_activation_gib(tokens, chunked_mlp=False)
+        eff_pool = (
+            min(dev.vram_total_gib, hw.host.cgroup_available_gib)
+            if hw.host.cgroup_available_gib is not None
+            else dev.vram_total_gib
+        )
         total_all_stages = (
             float(workload.unet_size_gib)
             + float(workload.text_encoder_size_gib)
@@ -215,8 +231,8 @@ class UmaResidentStrategy(PolicyStrategyPlugin):
             + act_gib
             + os_headroom
         )
-        if total_all_stages <= dev.vram_total_gib:
-            headroom = dev.vram_total_gib - total_all_stages
+        if total_all_stages <= eff_pool:
+            headroom = eff_pool - total_all_stages
             return [
                 ExecutionRecommendation(
                     strategy_name=self.name,
@@ -240,15 +256,15 @@ class UmaResidentStrategy(PolicyStrategyPlugin):
                         "parallel_mmap_copy": False,
                     },
                     reasons=[
-                        f"Full pipeline + activations + {os_headroom:.0f} GiB OS headroom ({total_all_stages:.1f} GiB) fits in unified pool ({dev.vram_total_gib:.1f} GiB)."
+                        f"Full pipeline + activations + {os_headroom:.0f} GiB OS headroom ({total_all_stages:.1f} GiB) fits in unified pool ({eff_pool:.1f} GiB)."
                     ],
                 )
             ]
 
-        # Smaller UMA (e.g. 24-32 GiB APU): isolate CLIP stage instead of OOMing trying to keep all models resident
+        # Smaller UMA or capped container: isolate stages instead of OOMing trying to keep all models resident
         stage2_need = float(workload.unet_size_gib) + act_gib + os_headroom
-        usable_uma = max(0.0, dev.vram_total_gib - os_headroom)
-        if stage2_need <= dev.vram_total_gib:
+        usable_uma = max(0.0, eff_pool - os_headroom)
+        if stage2_need <= eff_pool:
             keep = int(workload.num_blocks)
             est_peak = stage2_need
             offload = False
@@ -266,8 +282,8 @@ class UmaResidentStrategy(PolicyStrategyPlugin):
             offload = keep < int(workload.num_blocks)
             step_thresh = 0.0 if offload else (0.08 if workload.supports_step_cache else 0.0)
 
-        feasible = (est_peak <= dev.vram_total_gib) and (max(float(workload.text_encoder_size_gib), workload.unet_size_gib) + os_headroom <= dev.vram_total_gib + 2.0)
-        headroom = dev.vram_total_gib - est_peak
+        feasible = (est_peak <= eff_pool) and (max(float(workload.text_encoder_size_gib), workload.unet_size_gib) + os_headroom <= eff_pool + 2.0)
+        headroom = eff_pool - est_peak
         return [
             ExecutionRecommendation(
                 strategy_name=self.name,
@@ -278,7 +294,7 @@ class UmaResidentStrategy(PolicyStrategyPlugin):
                 estimated_peak_vram_gib=round(est_peak - os_headroom, 2),
                 estimated_peak_ram_gib=round(est_peak, 2),
                 recommended_config={
-                    "runtime_paradigm": "uma_resident",
+                    "runtime_paradigm": "uma_staged_resident",
                     "resident": False,
                     "offload": offload,
                     "stage_isolated": True,
@@ -291,10 +307,10 @@ class UmaResidentStrategy(PolicyStrategyPlugin):
                     "parallel_mmap_copy": False,
                 },
                 warnings=[
-                    f"All-stage residency ({total_all_stages:.1f} GiB) exceeds unified pool ({dev.vram_total_gib:.1f} GiB); falling back to stage-isolated UMA."
+                    f"All-stage residency ({total_all_stages:.1f} GiB) exceeds unified pool ({eff_pool:.1f} GiB); falling back to stage-isolated UMA."
                 ],
                 reasons=[
-                    f"Stage-isolated peak {est_peak:.1f} GiB fits inside {dev.vram_total_gib:.1f} GiB unified memory."
+                    f"Stage-isolated peak {est_peak:.1f} GiB fits inside {eff_pool:.1f} GiB unified memory."
                 ],
             )
         ]
@@ -629,7 +645,8 @@ class HeterogeneousMultiGpuStrategy(PolicyStrategyPlugin):
             split_score = 96.0 if aux_can_hold_stage13 else 84.0
         else:
             split_score = 86.0 if aux_can_hold_stage13 else 74.0
-        feasible_split = (peak_p <= primary.vram_total_gib - 0.35) and aux_can_hold_stage13
+        ram_ok_split = hw.host.effective_available_gib >= (peak_ram - 0.5)
+        feasible_split = (peak_p <= primary.vram_total_gib - 0.35) and aux_can_hold_stage13 and ram_ok_split
 
         recs.append(
             ExecutionRecommendation(

@@ -272,7 +272,7 @@ class MiniMaxH3Runner:
         self.resident = bool(resident)
         self.stage1_vram_budget_gb = float(stage1_vram_budget_gb) if stage1_vram_budget_gb is not None else None
         self.fast_disk = fast_disk
-        self.runtime = get_device_runtime("auto")
+        self.runtime = get_device_runtime(device if device is not None else "auto")
         self.device = self.runtime.normalize_device(device)
         self.device_index = int(self.device.index) if self.device.index is not None else 0
         if not self.comfyui_root.exists():
@@ -342,9 +342,13 @@ class MiniMaxH3Runner:
         if root_str not in sys.path:
             sys.path.insert(0, root_str)
 
-        policy = resolve_runtime_policy(self.device_index) if torch.cuda.is_available() else None
+        policy = (
+            resolve_runtime_policy(self.device_index)
+            if self.runtime.is_available() and self.runtime.backend_name in ("cuda", "rocm")
+            else None
+        )
         paradigm = policy.paradigm if policy is not None else None
-        if policy is not None and policy.paradigm == "uma_resident":
+        if policy is not None and policy.paradigm in ("uma_resident", "uma_staged_resident"):
             install_uma_mem_info_patch(self.device_index, headroom_gib=policy.memory_pool_headroom_gib)
 
         total_gb = (
@@ -453,10 +457,11 @@ class MiniMaxH3Runner:
             for p in drop_cache_paths:
                 if p and _should_drop_page_cache(p):
                     fadvise_dontneed(p)
+        from ..backends.runtime import get_device_runtime
+
         gc.collect()
         _malloc_trim_linux()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        get_device_runtime("auto").empty_cache()
 
     @staticmethod
     def _load_fast_video_vae(fast_vae_path: Path):
@@ -561,7 +566,11 @@ class MiniMaxH3Runner:
         if pruned_loader:
             from .loader import load_pruned_diffusion_model
 
-            mp = load_pruned_diffusion_model(unet_path, parallel_workers=int(parallel_workers))
+            mp = load_pruned_diffusion_model(
+                unet_path,
+                model_options={"load_device": self.device},
+                parallel_workers=int(parallel_workers),
+            )
         else:
             mp = comfy.sd.load_diffusion_model(str(unet_path))
         self._track_owned(mp)
@@ -670,7 +679,7 @@ class MiniMaxH3Runner:
                 runtime_paradigm=policy.paradigm,
             )
             _apply_comfy_reserve_vram_gb(s1_reserve)
-        torch.cuda.reset_peak_memory_stats()
+        self.runtime.reset_peak_memory_stats(self.device)
         try:
             clip = self._get_clip(clip_name, clip_path=clip_path)
             if not self.resident and clip_file is not None:
@@ -712,8 +721,8 @@ class MiniMaxH3Runner:
                     clip, video_vae, prompt, width, height, length, first_frame=ff_t, last_frame=lf_t
                 )
                 del ff_t, lf_t
-            s1_alloc_mb = torch.cuda.max_memory_allocated() / (1024**2)
-            s1_res_mb = torch.cuda.max_memory_reserved() / (1024**2)
+            s1_alloc_mb = self.runtime.max_memory_allocated(self.device) / (1024**2)
+            s1_res_mb = self.runtime.max_memory_reserved(self.device) / (1024**2)
         finally:
             if not self.resident:
                 _apply_comfy_reserve_vram_gb(
@@ -748,7 +757,10 @@ class MiniMaxH3Runner:
         model_patcher = self._get_unet(unet_p, pruned_loader=pruned_loader, parallel_workers=eff_parallel_workers)
 
         dm = model_patcher.model.diffusion_model
-        blocks = getattr(dm, "blocks", [])
+        from .streaming import _find_block_container
+
+        _, blocks_raw = _find_block_container(dm)
+        blocks = blocks_raw if blocks_raw is not None else []
         if blocks and (eff_chunk_size > 0 or hasattr(blocks[0].mlp, "chunk_size")):
             install_sequence_chunked_mlp(model_patcher, chunk_size=eff_chunk_size)
         n_blocks = len(blocks)
@@ -820,7 +832,7 @@ class MiniMaxH3Runner:
             if streamer is not None:
                 streamer.close()
         s2_alloc_mb = self.runtime.max_memory_allocated(self.device) / (1024**2)
-        s2_res_mb = torch.cuda.max_memory_reserved(self.device) / (1024**2) if torch.cuda.is_available() else 0.0
+        s2_res_mb = self.runtime.max_memory_reserved(self.device) / (1024**2)
         del guider, noise, sampler, sigmas, positive, latent
         if not self.resident:
             del dm, model_patcher
@@ -833,7 +845,7 @@ class MiniMaxH3Runner:
 
         # Stage 3: Video VAE decode (Fast 24L, custom H3-VAE-MT, or Std 36L) + Audio VAE decode -> mux MP4
         t3 = time.perf_counter()
-        torch.cuda.reset_peak_memory_stats()
+        self.runtime.reset_peak_memory_stats(self.device)
         dec_vae = self._get_decode_video_vae(video_vae_name, fast_video_vae_path, video_vae_path=video_vae_path)
         images = nodes.VAEDecode().decode(dec_vae, out_latent)[0]
         frames_u8 = (torch.clamp(images, 0.0, 1.0) * 255.0).round().to(torch.uint8).cpu().numpy()
@@ -841,18 +853,26 @@ class MiniMaxH3Runner:
         if not self.resident:
             del dec_vae
             dec_file = Path(fast_video_vae_path) if fast_video_vae_path is not None else std_vae_file
-            self._clear_vram(discard_models=True, drop_cache_paths=[dec_file] if dec_file is not None else ())
+            self._clear_vram(
+                discard_models=True,
+                drop_cache_paths=[dec_file] if dec_file is not None else (),
+                owned_model_ids=self._owned_model_ids if self._owned_model_ids else None,
+            )
 
         audio_vae = self._get_audio_vae(audio_vae_name)
         audio_out = vae_decode_audio(audio_vae, out_latent)
         waveform = audio_out["waveform"][0].detach().float().cpu().numpy()
         sr = int(audio_out["sample_rate"])
-        s3_alloc_mb = torch.cuda.max_memory_allocated() / (1024**2)
-        s3_res_mb = torch.cuda.max_memory_reserved() / (1024**2)
+        s3_alloc_mb = self.runtime.max_memory_allocated(self.device) / (1024**2)
+        s3_res_mb = self.runtime.max_memory_reserved(self.device) / (1024**2)
         del audio_out, out_latent
         if not self.resident:
             del audio_vae
-            self._clear_vram(discard_models=True, drop_cache_paths=[audio_vae_file] if audio_vae_file is not None else ())
+            self._clear_vram(
+                discard_models=True,
+                drop_cache_paths=[audio_vae_file] if audio_vae_file is not None else (),
+                owned_model_ids=self._owned_model_ids if self._owned_model_ids else None,
+            )
 
         out_path = Path(output_mp4)
         _mux_mp4(frames_u8, waveform, sr, out_path, fps=24, preset=ffmpeg_preset)
@@ -963,7 +983,10 @@ class MiniMaxH3Runner:
         eff_parallel_workers = 1 if detect_storage_kind(unet_p) != "non_rotational" else int(parallel_workers)
         model_patcher = self._get_unet(unet_p, pruned_loader=pruned_loader, parallel_workers=eff_parallel_workers)
         dm = model_patcher.model.diffusion_model
-        blocks = getattr(dm, "blocks", [])
+        from .streaming import _find_block_container
+
+        _, blocks_raw = _find_block_container(dm)
+        blocks = blocks_raw if blocks_raw is not None else []
         if blocks and (eff_chunk_size > 0 or hasattr(blocks[0].mlp, "chunk_size")):
             install_sequence_chunked_mlp(model_patcher, chunk_size=eff_chunk_size)
         n_blocks = len(blocks)
@@ -1032,7 +1055,11 @@ class MiniMaxH3Runner:
         Image.fromarray(arr_u8).save(out_p)
         if not self.resident:
             del dec_vae, images, out_latent
-            self._clear_vram(discard_models=True, drop_cache_paths=[vae_file] if vae_file else ())
+            self._clear_vram(
+                discard_models=True,
+                drop_cache_paths=[vae_file] if vae_file else (),
+                owned_model_ids=self._owned_model_ids if self._owned_model_ids else None,
+            )
         s3_time = time.perf_counter() - t3
         return {
             "output_png": str(out_p),

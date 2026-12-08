@@ -129,13 +129,16 @@ def validate_h3_checkpoint_runtime(
                         f"[中文提示] 该权重使用 AdaLN 曲线表 (`adaln_curve_grid`)，需要更新 ComfyUI 至 >= 0.31 版本。"
                     )
         except ImportError:
-            import comfy
+            try:
+                import comfy
 
-            if getattr(comfy, "__file__", None):
-                raise RuntimeError(
-                    f"[{ckpt_label}] Checkpoint uses `adaln_t_table`, but `comfy.ldm.minimax.model` is unavailable. "
-                    "Please upgrade ComfyUI >= 0.31."
-                )
+                if getattr(comfy, "__file__", None):
+                    raise RuntimeError(
+                        f"[{ckpt_label}] Checkpoint uses `adaln_t_table`, but `comfy.ldm.minimax.model` is unavailable. "
+                        "Please upgrade ComfyUI >= 0.31."
+                    )
+            except ImportError:
+                pass
 
     # 2. ComfyUI int8_convrot (.comfy_quant + ConvRot INT8) requires TensorWiseINT8Layout / int8_tensorwise
     h3_q = str(meta.get("h3_quantization", "")).lower()

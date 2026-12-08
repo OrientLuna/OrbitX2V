@@ -20,12 +20,12 @@ class BackendCapabilities:
     device_types: tuple[str, ...]
     precisions: tuple[str, ...]
     supports_cuda_graph: bool = False
-    supports_device_graph: bool = False
     supports_fixed_slot_streaming: bool = False
     supports_shared_weight_concurrency: bool = False
     supports_ulysses_sp: bool = False
     supports_moe_ep: bool = False
     supports_unified_memory: bool = False
+    supports_device_graph: bool = False
 
     def __post_init__(self) -> None:
         graph_cap = bool(self.supports_cuda_graph or self.supports_device_graph)
@@ -131,7 +131,7 @@ def recommend_topology(profile: str, *, workload: str = "h3_576p") -> ParallelTo
             notes="NVLink enables Hybrid Ulysses SP + MoE EP All-to-All overlapped with shared attention.",
         )
 
-    if key in ("dgx_spark_unified", "spark", "gb10", "unified_128g_uma"):
+    if key in ("dgx_spark_unified", "spark", "gb10", "unified_128g_uma", "uma_unified_128g"):
         return ParallelTopology(
             profile=key,
             interconnect="Unified LPDDR5X (273 GB/s) + 10GbE LAN",

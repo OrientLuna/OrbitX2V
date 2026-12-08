@@ -164,6 +164,22 @@ def _scan_safetensors_dir(
         try:
             sig = inspect_safetensors_signature(ckpt_p)
             family, confidence = detect_model_family(sig)
+            if float(confidence) <= 0.0:
+                scanned.append(
+                    {
+                        "path": str(ckpt_p),
+                        "rel_path": str(ckpt_p.relative_to(base)),
+                        "detected_family": family.family_id,
+                        "detected_variant": "unknown",
+                        "asset_role": "non_dit_auxiliary",
+                        "confidence": round(float(confidence), 3),
+                        "size_gib": round(float(sig.total_bytes) / (1024.0**3), 3),
+                        "num_blocks": int(sig.num_blocks),
+                        "quant_formats": list(sig.quant_formats),
+                        "best_plan": None,
+                    }
+                )
+                continue
             dw, dh, df = _default_dims_for_family(family)
             spec = family.build_workload_spec(
                 sig,
@@ -195,7 +211,7 @@ def _run_probe_self_tests() -> dict[str, Any]:
 
     repo_root = Path(__file__).resolve().parent.parent
     tests_dir = repo_root / "tests"
-    if tests_dir.is_dir():
+    if (repo_root / "pyproject.toml").is_file() and (repo_root / "orbit_x2v").is_dir() and tests_dir.is_dir():
         existing_pp = os.environ.get("PYTHONPATH", "")
         merged_pp = f"{repo_root}{os.pathsep}{existing_pp}" if existing_pp else str(repo_root)
         env = {**os.environ, "PYTHONPATH": merged_pp, "CUDA_VISIBLE_DEVICES": ""}
@@ -251,22 +267,34 @@ def _cmd_probe(args: argparse.Namespace) -> None:
     if model_ref.lower() != "all" and model_p.exists() and (model_p.is_file() or model_p.is_dir()):
         sig = inspect_safetensors_signature(model_p)
         family, confidence = detect_model_family(sig)
-        dw, dh, df = _default_dims_for_family(family)
-        spec = family.build_workload_spec(
-            sig,
-            width=int(args.width) if args.width is not None else dw,
-            height=int(args.height) if args.height is not None else dh,
-            num_frames=int(args.frames) if args.frames is not None else df,
-        )
-        checkpoint_info = {
-            "path": str(model_p.resolve()),
-            "detected_family": family.family_id,
-            "display_name": family.display_name,
-            "confidence": round(float(confidence), 3),
-            "detected_variant": spec.variant,
-            "signature": sig.to_summary_dict(),
-        }
-        workloads = [(f"{spec.family_id}:{spec.variant}", spec)]
+        if float(confidence) <= 0.0:
+            checkpoint_info = {
+                "path": str(model_p.resolve()),
+                "detected_family": family.family_id,
+                "display_name": family.display_name,
+                "confidence": round(float(confidence), 3),
+                "detected_variant": "unknown",
+                "asset_role": "non_dit_auxiliary",
+                "signature": sig.to_summary_dict(),
+            }
+            workloads = []
+        else:
+            dw, dh, df = _default_dims_for_family(family)
+            spec = family.build_workload_spec(
+                sig,
+                width=int(args.width) if args.width is not None else dw,
+                height=int(args.height) if args.height is not None else dh,
+                num_frames=int(args.frames) if args.frames is not None else df,
+            )
+            checkpoint_info = {
+                "path": str(model_p.resolve()),
+                "detected_family": family.family_id,
+                "display_name": family.display_name,
+                "confidence": round(float(confidence), 3),
+                "detected_variant": spec.variant,
+                "signature": sig.to_summary_dict(),
+            }
+            workloads = [(f"{spec.family_id}:{spec.variant}", spec)]
     elif model_ref.lower() == "all":
         for key in ("minimax_h3_svdq_576p", "minimax_h3_svdq_1080p", "lingbot_moe_30b", "magi2_moe_114b"):
             workloads.append(
@@ -348,11 +376,15 @@ def _cmd_probe(args: argparse.Namespace) -> None:
                 if "error" in entry:
                     print(f"    * {entry['rel_path']}: ERROR {entry['error']}")
                 else:
-                    best = entry["best_plan"] or {}
+                    best = entry["best_plan"]
+                    plan_str = (
+                        f"-> {best.get('paradigm')} (peak={best.get('estimated_peak_vram_gib')} GiB, risk={best.get('oom_risk')})"
+                        if best
+                        else f"-> skipped ({entry.get('asset_role', 'non_dit_auxiliary')})"
+                    )
                     print(
                         f"    * {entry['rel_path']}: family={entry['detected_family']} ({entry['detected_variant']}, "
-                        f"conf={entry['confidence']}, {entry['size_gib']} GiB, {entry['num_blocks']} blocks) "
-                        f"-> {best.get('paradigm')} (peak={best.get('estimated_peak_vram_gib')} GiB, risk={best.get('oom_risk')})"
+                        f"conf={entry['confidence']}, {entry['size_gib']} GiB, {entry['num_blocks']} blocks) {plan_str}"
                     )
         if self_test_res is not None:
             print(f"  self_test: passed={self_test_res['passed']} ({self_test_res['summary']})")
@@ -475,21 +507,36 @@ def _cmd_dense(args: argparse.Namespace) -> None:
     fast_disk_opt = True if args.fast_disk else cfg.get("fast_disk")
     ref_images = args.ref_image if args.ref_image else cfg.get("ref_images")
     ref_audios = args.ref_audio if args.ref_audio else cfg.get("ref_audios")
+    cfg_task = str(cfg.get("task", "")).strip().lower()
     if args.task and args.task != "auto":
         eff_task = str(args.task)
+    elif cfg_task == "image":
+        eff_task = "image"
     elif ref_images or ref_audios:
         eff_task = "ref2va"
     else:
-        eff_task = str(cfg.get("task", "fl2va"))
+        eff_task = cfg_task or "fl2va"
     ref_image_size = str(args.ref_image_size or cfg.get("ref_image_size", "match"))
 
-    regen_profile = getattr(args, "regen_profile", None) or cfg.get("regen_profile")
+    builtin_regen_profiles: dict[str, list[float]] = {
+        "balanced": [0.5, 0.3, 0.12, 0.0],
+        "text_preserve": [0.3, 0.18, 0.08, 0.0],
+        "creative": [0.909375, 0.8571428571428571, 0.6666666666666666, 0.0],
+    }
+    raw_regen = getattr(args, "regen_profile", None)
+    if raw_regen is not None and str(raw_regen).strip().lower() == "none":
+        regen_profile = None
+    else:
+        regen_profile = raw_regen or cfg.get("regen_profile")
     custom_sigmas = None
-    if regen_profile and isinstance(cfg.get("regen_profiles"), dict):
-        custom_sigmas = cfg["regen_profiles"].get(str(regen_profile))
+    if regen_profile:
+        profiles = dict(builtin_regen_profiles)
+        if isinstance(cfg.get("regen_profiles"), dict):
+            profiles.update(cfg["regen_profiles"])
+        custom_sigmas = profiles.get(str(regen_profile))
         if custom_sigmas is None:
             raise ValueError(
-                f"Unknown regen_profile {regen_profile!r}; available in preset: {sorted(cfg['regen_profiles'].keys())}"
+                f"Unknown regen_profile {regen_profile!r}; available: {sorted(profiles.keys())} (or 'none')"
             )
 
     runner = MiniMaxH3Runner(
@@ -517,6 +564,7 @@ def _cmd_dense(args: argparse.Namespace) -> None:
                 clip_path=getattr(args, "clip_path", None) or cfg.get("clip_path"),
                 image_vae_name=resolved_video_vae_name if args.video_vae else str(cfg.get("image_vae_name", "minimax_h3_image_vae_fp16.safetensors")),
                 image_vae_path=getattr(args, "video_vae_path", None) or cfg.get("image_vae_path") or cfg.get("video_vae_path"),
+                is_ph3=bool(getattr(args, "is_ph3", False) or cfg.get("is_ph3", False)),
                 pruned_loader=bool(not args.no_pruned_loader and cfg.get("pruned_loader", True)),
                 keep_gpu_blocks=keep_gpu_blocks,
                 mlp_chunk_size=(
@@ -791,7 +839,8 @@ def main() -> None:
     p_dense.add_argument("--first-frame", default=None)
     p_dense.add_argument("--last-frame", default=None)
     p_dense.add_argument("--task", choices=["auto", "fl2va", "ref2va", "image"], default=None)
-    p_dense.add_argument("--regen-profile", default=None, help="Select custom sigma profile defined in preset `regen_profiles` (e.g. balanced, text_preserve, creative)")
+    p_dense.add_argument("--is-ph3", action="store_true", help="Enable P-H3 image conditioning for P-H3 image checkpoints")
+    p_dense.add_argument("--regen-profile", default=None, help="Select custom sigma profile (balanced, text_preserve, creative, or none)")
     p_dense.add_argument("--ref-image", action="append", default=None, help="Repeatable reference image (<Picture 1..N>)")
     p_dense.add_argument("--ref-audio", action="append", default=None, help="Repeatable reference audio (<Audio 1..N>)")
     p_dense.add_argument("--ref-image-size", choices=["match", "max"], default=None)

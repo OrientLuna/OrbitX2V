@@ -70,31 +70,35 @@ class DenseStepCache:
 
     def _resolve_branch_key(self, transformer_options: dict[str, Any] | None) -> Any:
         opts = transformer_options or {}
+        uuids_raw = opts.get("uuids")
+        uuid_key = tuple(str(u) for u in uuids_raw) if isinstance(uuids_raw, (list, tuple)) else (str(uuids_raw) if uuids_raw is not None else ())
         if "cond_or_uncond" in opts and opts["cond_or_uncond"] is not None:
             val = opts["cond_or_uncond"]
-            if isinstance(val, (list, tuple)):
-                return ("cfg", tuple(int(x) for x in val))
-            return ("cfg", str(val))
+            base_cfg = tuple(int(x) for x in val) if isinstance(val, (list, tuple)) else str(val)
+            base_key = ("cfg", base_cfg, uuid_key)
+        else:
+            base_key = ("anon", uuid_key)
+
         cur_sigma_t = opts.get("sigmas")
         if cur_sigma_t is not None and hasattr(cur_sigma_t, "numel") and cur_sigma_t.numel() >= 1:
             cur_s = round(float(cur_sigma_t.flatten()[0].item()), 6)
-            last_s = getattr(self._tls, "last_anon_sigma", None)
-            slot = getattr(self._tls, "last_anon_slot", 0)
-            if last_s is not None and abs(cur_s - last_s) <= 1e-6:
-                slot += 1
-            else:
-                slot = 0
-            self._tls.last_anon_sigma = cur_s
-            self._tls.last_anon_slot = slot
-            return ("slot", slot)
-        return "__default__"
+            last_s = getattr(self._tls, "last_call_sigma", None)
+            counts = getattr(self._tls, "same_sigma_counts", None)
+            if last_s is None or abs(cur_s - last_s) > 1e-6 or counts is None:
+                counts = {}
+                self._tls.last_call_sigma = cur_s
+                self._tls.same_sigma_counts = counts
+            occ = counts.get(base_key, 0)
+            counts[base_key] = occ + 1
+            return (base_key, occ)
+        return base_key
 
     def reset(self) -> None:
         states = getattr(self._tls, "states", None)
         if isinstance(states, dict):
             states.clear()
-        self._tls.last_anon_sigma = None
-        self._tls.last_anon_slot = 0
+        self._tls.last_call_sigma = None
+        self._tls.same_sigma_counts = {}
 
     @property
     def stats(self) -> StepCacheStats:
@@ -130,10 +134,21 @@ class DenseStepCache:
         st["call_idx"] = idx + 1
         return idx, default_total_steps
 
-    def _run_block_single(self, block: Any, idx: int, h: Any, t_emb: Any, mod_segments: Any, rope_freqs: Any, transformer_options: dict[str, Any]):
-        patches_replace = transformer_options.get("patches_replace", {})
+    def _run_block_single(
+        self,
+        block: Any,
+        idx: int,
+        h: Any,
+        t_emb: Any,
+        mod_segments: Any,
+        rope_freqs: Any,
+        transformer_options: dict[str, Any],
+        layout: Any = None,
+    ):
+        opts = transformer_options if transformer_options is not None else {}
+        patches_replace = opts.get("patches_replace", {})
         blocks_replace = patches_replace.get("dit", {})
-        transformer_options["block_index"] = idx
+        opts["block_index"] = idx
         if ("double_block", idx) in blocks_replace:
             def block_wrap(args):
                 return {
@@ -153,16 +168,17 @@ class DenseStepCache:
                     "t_emb": t_emb,
                     "mod_segments": mod_segments,
                     "rope_freqs": rope_freqs,
-                    "layout": transformer_options.get("minimax_h3_layout"),
-                    "transformer_options": transformer_options,
+                    "layout": layout if layout is not None else opts.get("minimax_h3_layout"),
+                    "transformer_options": opts,
                 },
                 {"original_block": block_wrap},
             )["img"]
-        return block(h, t_emb, mod_segments, rope_freqs, transformer_options=transformer_options)
+        return block(h, t_emb, mod_segments, rope_freqs, transformer_options=opts)
 
     def _wrapped_run_blocks(self, dm_self: Any, h: Any, t_emb: Any, mod_segments: Any, layout: Any, transformer_options: dict[str, Any]):
         if self.thresh <= 0.0 or len(dm_self.blocks) <= 1:
-            return self._orig_run_blocks(h, t_emb, mod_segments, layout, transformer_options)
+            orig_fn = getattr(dm_self, "_orbit_step_cache_orig_run_blocks", self._orig_run_blocks)
+            return orig_fn(h, t_emb, mod_segments, layout, transformer_options)
 
         import comfy.ldm.minimax.model as mm_model
         from .streaming import _cuda_device_ctx
@@ -187,7 +203,7 @@ class DenseStepCache:
                 b0_out = streamer.run_single_block(
                     0,
                     lambda idx, blk: self._run_block_single(
-                        blk, idx, h, t_emb, mod_segments, rope_freqs, transformer_options
+                        blk, idx, h, t_emb, mod_segments, rope_freqs, transformer_options, layout=layout
                     ),
                 )
                 prefetch_queue = None
@@ -197,7 +213,9 @@ class DenseStepCache:
                 prefetch_queue = comfy.model_prefetch.make_prefetch_queue(blocks_list, device, transformer_options)
                 # Always run block 0 faithfully to measure relative dynamics
                 comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, blocks_list[0], malloc_scope="block")
-                b0_out = self._run_block_single(blocks_list[0], 0, h, t_emb, mod_segments, rope_freqs, transformer_options)
+                b0_out = self._run_block_single(
+                    blocks_list[0], 0, h, t_emb, mod_segments, rope_freqs, transformer_options, layout=layout
+                )
 
             # CRITICAL: `_mod_gate` mutates `h` in place across blocks[1:]. Clone b0_out NOW before tail executes!
             b0_snap = b0_out.detach().clone()
@@ -212,7 +230,8 @@ class DenseStepCache:
             )
 
             if can_skip:
-                diff = (b0_snap - st["prev_b0"]).float().abs().mean()
+                prev_b0 = st["prev_b0"].to(device=b0_snap.device, dtype=b0_snap.dtype)
+                diff = (b0_snap - prev_b0).float().abs().mean()
                 denom = b0_snap.float().abs().mean().clamp(min=1e-6)
                 rel_diff = float((diff / denom).item())
                 if rel_diff < self.thresh:
@@ -232,7 +251,9 @@ class DenseStepCache:
             if streamer is not None:
                 def _run_tail(idx: int, blk: Any) -> None:
                     nonlocal h_tail
-                    h_tail = self._run_block_single(blk, idx, h_tail, t_emb, mod_segments, rope_freqs, transformer_options)
+                    h_tail = self._run_block_single(
+                        blk, idx, h_tail, t_emb, mod_segments, rope_freqs, transformer_options, layout=layout
+                    )
 
                 streamer.step_blocks(_run_tail, start_idx=1)
             else:
@@ -241,11 +262,18 @@ class DenseStepCache:
                 for idx in range(1, len(blocks_list)):
                     blk = blocks_list[idx]
                     comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, blk, malloc_scope="block")
-                    h_tail = self._run_block_single(blk, idx, h_tail, t_emb, mod_segments, rope_freqs, transformer_options)
+                    h_tail = self._run_block_single(
+                        blk, idx, h_tail, t_emb, mod_segments, rope_freqs, transformer_options, layout=layout
+                    )
                 comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, None, malloc_scope="block")
 
-            st["prev_b0"] = b0_snap
-            st["cached_residual"] = (h_tail - b0_snap).detach().clone()
+            is_final_step = total_steps is not None and step_idx >= max(0, total_steps - 1)
+            if is_final_step:
+                st["prev_b0"] = None
+                st["cached_residual"] = None
+            else:
+                st["prev_b0"] = b0_snap
+                st["cached_residual"] = (h_tail - b0_snap).detach().clone()
             st["consec_skips"] = 0
             with self._lock:
                 self._stats.steps_total += 1
@@ -268,6 +296,7 @@ class DenseStepCache:
             if hasattr(self.dm, "_orbit_step_cache_orig_run_blocks"):
                 delattr(self.dm, "_orbit_step_cache_orig_run_blocks")
             self.dm._run_blocks = self._orig_run_blocks
+            self.reset()
             self._installed = False
 
     def __enter__(self) -> "DenseStepCache":
