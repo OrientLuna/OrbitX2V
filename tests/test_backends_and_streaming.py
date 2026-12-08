@@ -1022,6 +1022,55 @@ def test_pruned_loader_sets_fp8_opt_and_cached_patcher_init(tmp_path: Path, monk
     assert rebuilt_mp.is_dynamic() is False
 
 
+def test_streamer_refresh_offloaded_blocks_reflects_weight_hook_in_forward() -> None:
+    """Round-10 P1 regression: refresh_offloaded_blocks() updates streamed forward weights after hook mutation."""
+    from orbit_x2v.dense.streaming import FixedSlotBlockStreamer
+
+    class _ScaleBlk(torch.nn.Module):
+        def __init__(self, fill_val: float) -> None:
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.full((4, 4), fill_val, dtype=torch.float32), requires_grad=False)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x * self.weight.mean()
+
+    class _DM(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.blocks = torch.nn.ModuleList([_ScaleBlk(2.0), _ScaleBlk(3.0)])
+
+    dm = _DM()
+    streamer = FixedSlotBlockStreamer(dm, keep_gpu_blocks=1, device="cpu", pin_host=False, pack_workers=1)
+    try:
+        x = torch.ones((4, 4), dtype=torch.float32)
+
+        def _run(val_x: torch.Tensor) -> torch.Tensor:
+            cur = val_x
+            streamer.step_blocks(lambda _i, blk: _assign(blk(cur)))
+            return holder[0]
+
+        holder = [x]
+
+        def _assign(v: torch.Tensor) -> None:
+            holder[0] = v
+
+        # Run initial streamed forward: block0 (*2.0) * block1 (*3.0) = 6.0
+        streamer.step_blocks(lambda _i, blk: _assign(blk(holder[0])))
+        assert torch.allclose(holder[0], torch.full((4, 4), 6.0))
+
+        # Mutate offloaded block 1 (simulating ComfyUI patch_hooks) and refresh host_packed
+        streamer.restore_host_refs()
+        with torch.no_grad():
+            dm.blocks[1].weight.fill_(5.0)
+        streamer.refresh_offloaded_blocks()
+
+        holder[0] = x
+        streamer.step_blocks(lambda _i, blk: _assign(blk(holder[0])))
+        assert torch.allclose(holder[0], torch.full((4, 4), 10.0))
+    finally:
+        streamer.close()
+
+
 if __name__ == "__main__":
     test_sequence_chunked_mlp_exact_cpu()
     test_mmap_host_pinned_region_cpu_slicing()

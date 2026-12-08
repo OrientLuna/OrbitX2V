@@ -375,41 +375,7 @@ class FixedSlotBlockStreamer:
                 torch.empty(max_bytes, dtype=torch.uint8, device=self.device),
             ]
             for i in range(self.keep, self.n_blocks):
-                per_slot = []
-                for s in (0, 1):
-                    arena = self.slot_arenas[s]
-                    bindings: list[tuple[torch.nn.Module, str, str, Any]] = []
-                    for sub, kind_slot, name, sp in block_specs[i]:
-                        if sp["kind"] == "tensor":
-                            off, shape, dtype, nbytes = sp["t"]
-                            v = arena[off : off + nbytes].view(dtype).reshape(shape)
-                            obj = torch.nn.Parameter(v, requires_grad=False) if kind_slot == "param" else v
-                        elif sp["kind"] == "lora_adapters":
-                            obj = []
-                            for d_spec, u_spec, eff_scale, slc in sp["items"]:
-                                d_off, d_shape, d_dtype, d_nb = d_spec
-                                u_off, u_shape, u_dtype, u_nb = u_spec
-                                dv = arena[d_off : d_off + d_nb].view(d_dtype).reshape(d_shape)
-                                uv = arena[u_off : u_off + u_nb].view(u_dtype).reshape(u_shape)
-                                obj.append((dv, uv, eff_scale, slc))
-                        else:
-                            from comfy_kitchen.tensor.base import QuantizedTensor
-
-                            q_off, q_shape, q_dtype, q_nb = sp["q"]
-                            qv = arena[q_off : q_off + q_nb].view(q_dtype).reshape(q_shape)
-                            pkw = dict(sp["pstatic"])
-                            for fn, (poff, pshape, pdtype, pnb) in sp["ptensors"]:
-                                pkw[fn] = arena[poff : poff + pnb].view(pdtype).reshape(pshape)
-                            pobj = sp["pcls"](**pkw)
-                            qt = QuantizedTensor(qv, sp["layout_cls"], pobj)
-                            if kind_slot == "param":
-                                obj = torch.nn.Parameter(qt, requires_grad=False)
-                                obj._params = pobj
-                            else:
-                                obj = qt
-                        bindings.append((sub, kind_slot, name, obj))
-                    per_slot.append(bindings)
-                self.slot_bindings[i] = per_slot
+                self.slot_bindings[i] = self._build_block_slot_bindings(block_specs[i])
 
         if self.has_streams:
             with rt.device_context(self.device):
@@ -502,6 +468,92 @@ class FixedSlotBlockStreamer:
             if nbytes > 0:
                 packed[off : off + nbytes].copy_(tc.reshape(-1).view(torch.uint8))
         return blk_idx, packed, blk_bytes, origs, specs
+
+    def _build_block_slot_bindings(
+        self, specs_list: list[tuple[torch.nn.Module, str, str, dict[str, Any]]]
+    ) -> list[list[tuple[torch.nn.Module, str, str, Any]]]:
+        per_slot: list[list[tuple[torch.nn.Module, str, str, Any]]] = []
+        for s in (0, 1):
+            arena = self.slot_arenas[s]
+            bindings: list[tuple[torch.nn.Module, str, str, Any]] = []
+            for sub, kind_slot, name, sp in specs_list:
+                if sp["kind"] == "tensor":
+                    off, shape, dtype, nbytes = sp["t"]
+                    v = arena[off : off + nbytes].view(dtype).reshape(shape)
+                    obj = torch.nn.Parameter(v, requires_grad=False) if kind_slot == "param" else v
+                elif sp["kind"] == "lora_adapters":
+                    obj = []
+                    for d_spec, u_spec, eff_scale, slc in sp["items"]:
+                        d_off, d_shape, d_dtype, d_nb = d_spec
+                        u_off, u_shape, u_dtype, u_nb = u_spec
+                        dv = arena[d_off : d_off + d_nb].view(d_dtype).reshape(d_shape)
+                        uv = arena[u_off : u_off + u_nb].view(u_dtype).reshape(u_shape)
+                        obj.append((dv, uv, eff_scale, slc))
+                else:
+                    from comfy_kitchen.tensor.base import QuantizedTensor
+
+                    q_off, q_shape, q_dtype, q_nb = sp["q"]
+                    qv = arena[q_off : q_off + q_nb].view(q_dtype).reshape(q_shape)
+                    pkw = dict(sp["pstatic"])
+                    for fn, (poff, pshape, pdtype, pnb) in sp["ptensors"]:
+                        pkw[fn] = arena[poff : poff + pnb].view(pdtype).reshape(pshape)
+                    pobj = sp["pcls"](**pkw)
+                    qt = QuantizedTensor(qv, sp["layout_cls"], pobj)
+                    if kind_slot == "param":
+                        obj = torch.nn.Parameter(qt, requires_grad=False)
+                        obj._params = pobj
+                    else:
+                        obj = qt
+                bindings.append((sub, kind_slot, name, obj))
+            per_slot.append(bindings)
+        return per_slot
+
+    def refresh_offloaded_blocks(self, block_indices: Any = None) -> None:
+        """Repack CPU offloaded blocks into host_packed after external weight mutations (e.g. ComfyUI weight hooks)."""
+        if self.keep >= self.n_blocks:
+            return
+        if self.has_streams and self.copy_stream is not None:
+            with self.runtime.device_context(self.device):
+                self.copy_stream.synchronize()
+        targets = (
+            [int(i) for i in block_indices if self.keep <= int(i) < self.n_blocks]
+            if block_indices is not None
+            else list(range(self.keep, self.n_blocks))
+        )
+        if not targets:
+            return
+        need_recarve = False
+        new_specs: dict[int, list[tuple[torch.nn.Module, str, str, dict[str, Any]]]] = {}
+        for i in targets:
+            _, packed, blk_bytes, origs, specs = self._pack_single_block(i, self._blocks[i])
+            self.orig_refs[i] = origs
+            prev = self.host_packed.get(i)
+            if prev is not None and int(prev.numel()) == int(packed.numel()):
+                prev.copy_(packed)
+            else:
+                if self.pinned_host and self.device.type != "cpu":
+                    packed, _ = self.host_mem.pin_tensor(packed, headroom_bytes=2 * (1024**3))
+                self.host_packed[i] = packed
+            self.block_nbytes[i] = blk_bytes
+            new_specs[i] = specs
+            if blk_bytes > self.slot_bytes:
+                self.slot_bytes = blk_bytes
+                need_recarve = True
+        self.restore_host_refs()
+        if self.slot_bytes > 0 and (need_recarve or not self.slot_arenas):
+            self.slot_arenas = [
+                torch.empty(self.slot_bytes, dtype=torch.uint8, device=self.device),
+                torch.empty(self.slot_bytes, dtype=torch.uint8, device=self.device),
+            ]
+            # Rebuilding slot arenas requires re-carving all streamed blocks cleanly
+            for i in range(self.keep, self.n_blocks):
+                if i not in new_specs:
+                    _, _, _, _, specs_i = self._pack_single_block(i, self._blocks[i])
+                    new_specs[i] = specs_i
+            self.restore_host_refs()
+        if self.slot_arenas:
+            for i, specs_i in new_specs.items():
+                self.slot_bindings[i] = self._build_block_slot_bindings(specs_i)
 
     def _fill_slot(self, blk_idx: int, slot: int) -> None:
         nb = self.block_nbytes[blk_idx]
