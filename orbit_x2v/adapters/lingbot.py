@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import importlib
 import json
 import os
 import sys
@@ -24,6 +25,29 @@ from ..hardware import HardwareProfile, TierPlan, auto_tune_plan, detect_hardwar
 from ..pinned_memory import ExactPinnedPool, fadvise_dontneed, malloc_trim
 from ..step_cache import AdaptiveStepCache
 from ..streamer import LayerStreamingEngine
+
+
+_ACTIVE_LINGBOT_RUNTIME_ROOT: str | None = None
+
+
+def activate_lingbot_runtime_root(model_root: Path | str) -> Path:
+    """Activate a local LingBot code root cleanly, evicting cached runtime modules on switch."""
+    global _ACTIVE_LINGBOT_RUNTIME_ROOT
+    resolved = Path(model_root).resolve()
+    root_str = str(resolved)
+    prev_root = _ACTIVE_LINGBOT_RUNTIME_ROOT
+    if prev_root is not None and prev_root != root_str:
+        while prev_root in sys.path:
+            sys.path.remove(prev_root)
+        for mod_name in list(sys.modules.keys()):
+            if mod_name == "lingbot_sdnq_runtime" or mod_name == "lingbot_video" or mod_name.startswith("lingbot_video."):
+                sys.modules.pop(mod_name, None)
+        importlib.invalidate_caches()
+    while root_str in sys.path:
+        sys.path.remove(root_str)
+    sys.path.insert(0, root_str)
+    _ACTIVE_LINGBOT_RUNTIME_ROOT = root_str
+    return resolved
 
 
 def _release_cuda_cache() -> None:
@@ -123,10 +147,7 @@ class LingBotMoEAdapter:
         precision_mode: str = "fast",
         device: torch.device | str = "cuda",
     ) -> "LingBotMoEAdapter":
-        root_path = Path(model_root).resolve()
-        root_str = str(root_path)
-        if root_str not in sys.path:
-            sys.path.insert(0, root_str)
+        root_path = activate_lingbot_runtime_root(model_root)
 
         index_path = root_path / "transformer" / "diffusion_pytorch_model.safetensors.index.json"
         if low_ram_streaming and index_path.is_file():

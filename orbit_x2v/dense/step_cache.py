@@ -12,25 +12,34 @@ from typing import Any
 import torch
 
 
-def _inference_sample_sum(t: torch.Tensor) -> torch.Tensor:
-    """Weighted strided sample checksum for inference tensors without per-tensor host sync."""
+def _inference_full_checksum(t: torch.Tensor) -> torch.Tensor:
+    """Position-weighted full-tensor checksum with O(n/1024) auxiliary memory."""
     with torch.no_grad():
         flat = t.reshape(-1)
+        if flat.is_complex():
+            flat = torch.view_as_real(flat).reshape(-1)
+        elif flat.dtype.is_floating_point and flat.element_size() == 1:
+            flat = flat.contiguous().view(torch.uint8)
         n = int(flat.numel())
         if n == 0:
             return torch.zeros((), dtype=torch.float64, device=t.device)
-        parts: list[torch.Tensor] = []
-        if n <= 1024:
-            sample = flat.to(dtype=torch.float64)
-        else:
-            step = max(1, n // 1024)
-            head = flat[:16].to(dtype=torch.float64)
-            mid = flat[::step][:1024].to(dtype=torch.float64)
-            tail = flat[-16:].to(dtype=torch.float64)
-            sample = torch.cat([head, mid, tail], dim=0)
-        weights = torch.arange(1, int(sample.numel()) + 1, device=t.device, dtype=torch.float64)
-        parts.append((sample * weights).sum())
-        return parts[0]
+
+        total = torch.zeros((), dtype=torch.float64, device=t.device)
+        cols = 1024
+        rows = n // cols
+        main_n = rows * cols
+        if rows > 0:
+            mat = flat[:main_n].reshape(rows, cols)
+            row_sums = mat.sum(dim=1, dtype=torch.float64)
+            col_sums = mat.sum(dim=0, dtype=torch.float64)
+            row_weights = torch.arange(rows, device=t.device, dtype=torch.float64) * float(cols)
+            col_weights = torch.arange(1, cols + 1, device=t.device, dtype=torch.float64)
+            total = total + (row_sums * row_weights).sum() + (col_sums * col_weights).sum()
+        if main_n < n:
+            rem = flat[main_n:]
+            rem_weights = torch.arange(main_n + 1, n + 1, device=t.device, dtype=torch.float64)
+            total = total + (rem.to(dtype=torch.float64) * rem_weights).sum()
+        return total
 
 
 def _safe_version(t: Any) -> int:
@@ -158,7 +167,7 @@ class DenseStepCache:
             is_inf = getattr(t_obj, "is_inference", None)
             if callable(is_inf) and is_inf():
                 inf_idx += 1
-                contrib = _inference_sample_sum(t_obj) * float(inf_idx)
+                contrib = _inference_full_checksum(t_obj) * float(inf_idx)
                 dk = str(t_obj.device)
                 inf_acc[dk] = contrib if dk not in inf_acc else (inf_acc[dk] + contrib)
 

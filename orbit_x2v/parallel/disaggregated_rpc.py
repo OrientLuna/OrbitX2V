@@ -67,12 +67,18 @@ class StageRPCServer:
         max_payload_bytes: int = 2 * (1024**3),
         max_inflight: int = 4,
         request_timeout_s: float = 30.0,
+        max_buffered_bytes: int | None = None,
     ) -> None:
         self.handlers = dict(handlers)
         self.max_payload_bytes = max(1, int(max_payload_bytes))
         self.max_inflight = max(1, int(max_inflight))
         self.request_timeout_s = max(0.05, float(request_timeout_s))
+        self._max_buffered_bytes_override = (
+            max(1, int(max_buffered_bytes)) if max_buffered_bytes is not None else None
+        )
         self._inflight_sem = threading.Semaphore(self.max_inflight)
+        self._buf_lock = threading.Lock()
+        self._buffered_bytes = 0
         parent = self
 
         class _Handler(BaseHTTPRequestHandler):
@@ -121,7 +127,7 @@ class StageRPCServer:
                 if content_len <= 0:
                     self._send_json(400, {"ok": False, "error": "empty_or_negative_content_length"})
                     return
-                if content_len > parent.max_payload_bytes:
+                if content_len > parent.max_payload_bytes or content_len > parent.max_buffered_bytes:
                     self._send_json(
                         413,
                         {
@@ -129,38 +135,72 @@ class StageRPCServer:
                             "error": "payload_too_large",
                             "content_length": content_len,
                             "max_payload_bytes": parent.max_payload_bytes,
+                            "max_buffered_bytes": parent.max_buffered_bytes,
                         },
                     )
                     return
+
+                reserved = 0
+                chunks: list[bytes] = []
                 try:
-                    req_bytes = self.rfile.read(content_len)
-                except (TimeoutError, socket.timeout):
-                    self._send_json(408, {"ok": False, "error": "request_timeout"})
-                    return
-                except OSError:
-                    self.close_connection = True
-                    return
-                if len(req_bytes) != content_len:
-                    self._send_json(400, {"ok": False, "error": "truncated_request_body"})
-                    return
-                try:
-                    tensors, meta = unpack_tensor_bundle(req_bytes)
-                except ValueError as exc:
-                    self._send_json(400, {"ok": False, "error": str(exc)})
-                    return
-                with parent._inflight_sem:
-                    t0 = time.perf_counter()
+                    remaining = content_len
+                    read_deadline = time.monotonic() + parent.request_timeout_s
                     try:
-                        result = fn(tensors, meta)
-                        if isinstance(result, tuple):
-                            out_tensors, out_meta = result
-                        else:
-                            out_tensors, out_meta = result, None
-                        resp_bytes = pack_tensor_bundle(out_tensors, out_meta)
-                        dt_ms = (time.perf_counter() - t0) * 1000.0
-                    except Exception as exc:
-                        self._send_json(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+                        while remaining > 0:
+                            rem_t = read_deadline - time.monotonic()
+                            if rem_t <= 0:
+                                self._send_json(408, {"ok": False, "error": "request_timeout"})
+                                return
+                            self.connection.settimeout(max(0.01, rem_t))
+                            try:
+                                chunk = self.rfile.read(min(65536, remaining))
+                            except (TimeoutError, socket.timeout):
+                                self._send_json(408, {"ok": False, "error": "request_timeout"})
+                                return
+                            except OSError:
+                                self.close_connection = True
+                                return
+                            if not chunk:
+                                self._send_json(400, {"ok": False, "error": "truncated_request_body"})
+                                return
+                            if not parent._try_reserve_buffer(len(chunk)):
+                                self._send_json(503, {"ok": False, "error": "server_busy"})
+                                return
+                            reserved += len(chunk)
+                            chunks.append(chunk)
+                            remaining -= len(chunk)
+                    finally:
+                        try:
+                            self.connection.settimeout(parent.request_timeout_s)
+                        except OSError:
+                            pass
+                    req_bytes = b"".join(chunks)
+                    chunks.clear()
+                    try:
+                        tensors, meta = unpack_tensor_bundle(req_bytes)
+                    except ValueError as exc:
+                        self._send_json(400, {"ok": False, "error": str(exc)})
                         return
+                    finally:
+                        req_bytes = b""
+                    with parent._inflight_sem:
+                        t0 = time.perf_counter()
+                        try:
+                            result = fn(tensors, meta)
+                            if isinstance(result, tuple):
+                                out_tensors, out_meta = result
+                            else:
+                                out_tensors, out_meta = result, None
+                            resp_bytes = pack_tensor_bundle(out_tensors, out_meta)
+                            dt_ms = (time.perf_counter() - t0) * 1000.0
+                        except Exception as exc:
+                            self._send_json(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+                            return
+                    del tensors
+                finally:
+                    if reserved > 0:
+                        parent._release_buffer(reserved)
+                        reserved = 0
 
                 self.send_response(200)
                 self.send_header("Content-Type", "application/octet-stream")
@@ -172,6 +212,27 @@ class StageRPCServer:
         self._httpd = ThreadingHTTPServer((host, int(port)), _Handler)
         self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
         self._thread.start()
+
+    @property
+    def max_buffered_bytes(self) -> int:
+        if self._max_buffered_bytes_override is not None:
+            return self._max_buffered_bytes_override
+        return max(1, int(self.max_payload_bytes) * max(1, int(self.max_inflight)))
+
+    def _try_reserve_buffer(self, nbytes: int) -> bool:
+        if nbytes <= 0:
+            return True
+        with self._buf_lock:
+            if self._buffered_bytes + nbytes > self.max_buffered_bytes:
+                return False
+            self._buffered_bytes += nbytes
+            return True
+
+    def _release_buffer(self, nbytes: int) -> None:
+        if nbytes <= 0:
+            return
+        with self._buf_lock:
+            self._buffered_bytes = max(0, self._buffered_bytes - nbytes)
 
     @property
     def host(self) -> str:

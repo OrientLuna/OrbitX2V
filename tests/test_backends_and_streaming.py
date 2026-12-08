@@ -836,7 +836,7 @@ def test_round4_fusion_kernels_bidirectional_uninstall_and_rpc_limits(monkeypatc
         unpack_tensor_bundle(bad_blob)
 
     srv_src = inspect.getsource(StageRPCServer.__init__)
-    assert srv_src.index("self.rfile.read(content_len)") < srv_src.index("with parent._inflight_sem:")
+    assert srv_src.index("self.rfile.read(") < srv_src.index("with parent._inflight_sem:")
 
     def _raise_val(_t, _m):
         raise ValueError("handler_validation_error")
@@ -1421,6 +1421,29 @@ def test_step_cache_inference_mode_tensors_no_version_error(monkeypatch) -> None
             y2 = dm._run_blocks(x.clone(), None, None, layout, {})
             assert torch.allclose(y2, torch.full((2, 2), 10.0))
             assert cache.stats.steps_cached == 1
+
+            # Round-17 P1: Full-tensor checksum catches single-element interior edit at index 777
+            dm_big = _DM()
+            dm_big.blocks[1].weight = torch.nn.Parameter(torch.zeros((4096,), dtype=torch.float32), requires_grad=False)
+            dm_big.blocks[1].forward = lambda h, *_a, **_kw: h * dm_big.blocks[1].weight.sum()
+            mp_big = types.SimpleNamespace(
+                model=types.SimpleNamespace(diffusion_model=dm_big, current_weight_patches_uuid=None)
+            )
+            cache_big = install_dense_step_cache(
+                mp_big, thresh=0.1, warmup_steps=1, tail_steps=0, max_consecutive_skips=4, total_steps=10
+            )
+            try:
+                yb0 = dm_big._run_blocks(x.clone(), None, None, layout, {})
+                yb1 = dm_big._run_blocks(x.clone(), None, None, layout, {})
+                assert torch.allclose(yb0, torch.zeros((2, 2)))
+                assert torch.allclose(yb1, torch.zeros((2, 2)))
+                assert cache_big.stats.steps_cached == 1
+                dm_big.blocks[1].weight[777] = 2.0
+                yb2 = dm_big._run_blocks(x.clone(), None, None, layout, {})
+                assert torch.allclose(yb2, torch.full((2, 2), 4.0))
+                assert cache_big.stats.steps_cached == 1
+            finally:
+                cache_big.uninstall()
         finally:
             cache.uninstall()
 
@@ -1469,6 +1492,80 @@ def test_stage_rpc_stalled_upload_does_not_block_healthy_request() -> None:
         assert (b"408" in resp) or (resp == b"")
     finally:
         srv.close()
+
+
+def test_stage_rpc_buffered_bytes_cap_and_lingbot_runtime_eviction(tmp_path: Path) -> None:
+    """Round-17 P1/P2 regressions: StageRPCServer cumulative buffer cap (503) + core LingBot module eviction."""
+    import threading
+    import time
+    import urllib.error
+    import pytest as _pytest
+    from orbit_x2v.adapters.lingbot import activate_lingbot_runtime_root
+    import orbit_x2v.adapters.lingbot as lingbot_mod
+    from orbit_x2v.parallel.disaggregated_rpc import StageRPCClient, StageRPCServer, pack_tensor_bundle
+
+    payload = pack_tensor_bundle({"x": torch.arange(2048, dtype=torch.float32)}, {"step": "1"})
+    cap = len(payload) + len(payload) // 2
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _slow(tensors, _meta):
+        entered.set()
+        release.wait(timeout=3.0)
+        return {"y": tensors["x"][:1]}, {"ok": "1"}
+
+    srv = StageRPCServer({"slow": _slow}, max_inflight=2, max_payload_bytes=cap, max_buffered_bytes=cap)
+    try:
+        cli = StageRPCClient(srv.base_url, timeout_s=3.0)
+        holder: list[object] = []
+
+        def _worker() -> None:
+            holder.append(cli.call_stage("slow", {"x": torch.arange(2048, dtype=torch.float32)}, metadata={"step": "1"}))
+
+        t1 = threading.Thread(target=_worker, daemon=True)
+        t1.start()
+        assert entered.wait(timeout=2.0)
+
+        with _pytest.raises(urllib.error.HTTPError) as exc503:
+            cli.call_stage("slow", {"x": torch.arange(2048, dtype=torch.float32)}, metadata={"step": "1"})
+        assert exc503.value.code == 503
+
+        release.set()
+        t1.join(timeout=3.0)
+        assert len(holder) == 1
+        deadline = time.perf_counter() + 1.0
+        while srv._buffered_bytes != 0 and time.perf_counter() < deadline:
+            time.sleep(0.01)
+        assert srv._buffered_bytes == 0
+    finally:
+        release.set()
+        srv.close()
+
+    # Core LingBot runtime eviction across two code roots
+    root_a = tmp_path / "lb_a"
+    root_b = tmp_path / "lb_b"
+    for r, tag in ((root_a, "CORE_A"), (root_b, "CORE_B")):
+        r.mkdir(parents=True)
+        (r / "lingbot_sdnq_runtime.py").write_text(f"TAG = {tag!r}\n", encoding="utf-8")
+
+    prev_path = list(sys.path)
+    prev_root = lingbot_mod._ACTIVE_LINGBOT_RUNTIME_ROOT
+    try:
+        activate_lingbot_runtime_root(root_a)
+        import lingbot_sdnq_runtime as rt_a  # type: ignore
+
+        assert rt_a.TAG == "CORE_A"
+        activate_lingbot_runtime_root(root_b)
+        import lingbot_sdnq_runtime as rt_b  # type: ignore
+
+        assert rt_b.TAG == "CORE_B"
+        assert str(root_a.resolve()) not in sys.path
+    finally:
+        for mod_name in list(sys.modules.keys()):
+            if mod_name == "lingbot_sdnq_runtime" or mod_name == "lingbot_video" or mod_name.startswith("lingbot_video."):
+                sys.modules.pop(mod_name, None)
+        sys.path[:] = prev_path
+        lingbot_mod._ACTIVE_LINGBOT_RUNTIME_ROOT = prev_root
 
 
 if __name__ == "__main__":
