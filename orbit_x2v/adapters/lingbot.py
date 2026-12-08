@@ -719,12 +719,11 @@ class LingBotMoEAdapter:
                 if dev.type == "cuda" and torch.cuda.is_available():
                     from ..hardware import _resolve_attn_backend, probe_attention_backends
 
-                    best_exact, best_fast, fp8_speedup = probe_attention_backends(
-                        dev.index if dev.index is not None else 0
-                    )
+                    probe_dev_idx = dev.index if dev.index is not None else int(torch.cuda.current_device())
+                    best_exact, best_fast, fp8_speedup = probe_attention_backends(probe_dev_idx)
                     self.hw.best_exact_attn_backend = best_exact
                     self.hw.best_fast_attn_backend = best_fast
-                    self.hw.sage_fp8_speedup = fp8_speedup
+                    self.hw.attn_fp8_speedup = fp8_speedup
                     self.resolved_attn_backend = _resolve_attn_backend(
                         self.hw, precision_mode=self.precision_mode, attn_backend="auto"
                     )

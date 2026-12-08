@@ -393,7 +393,7 @@ def auto_tune_plan(
         max(0.0, requested_mb - cuda_context_reserve_mb),
         hw.gpu_total_mb * 0.94,
     )
-    if is_uma and hw.host_cgroup_available_mb is not None:
+    if is_uma:
         effective_budget_mb = min(
             effective_budget_mb,
             max(0.0, effective_host_avail_mb - cuda_context_reserve_mb),

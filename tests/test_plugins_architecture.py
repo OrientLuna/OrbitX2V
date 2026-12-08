@@ -852,25 +852,29 @@ def test_round4_mi350_rocm_vendor_gate_and_lingbot_defer_gpu(monkeypatch) -> Non
         gpu_pos_dev=_MockGpuTensor(),
         cold_pos_dev=_MockGpuTensor(),
     )
+    from orbit_x2v.hardware import HardwareProfile
+
+    seen_probe_idx: list[object] = []
     fake_cuda_adapter = object.__new__(LingBotMoEAdapter)
     fake_cuda_adapter._gpu_tiers_ready = False
     fake_cuda_adapter._deferred_streaming_store = True
     fake_cuda_adapter._deferred_probe_attn = True
     fake_cuda_adapter.precision_mode = "fast"
     fake_cuda_adapter.kernel_mode = "fused_w4a16"
-    fake_cuda_adapter.hw = types.SimpleNamespace(
-        compute_capability=(8, 9),
-        best_exact_attn_backend="native",
-        best_fast_attn_backend="native",
-        sage_fp8_speedup=None,
-    )
+    fake_cuda_adapter.hw = HardwareProfile("GPU", 1, 24576.0, 65536.0, 48000.0, compute_capability=(8, 9))
     fake_cuda_adapter.plan = types.SimpleNamespace(ring_layers=1, dequant_chunk_experts=16)
     fake_cuda_adapter.store = types.SimpleNamespace(
-        device=types.SimpleNamespace(type="cuda", index=0), layers=[fake_cuda_layer], tier1_allocated_bytes=0
+        device=types.SimpleNamespace(type="cuda", index=None), layers=[fake_cuda_layer], tier1_allocated_bytes=0
     )
-    monkeypatch.setattr("orbit_x2v.hardware.probe_attention_backends", lambda _idx=0: ("flash", "sage_fp8", 1.25))
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
+    monkeypatch.setattr(
+        "orbit_x2v.hardware.probe_attention_backends",
+        lambda idx=0: seen_probe_idx.append(idx) or ("flash", "sage_fp8", 1.25),
+    )
     monkeypatch.setattr("torch.cuda.empty_cache", lambda: None)
     fake_cuda_adapter.prepare_gpu_tiers()
+    assert seen_probe_idx == [1]
+    assert fake_cuda_adapter.hw.attn_fp8_speedup == 1.25
     assert fake_cuda_adapter.resolved_attn_backend == "sage_fp8"
     assert isinstance(fake_cuda_adapter.resolved_attn_backend, str)
     assert fake_cuda_adapter._deferred_probe_attn is False

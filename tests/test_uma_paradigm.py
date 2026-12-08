@@ -311,6 +311,18 @@ def test_round4_zero_cgroup_staged_moe_and_unified_pool_budget() -> None:
     hot_plus_cold_mb = 8500.0 + (plan.gpu_cache_slots + plan.pinned_ram_slots) * 5.8
     assert hot_plus_cold_mb <= cg_mb
 
+    # 4. Non-cgroup low available RAM on UMA still clamps hot expert slots within host_available_mb
+    plan_no_cg = auto_tune_plan(
+        HardwareProfile("UMA", 0, 128000.0, 128000.0, 8192.0),
+        vram_budget_gb=48.0,
+        backbone_mb=2000.0,
+        expert_size_mb=5.8,
+        num_layers=48,
+        experts_per_layer=128,
+        uma_resident=True,
+    )
+    assert plan_no_cg.gpu_cache_slots * 5.8 <= 8192.0
+
 
 if __name__ == "__main__":
     test_classify_uma_vs_discrete()
