@@ -177,7 +177,7 @@ class LingBotMoEAdapter:
         import lingbot_sdnq_runtime
 
         transformer = lingbot_sdnq_runtime.load_transformer(
-            root_str,
+            str(root_path),
             subfolder="transformer",
             torch_dtype=torch.bfloat16,
             state_device="cpu",

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import struct
 import sys
 import threading
 import types
@@ -12,34 +14,84 @@ from typing import Any
 import torch
 
 
-def _inference_full_checksum(t: torch.Tensor) -> torch.Tensor:
-    """Position-weighted full-tensor checksum with O(n/1024) auxiliary memory."""
-    with torch.no_grad():
-        flat = t.reshape(-1)
-        if flat.is_complex():
-            flat = torch.view_as_real(flat).reshape(-1)
-        elif flat.dtype.is_floating_point and flat.element_size() == 1:
-            flat = flat.contiguous().view(torch.uint8)
-        n = int(flat.numel())
-        if n == 0:
-            return torch.zeros((), dtype=torch.float64, device=t.device)
+_SM_C1 = -7046029254386353131
+_SM_C2 = -4658895280553007687
+_SM_C3 = -7723592293110705685
 
-        total = torch.zeros((), dtype=torch.float64, device=t.device)
-        cols = 1024
-        rows = n // cols
-        main_n = rows * cols
-        if rows > 0:
-            mat = flat[:main_n].reshape(rows, cols)
-            row_sums = mat.sum(dim=1, dtype=torch.float64)
-            col_sums = mat.sum(dim=0, dtype=torch.float64)
-            row_weights = torch.arange(rows, device=t.device, dtype=torch.float64) * float(cols)
-            col_weights = torch.arange(1, cols + 1, device=t.device, dtype=torch.float64)
-            total = total + (row_sums * row_weights).sum() + (col_sums * col_weights).sum()
-        if main_n < n:
-            rem = flat[main_n:]
-            rem_weights = torch.arange(main_n + 1, n + 1, device=t.device, dtype=torch.float64)
-            total = total + (rem.to(dtype=torch.float64) * rem_weights).sum()
-        return total
+
+def _iter_bounded_chunks(t: torch.Tensor, max_elems: int = 65536):
+    """Yield 1-D contiguous tensor slices of at most `max_elems` without copying whole non-contiguous tensors."""
+    n = int(t.numel())
+    if n == 0:
+        return
+    if t.is_contiguous():
+        flat = t.view(-1)
+        for off in range(0, n, max_elems):
+            yield flat[off : off + max_elems]
+        return
+    if n <= max_elems:
+        yield t.contiguous().reshape(-1)
+        return
+    for d, sz in enumerate(t.shape):
+        if sz > 1:
+            sub = n // sz
+            if sub <= max_elems:
+                step = max(1, max_elems // sub)
+                for i in range(0, sz, step):
+                    yield t.narrow(d, i, min(step, sz - i)).contiguous().reshape(-1)
+            else:
+                for i in range(sz):
+                    yield from _iter_bounded_chunks(t.select(d, i), max_elems)
+            return
+
+
+def _update_cpu_tensor_blake2b(hasher: "hashlib._Hash", idx: int, t: torch.Tensor) -> None:
+    """Hash raw element bytes of a CPU inference tensor in bounded chunks with zero whole-tensor copies."""
+    with torch.no_grad():
+        hasher.update(struct.pack("<I", idx))
+        hasher.update(f"{t.dtype}:{tuple(t.shape)}".encode("ascii"))
+        for chunk in _iter_bounded_chunks(t):
+            if chunk.is_complex():
+                chunk = torch.view_as_real(chunk).reshape(-1)
+            raw = chunk.view(torch.uint8)
+            hasher.update(memoryview(raw.numpy()))
+
+
+def _to_i64(val: int) -> int:
+    val &= 0xFFFFFFFFFFFFFFFF
+    return val - 0x10000000000000000 if val >= 0x8000000000000000 else val
+
+
+def _inference_device_bit_fingerprint(t: torch.Tensor, idx: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute a pair of 64-bit SplitMix integer bit-fingerprints on the tensor's own device in bounded chunks."""
+    with torch.no_grad():
+        dev = t.device
+        h1 = torch.zeros((), dtype=torch.int64, device=dev)
+        h2 = torch.zeros((), dtype=torch.int64, device=dev)
+        off = 0
+        idx_mix = _to_i64(idx * _SM_C1)
+        idx_mix_t = torch.tensor(idx_mix, dtype=torch.int64, device=dev)
+        for chunk in _iter_bounded_chunks(t):
+            if chunk.is_complex():
+                chunk = torch.view_as_real(chunk).reshape(-1)
+            es = chunk.element_size()
+            if es == 1:
+                vals = chunk.view(torch.uint8).to(torch.int64)
+            elif es == 2:
+                vals = torch.bitwise_and(chunk.view(torch.int16).to(torch.int64), 0xFFFF)
+            elif es == 4:
+                vals = torch.bitwise_and(chunk.view(torch.int32).to(torch.int64), 0xFFFFFFFF)
+            else:
+                vals = chunk.view(torch.int64)
+            m = int(vals.numel())
+            pos = torch.arange(off + 1, off + m + 1, device=dev, dtype=torch.int64)
+            mix1 = torch.bitwise_xor(vals, pos * _SM_C1 + idx_mix_t) * _SM_C2
+            mix1 = torch.bitwise_xor(mix1, torch.bitwise_right_shift(mix1, 30))
+            h1 = h1 + mix1.sum(dtype=torch.int64)
+            mix2 = torch.bitwise_xor((vals + pos) * _SM_C3, pos * _SM_C1 - idx_mix_t)
+            h2 = h2 + mix2.sum(dtype=torch.int64)
+            off += m
+        return h1, h2
 
 
 def _safe_version(t: Any) -> int:
@@ -157,19 +209,29 @@ class DenseStepCache:
         else:
             blocks_to_check = blocks_all[1:]
         tail_versions: list[tuple[int, int, int, int, int, int]] = []
-        inf_acc: dict[str, torch.Tensor] = {}
+        cpu_hasher: Any = None
+        inf_acc: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
         inf_idx = 0
 
         def _record_tensor_obj(t_obj: Any) -> None:
-            nonlocal inf_idx
+            nonlocal inf_idx, cpu_hasher
             if not isinstance(t_obj, torch.Tensor):
                 return
             is_inf = getattr(t_obj, "is_inference", None)
             if callable(is_inf) and is_inf():
                 inf_idx += 1
-                contrib = _inference_full_checksum(t_obj) * float(inf_idx)
-                dk = str(t_obj.device)
-                inf_acc[dk] = contrib if dk not in inf_acc else (inf_acc[dk] + contrib)
+                if t_obj.device.type == "cpu":
+                    if cpu_hasher is None:
+                        cpu_hasher = hashlib.blake2b(digest_size=16)
+                    _update_cpu_tensor_blake2b(cpu_hasher, inf_idx, t_obj)
+                else:
+                    h1, h2 = _inference_device_bit_fingerprint(t_obj, inf_idx)
+                    dk = str(t_obj.device)
+                    if dk not in inf_acc:
+                        inf_acc[dk] = (h1, h2)
+                    else:
+                        prev1, prev2 = inf_acc[dk]
+                        inf_acc[dk] = (prev1 + h1, prev2 + h2)
 
         for blk in blocks_to_check:
             params_fn = getattr(blk, "parameters", None)
@@ -206,7 +268,13 @@ class DenseStepCache:
                     )
                     _record_tensor_obj(q if isinstance(q, torch.Tensor) else b)
                     _record_tensor_obj(s)
-        inf_sig = tuple((dk, float(inf_acc[dk].item())) for dk in sorted(inf_acc.keys())) if inf_acc else ()
+        inf_sig_parts: list[Any] = []
+        if cpu_hasher is not None:
+            inf_sig_parts.append(("cpu", cpu_hasher.digest()))
+        for dk in sorted(inf_acc.keys()):
+            h1, h2 = inf_acc[dk]
+            inf_sig_parts.append((dk, int(h1.item()), int(h2.item())))
+        inf_sig = tuple(inf_sig_parts)
         return (
             int(getattr(dm_self, "_orbit_weight_epoch", 0)),
             getattr(m_obj, "current_weight_patches_uuid", None) if m_obj is not None else None,

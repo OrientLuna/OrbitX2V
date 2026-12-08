@@ -127,7 +127,20 @@ class StageRPCServer:
                 if content_len <= 0:
                     self._send_json(400, {"ok": False, "error": "empty_or_negative_content_length"})
                     return
-                if content_len > parent.max_payload_bytes or content_len > parent.max_buffered_bytes:
+                if content_len > parent.max_payload_bytes:
+                    self._send_json(
+                        413,
+                        {
+                            "ok": False,
+                            "error": "payload_too_large",
+                            "content_length": content_len,
+                            "max_payload_bytes": parent.max_payload_bytes,
+                            "max_buffered_bytes": parent.max_buffered_bytes,
+                        },
+                    )
+                    return
+                min_needed = content_len * 2 if content_len > 8192 else content_len
+                if min_needed > parent.max_buffered_bytes:
                     self._send_json(
                         413,
                         {
@@ -142,6 +155,7 @@ class StageRPCServer:
 
                 reserved = 0
                 chunks: list[bytes] = []
+                read_fn = getattr(self.rfile, "read1", self.rfile.read)
                 try:
                     remaining = content_len
                     read_deadline = time.monotonic() + parent.request_timeout_s
@@ -152,21 +166,29 @@ class StageRPCServer:
                                 self._send_json(408, {"ok": False, "error": "request_timeout"})
                                 return
                             self.connection.settimeout(max(0.01, rem_t))
+                            step = min(65536, remaining)
+                            if not parent._try_reserve_buffer(step):
+                                self._send_json(503, {"ok": False, "error": "server_busy"})
+                                return
+                            reserved += step
                             try:
-                                chunk = self.rfile.read(min(65536, remaining))
+                                chunk = read_fn(step)
                             except (TimeoutError, socket.timeout):
                                 self._send_json(408, {"ok": False, "error": "request_timeout"})
                                 return
                             except OSError:
                                 self.close_connection = True
                                 return
+                            unused = step - len(chunk)
+                            if unused > 0:
+                                parent._release_buffer(unused)
+                                reserved -= unused
+                            if time.monotonic() > read_deadline:
+                                self._send_json(408, {"ok": False, "error": "request_timeout"})
+                                return
                             if not chunk:
                                 self._send_json(400, {"ok": False, "error": "truncated_request_body"})
                                 return
-                            if not parent._try_reserve_buffer(len(chunk)):
-                                self._send_json(503, {"ok": False, "error": "server_busy"})
-                                return
-                            reserved += len(chunk)
                             chunks.append(chunk)
                             remaining -= len(chunk)
                     finally:
@@ -174,8 +196,17 @@ class StageRPCServer:
                             self.connection.settimeout(parent.request_timeout_s)
                         except OSError:
                             pass
-                    req_bytes = b"".join(chunks)
-                    chunks.clear()
+                    if len(chunks) == 1:
+                        req_bytes = chunks.pop()
+                    else:
+                        if not parent._try_reserve_buffer(content_len):
+                            self._send_json(503, {"ok": False, "error": "server_busy"})
+                            return
+                        try:
+                            req_bytes = b"".join(chunks)
+                            chunks.clear()
+                        finally:
+                            parent._release_buffer(content_len)
                     try:
                         tensors, meta = unpack_tensor_bundle(req_bytes)
                     except ValueError as exc:
@@ -217,7 +248,9 @@ class StageRPCServer:
     def max_buffered_bytes(self) -> int:
         if self._max_buffered_bytes_override is not None:
             return self._max_buffered_bytes_override
-        return max(1, int(self.max_payload_bytes) * max(1, int(self.max_inflight)))
+        max_p = max(1, int(self.max_payload_bytes))
+        floor = 2 * max_p if max_p > 8192 else max_p
+        return max(1, max(max_p * max(1, int(self.max_inflight)), floor))
 
     def _try_reserve_buffer(self, nbytes: int) -> bool:
         if nbytes <= 0:

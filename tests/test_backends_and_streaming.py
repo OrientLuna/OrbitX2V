@@ -836,7 +836,7 @@ def test_round4_fusion_kernels_bidirectional_uninstall_and_rpc_limits(monkeypatc
         unpack_tensor_bundle(bad_blob)
 
     srv_src = inspect.getsource(StageRPCServer.__init__)
-    assert srv_src.index("self.rfile.read(") < srv_src.index("with parent._inflight_sem:")
+    assert srv_src.index("read1") < srv_src.index("read_fn(step)") < srv_src.index("with parent._inflight_sem:")
 
     def _raise_val(_t, _m):
         raise ValueError("handler_validation_error")
@@ -1505,7 +1505,7 @@ def test_stage_rpc_buffered_bytes_cap_and_lingbot_runtime_eviction(tmp_path: Pat
     from orbit_x2v.parallel.disaggregated_rpc import StageRPCClient, StageRPCServer, pack_tensor_bundle
 
     payload = pack_tensor_bundle({"x": torch.arange(2048, dtype=torch.float32)}, {"step": "1"})
-    cap = len(payload) + len(payload) // 2
+    cap = len(payload) * 2 + 256
     entered = threading.Event()
     release = threading.Event()
 
@@ -1566,6 +1566,215 @@ def test_stage_rpc_buffered_bytes_cap_and_lingbot_runtime_eviction(tmp_path: Pat
                 sys.modules.pop(mod_name, None)
         sys.path[:] = prev_path
         lingbot_mod._ACTIVE_LINGBOT_RUNTIME_ROOT = prev_root
+
+
+def test_round18_lingbot_nonstreaming_rpc_trickle_and_bit_fingerprint(monkeypatch, tmp_path: Path) -> None:
+    """Round-18 P0/P1 regressions: non-streaming LingBot load, RPC trickle/multi-chunk cap, and 1-ULP bit fingerprint."""
+    import socket
+    import threading
+    import time
+    import types
+    import urllib.error
+    import pytest as _pytest
+
+    import orbit_x2v.adapters.lingbot as lingbot_mod
+    from orbit_x2v.adapters.lingbot import LingBotMoEAdapter
+    from orbit_x2v.dense.step_cache import DenseStepCache, _inference_device_bit_fingerprint
+    from orbit_x2v.parallel.disaggregated_rpc import StageRPCClient, StageRPCServer, pack_tensor_bundle
+
+    # 1. P0: LingBotMoEAdapter.from_pretrained(..., low_ram_streaming=False) passes str(root_path) cleanly
+    lb_dir = tmp_path / "lingbot_nonstream"
+    lb_dir.mkdir(parents=True)
+    (lb_dir / "lingbot_sdnq_runtime.py").write_text(
+        "CALLS = []\n"
+        "def load_transformer(root, **kwargs):\n"
+        "    CALLS.append((root, kwargs))\n"
+        "    return {'stub_transformer': root}\n",
+        encoding="utf-8",
+    )
+    prev_path = list(sys.path)
+    prev_root = lingbot_mod._ACTIVE_LINGBOT_RUNTIME_ROOT
+    sentinel = object()
+    monkeypatch.setattr(LingBotMoEAdapter, "from_transformer", classmethod(lambda cls, tr, **_kw: (sentinel, tr)))
+    try:
+        res_adapter, res_tr = LingBotMoEAdapter.from_pretrained(lb_dir, low_ram_streaming=False)
+        assert res_adapter is sentinel
+        assert res_tr == {"stub_transformer": str(lb_dir.resolve())}
+    finally:
+        sys.modules.pop("lingbot_sdnq_runtime", None)
+        sys.path[:] = prev_path
+        lingbot_mod._ACTIVE_LINGBOT_RUNTIME_ROOT = prev_root
+
+    # 2. P1: Trickle upload bypassing per-recv timeout fails 408 on total read_deadline and never runs handler;
+    #    multi-chunk (>64 KiB) upload respects max_buffered_bytes across concurrent requests.
+    called_counts = [0]
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _handler(tensors, _meta):
+        called_counts[0] += 1
+        entered.set()
+        release.wait(timeout=3.0)
+        return {"y": tensors["x"][:1]}, {"ok": "1"}
+
+    big_tensor = {"x": torch.arange(65536, dtype=torch.float32)}  # ~256 KiB > 64 KiB
+    big_payload = pack_tensor_bundle(big_tensor, {"k": "big"})
+    assert len(big_payload) > 65536 * 2
+    cap = len(big_payload) * 2 + 1024
+
+    srv = StageRPCServer(
+        {"echo": _handler},
+        max_inflight=2,
+        request_timeout_s=0.22,
+        max_payload_bytes=cap,
+        max_buffered_bytes=cap,
+    )
+    try:
+        trickle = socket.create_connection((srv.host, srv.port), timeout=2.0)
+        trickle.sendall(
+            b"POST /stage/echo HTTP/1.1\r\n"
+            b"Host: localhost\r\n"
+            b"Content-Length: 10\r\n"
+            b"Content-Type: application/octet-stream\r\n\r\n"
+        )
+        for _ in range(5):
+            try:
+                trickle.sendall(b"a")
+            except OSError:
+                break
+            time.sleep(0.08)
+        resp = b""
+        while True:
+            try:
+                chunk = trickle.recv(1024)
+            except OSError:
+                break
+            if not chunk:
+                break
+            resp += chunk
+        trickle.close()
+        assert (b"408" in resp) or (resp == b"")
+        assert called_counts[0] == 0
+
+        # Concurrent multi-chunk (>64 KiB) request within cap succeeds while 2nd concurrent exceeds cap -> 503
+        cli = StageRPCClient(srv.base_url, timeout_s=3.0)
+        holder: list[object] = []
+
+        def _bg() -> None:
+            holder.append(cli.call_stage("echo", big_tensor, metadata={"k": "big"}))
+
+        th = threading.Thread(target=_bg, daemon=True)
+        th.start()
+        assert entered.wait(timeout=2.0)
+
+        with _pytest.raises(urllib.error.HTTPError) as exc503:
+            cli.call_stage("echo", big_tensor, metadata={"k": "big"})
+        assert exc503.value.code == 503
+
+        release.set()
+        th.join(timeout=3.0)
+        assert len(holder) == 1
+        deadline = time.perf_counter() + 1.0
+        while srv._buffered_bytes != 0 and time.perf_counter() < deadline:
+            time.sleep(0.01)
+        assert srv._buffered_bytes == 0
+    finally:
+        release.set()
+        srv.close()
+
+    # 3. P1: DenseStepCache raw-bit fingerprint catches 1-ULP edit in 2M-element FP32 tensor + strided FP8/BF16
+    class _PassBlk(torch.nn.Module):
+        def forward(self, h, *_a, **_kw):
+            return h
+
+    class _BigBlk1(torch.nn.Module):
+        def __init__(self, w_2m_p, bf16_p, e4_buf, e5_buf) -> None:
+            super().__init__()
+            self.w_2m = w_2m_p
+            self.bf16_t = bf16_p
+            self.register_buffer("fp8_e4", e4_buf)
+            self.register_buffer("fp8_e5", e5_buf)
+
+        def forward(self, h, *_a, **_kw):
+            return h + self.w_2m[777]
+
+    class _BigDM(torch.nn.Module):
+        def __init__(self, w_2m_p, bf16_p, e4_buf, e5_buf) -> None:
+            super().__init__()
+            self.blocks = torch.nn.ModuleList([_PassBlk(), _BigBlk1(w_2m_p, bf16_p, e4_buf, e5_buf)])
+
+        def rope_freqs(self, pos_ids, _dev):
+            return pos_ids
+
+        def _run_blocks(self, h, t_emb, mod_segments, layout, transformer_options):
+            for blk in self.blocks:
+                h = blk(h, t_emb, mod_segments, None, transformer_options=transformer_options)
+            return h
+
+    with torch.inference_mode():
+        w_2m = torch.nn.Parameter(torch.ones((2097152,), dtype=torch.float32), requires_grad=False)
+        bf16_t = torch.nn.Parameter(torch.ones((128, 64), dtype=torch.bfloat16).t(), requires_grad=False)
+        fp8_e4 = torch.ones((64, 32), dtype=torch.float8_e4m3fn).t()
+        fp8_e5 = torch.ones((64, 32), dtype=torch.float8_e5m2).t()
+
+        # Verify device helper on CPU (and CUDA if present) for 1-ULP + non-contiguous FP8/BF16
+        fp_a1, fp_a2 = _inference_device_bit_fingerprint(w_2m, 1)
+        w_2m[777] = 1.0000001192092896
+        fp_b1, fp_b2 = _inference_device_bit_fingerprint(w_2m, 1)
+        assert (int(fp_a1.item()), int(fp_a2.item())) != (int(fp_b1.item()), int(fp_b2.item()))
+        w_2m[777] = 1.0
+        if torch.cuda.is_available():
+            wc = w_2m.cuda()
+            ca1, ca2 = _inference_device_bit_fingerprint(wc, 1)
+            wc[777] = 1.0000001192092896
+            cb1, cb2 = _inference_device_bit_fingerprint(wc, 1)
+            assert (int(ca1.item()), int(ca2.item())) != (int(cb1.item()), int(cb2.item()))
+            assert _inference_device_bit_fingerprint(fp8_e4.cuda(), 3)[0].dtype == torch.int64
+        assert _inference_device_bit_fingerprint(bf16_t, 2)[0].dtype == torch.int64
+        assert _inference_device_bit_fingerprint(fp8_e4, 3)[0].dtype == torch.int64
+        assert _inference_device_bit_fingerprint(fp8_e5, 4)[0].dtype == torch.int64
+
+        dm_u = _BigDM(w_2m, bf16_t, fp8_e4, fp8_e5)
+        import contextlib
+
+        fake_comfy = types.ModuleType("comfy")
+        fake_ldm = types.ModuleType("comfy.ldm")
+        fake_mm_pkg = types.ModuleType("comfy.ldm.minimax")
+        fake_mm = types.ModuleType("comfy.ldm.minimax.model")
+        fake_mm.rope_rotation_table = lambda rf, dt: rf
+        fake_prefetch = types.ModuleType("comfy.model_prefetch")
+        fake_prefetch.make_prefetch_queue = lambda *_a, **_kw: None
+        fake_prefetch.prefetch_queue_pop = lambda *_a, **_kw: None
+        fake_comfy.ldm = fake_ldm
+        fake_comfy.model_prefetch = fake_prefetch
+        fake_ldm.minimax = fake_mm_pkg
+        fake_mm_pkg.model = fake_mm
+        for m_name, m_obj in (
+            ("comfy", fake_comfy),
+            ("comfy.ldm", fake_ldm),
+            ("comfy.ldm.minimax", fake_mm_pkg),
+            ("comfy.ldm.minimax.model", fake_mm),
+            ("comfy.model_prefetch", fake_prefetch),
+        ):
+            monkeypatch.setitem(sys.modules, m_name, m_obj)
+        mp_u = types.SimpleNamespace(model=types.SimpleNamespace(diffusion_model=dm_u, current_weight_patches_uuid=None))
+        sc_u = DenseStepCache(mp_u, thresh=0.1, warmup_steps=1, tail_steps=0, max_consecutive_skips=4, total_steps=10).install()
+        try:
+            x = torch.zeros((2, 2), dtype=torch.float32)
+            layout = types.SimpleNamespace(position_ids=torch.zeros((1, 1)))
+            sig0 = sc_u._current_weight_sig(dm_u)
+            dm_u._run_blocks(x.clone(), None, None, layout, {})
+            dm_u._run_blocks(x.clone(), None, None, layout, {})
+            assert sc_u.stats.steps_cached == 1
+
+            w_2m[777] = 1.0000001192092896
+            sig1 = sc_u._current_weight_sig(dm_u)
+            assert sig1 != sig0
+            y2 = dm_u._run_blocks(x.clone(), None, None, layout, {})
+            assert float(y2.flatten()[0].item()) == _pytest.approx(1.0000001192092896)
+            assert sc_u.stats.steps_cached == 1
+        finally:
+            sc_u.uninstall()
 
 
 if __name__ == "__main__":
