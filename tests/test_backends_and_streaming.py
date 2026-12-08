@@ -1502,6 +1502,7 @@ def test_stage_rpc_buffered_bytes_cap_and_lingbot_runtime_eviction(tmp_path: Pat
     import pytest as _pytest
     from orbit_x2v.adapters.lingbot import activate_lingbot_runtime_root
     import orbit_x2v.adapters.lingbot as lingbot_mod
+    import orbit_x2v.parallel.disaggregated_rpc as rpc_mod
     from orbit_x2v.parallel.disaggregated_rpc import StageRPCClient, StageRPCServer, pack_tensor_bundle
 
     payload = pack_tensor_bundle({"x": torch.arange(2048, dtype=torch.float32)}, {"step": "1"})
@@ -1580,6 +1581,7 @@ def test_round18_lingbot_nonstreaming_rpc_trickle_and_bit_fingerprint(monkeypatc
     import orbit_x2v.adapters.lingbot as lingbot_mod
     from orbit_x2v.adapters.lingbot import LingBotMoEAdapter
     from orbit_x2v.dense.step_cache import DenseStepCache, _inference_device_bit_fingerprint
+    import orbit_x2v.parallel.disaggregated_rpc as rpc_mod
     from orbit_x2v.parallel.disaggregated_rpc import StageRPCClient, StageRPCServer, pack_tensor_bundle
 
     # 1. P0: LingBotMoEAdapter.from_pretrained(..., low_ram_streaming=False) passes str(root_path) cleanly
@@ -1625,24 +1627,36 @@ def test_round18_lingbot_nonstreaming_rpc_trickle_and_bit_fingerprint(monkeypatc
     srv = StageRPCServer(
         {"echo": _handler},
         max_inflight=2,
-        request_timeout_s=0.22,
+        request_timeout_s=0.18,
         max_payload_bytes=cap,
         max_buffered_bytes=cap,
     )
+    unpack_calls = [0]
+    orig_unpack = rpc_mod.unpack_tensor_bundle
+
+    def _spy_unpack(blob: bytes):
+        unpack_calls[0] += 1
+        return orig_unpack(blob)
+
+    monkeypatch.setattr(rpc_mod, "unpack_tensor_bundle", _spy_unpack)
     try:
+        tiny_payload = pack_tensor_bundle({"x": torch.tensor([1.0], dtype=torch.float32)}, {"t": "1"})
+        parts = [tiny_payload[i : i + max(1, len(tiny_payload) // 8)] for i in range(0, len(tiny_payload), max(1, len(tiny_payload) // 8))]
         trickle = socket.create_connection((srv.host, srv.port), timeout=2.0)
         trickle.sendall(
-            b"POST /stage/echo HTTP/1.1\r\n"
-            b"Host: localhost\r\n"
-            b"Content-Length: 10\r\n"
-            b"Content-Type: application/octet-stream\r\n\r\n"
+            (
+                f"POST /stage/echo HTTP/1.1\r\n"
+                f"Host: localhost\r\n"
+                f"Content-Length: {len(tiny_payload)}\r\n"
+                f"Content-Type: application/octet-stream\r\n\r\n"
+            ).encode("ascii")
         )
-        for _ in range(5):
+        for part in parts:
             try:
-                trickle.sendall(b"a")
+                trickle.sendall(part)
             except OSError:
                 break
-            time.sleep(0.08)
+            time.sleep(0.045)
         resp = b""
         while True:
             try:
@@ -1653,7 +1667,8 @@ def test_round18_lingbot_nonstreaming_rpc_trickle_and_bit_fingerprint(monkeypatc
                 break
             resp += chunk
         trickle.close()
-        assert (b"408" in resp) or (resp == b"")
+        assert b"408" in resp
+        assert unpack_calls[0] == 0
         assert called_counts[0] == 0
 
         # Concurrent multi-chunk (>64 KiB) request within cap succeeds while 2nd concurrent exceeds cap -> 503
@@ -1773,6 +1788,25 @@ def test_round18_lingbot_nonstreaming_rpc_trickle_and_bit_fingerprint(monkeypatc
             y2 = dm_u._run_blocks(x.clone(), None, None, layout, {})
             assert float(y2.flatten()[0].item()) == _pytest.approx(1.0000001192092896)
             assert sc_u.stats.steps_cached == 1
+
+            # Singleton / strided-tail inference buffers (e.g. 65537 = 65536 + stride-2 tail, or 1-elem bf16)
+            strided_tail = torch.ones(131074)[::2]
+            bf16_single = torch.ones(4, dtype=torch.bfloat16)[::2][:1]
+            dm_u.blocks[1].register_buffer("strided_tail", strided_tail)
+            dm_u.blocks[1].register_buffer("bf16_single", bf16_single)
+            sig_s0 = sc_u._current_weight_sig(dm_u)
+            strided_tail[-1] = 2.0
+            sig_s1 = sc_u._current_weight_sig(dm_u)
+            assert sig_s1 != sig_s0
+            d_s0 = _inference_device_bit_fingerprint(strided_tail, 5)
+            strided_tail[-1] = 3.0
+            d_s1 = _inference_device_bit_fingerprint(strided_tail, 5)
+            assert (int(d_s0[0].item()), int(d_s0[1].item())) != (int(d_s1[0].item()), int(d_s1[1].item()))
+            _inference_device_bit_fingerprint(bf16_single, 6)
+            if torch.cuda.is_available():
+                st_cuda = strided_tail.clone().cuda()
+                assert _inference_device_bit_fingerprint(st_cuda, 5)[0].dtype == torch.int64
+                assert _inference_device_bit_fingerprint(bf16_single.clone().cuda(), 6)[0].dtype == torch.int64
         finally:
             sc_u.uninstall()
 

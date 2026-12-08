@@ -19,18 +19,25 @@ _SM_C2 = -4658895280553007687
 _SM_C3 = -7723592293110705685
 
 
+def _normalize_1d_unit_stride(c: torch.Tensor) -> torch.Tensor:
+    c = c.contiguous().reshape(-1)
+    if c.numel() > 0 and c.stride(-1) != 1:
+        c = c.clone(memory_format=torch.contiguous_format).reshape(-1)
+    return c
+
+
 def _iter_bounded_chunks(t: torch.Tensor, max_elems: int = 65536):
-    """Yield 1-D contiguous tensor slices of at most `max_elems` without copying whole non-contiguous tensors."""
+    """Yield 1-D unit-stride tensor slices of at most `max_elems` without copying whole non-contiguous tensors."""
     n = int(t.numel())
     if n == 0:
         return
-    if t.is_contiguous():
+    if t.is_contiguous() and (t.ndim == 0 or t.stride(-1) == 1):
         flat = t.view(-1)
         for off in range(0, n, max_elems):
             yield flat[off : off + max_elems]
         return
     if n <= max_elems:
-        yield t.contiguous().reshape(-1)
+        yield _normalize_1d_unit_stride(t)
         return
     for d, sz in enumerate(t.shape):
         if sz > 1:
@@ -38,7 +45,7 @@ def _iter_bounded_chunks(t: torch.Tensor, max_elems: int = 65536):
             if sub <= max_elems:
                 step = max(1, max_elems // sub)
                 for i in range(0, sz, step):
-                    yield t.narrow(d, i, min(step, sz - i)).contiguous().reshape(-1)
+                    yield _normalize_1d_unit_stride(t.narrow(d, i, min(step, sz - i)))
             else:
                 for i in range(sz):
                     yield from _iter_bounded_chunks(t.select(d, i), max_elems)

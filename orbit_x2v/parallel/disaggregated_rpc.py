@@ -189,9 +189,11 @@ class StageRPCServer:
                             if not chunk:
                                 self._send_json(400, {"ok": False, "error": "truncated_request_body"})
                                 return
-                            chunks.append(chunk)
                             remaining -= len(chunk)
+                            chunks.append(chunk)
+                            chunk = b""
                     finally:
+                        chunk = b""
                         try:
                             self.connection.settimeout(parent.request_timeout_s)
                         except OSError:
@@ -205,6 +207,7 @@ class StageRPCServer:
                         try:
                             req_bytes = b"".join(chunks)
                             chunks.clear()
+                            chunk = b""
                         finally:
                             parent._release_buffer(content_len)
                     try:
