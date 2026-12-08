@@ -302,7 +302,11 @@ class MiniMaxH3Runner:
         if self._resident_cache:
             self._resident_cache.clear()
         if self._bootstrapped:
-            self._clear_vram(owned_model_ids=self._owned_model_ids if self._owned_model_ids else None, runtime=self.runtime)
+            self._clear_vram(
+                discard_models=True,
+                owned_model_ids=self._owned_model_ids if self._owned_model_ids else None,
+                runtime=self.runtime,
+            )
             self._owned_model_ids.clear()
 
     def __enter__(self) -> "MiniMaxH3Runner":

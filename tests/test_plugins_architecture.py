@@ -862,7 +862,7 @@ def test_round4_mi350_rocm_vendor_gate_and_lingbot_defer_gpu(monkeypatch) -> Non
     fake_cuda_adapter.precision_mode = "fast"
     fake_cuda_adapter.kernel_mode = "fused_w4a16"
     fake_cuda_adapter.hw = HardwareProfile("GPU", 1, 24576.0, 65536.0, 48000.0, compute_capability=(8, 9))
-    fake_cuda_adapter.plan = types.SimpleNamespace(ring_layers=1, dequant_chunk_experts=16)
+    fake_cuda_adapter.plan = types.SimpleNamespace(ring_layers=1, dequant_chunk_experts=16, attn_backend="native")
     fake_cuda_adapter.store = types.SimpleNamespace(
         device=types.SimpleNamespace(type="cuda", index=None), layers=[fake_cuda_layer], tier1_allocated_bytes=0
     )
@@ -876,6 +876,7 @@ def test_round4_mi350_rocm_vendor_gate_and_lingbot_defer_gpu(monkeypatch) -> Non
     assert seen_probe_idx == [1]
     assert fake_cuda_adapter.hw.attn_fp8_speedup == 1.25
     assert fake_cuda_adapter.resolved_attn_backend == "sage_fp8"
+    assert fake_cuda_adapter.plan.attn_backend == "sage_fp8"
     assert isinstance(fake_cuda_adapter.resolved_attn_backend, str)
     assert fake_cuda_adapter._deferred_probe_attn is False
 
@@ -900,3 +901,227 @@ def test_round4_mi350_rocm_vendor_gate_and_lingbot_defer_gpu(monkeypatch) -> Non
     monkeypatch.setitem(sys.modules, "comfy.model_management", fake_mm)
     MiniMaxH3Runner._clear_vram(discard_models=False, runtime=CpuDeviceRuntime())
     assert mm_calls == []
+
+
+def test_round5_uma_external_pressure_runner_close_and_stage_isolated_cli(monkeypatch, tmp_path: Path) -> None:
+    from orbit_x2v.cli import _cmd_run
+    from orbit_x2v.dense.runner import MiniMaxH3Runner
+    from orbit_x2v.scheduler import StageIsolatedPipeline
+
+    # 1. UMA recommender accounts for external RAM usage via effective_available_gib even without cgroup cap
+    hw_uma_pressure = _make_hw(
+        [_make_dev(0, vram_gib=121.63, arch=(12, 1), sm_count=48, is_uma=True)],
+        ram_total_gib=121.63,
+        ram_avail_gib=50.22,
+        cgroup_avail_gib=None,
+    )
+    rec_lingbot = recommend_best_plan(hw_uma_pressure, get_builtin_workload_spec("lingbot_moe_30b"))
+    assert rec_lingbot.feasible is False
+    assert rec_lingbot.oom_risk == "infeasible"
+    assert any("50.2" in w for w in rec_lingbot.warnings)
+
+    rec_magi2 = recommend_best_plan(hw_uma_pressure, get_builtin_workload_spec("magi2_moe_114b"))
+    assert rec_magi2.feasible is False
+    assert rec_magi2.oom_risk == "infeasible"
+
+    rec_h3 = recommend_best_plan(hw_uma_pressure, get_builtin_workload_spec("minimax_h3_svdq_576p"))
+    assert rec_h3.feasible is True
+    assert rec_h3.paradigm == "uma_resident"
+
+    # 2. MiniMaxH3Runner.close() discards runner-owned models without calling unload_all_models()
+    unload_calls: list[str] = []
+    detached_calls: list[bool] = []
+
+    class _OwnedMP:
+        def is_dynamic(self) -> bool:
+            return False
+
+        def cleanup(self) -> None:
+            pass
+
+        def detach(self, unpatch_all: bool = True) -> None:
+            detached_calls.append(bool(unpatch_all))
+
+    owned_mp = _OwnedMP()
+    fake_mm = types.ModuleType("comfy.model_management")
+    fake_mm.current_loaded_models = [
+        types.SimpleNamespace(model=owned_mp, model_finalizer=None, _patcher_finalizer=None)
+    ]
+    fake_mm.unload_all_models = lambda: unload_calls.append("unload_all_models")
+    fake_mm.soft_empty_cache = lambda: None
+    fake_comfy = types.ModuleType("comfy")
+    fake_comfy.model_management = fake_mm
+    monkeypatch.setitem(sys.modules, "comfy", fake_comfy)
+    monkeypatch.setitem(sys.modules, "comfy.model_management", fake_mm)
+
+    r = object.__new__(MiniMaxH3Runner)
+    r._resident_cache = {}
+    r._bootstrapped = True
+    r._owned_model_ids = {id(owned_mp)}
+    r.runtime = types.SimpleNamespace(backend_name="cuda", empty_cache=lambda: None)
+    r.close()
+    assert unload_calls == []
+    assert detached_calls == [False]
+    assert fake_mm.current_loaded_models == []
+    assert r._owned_model_ids == set()
+
+    # 3. StageIsolatedPipeline.encode_prompts(free_text_encoder=True) skips .to("cpu") copy before dropping
+    te_moves: list[str] = []
+
+    class _FakeTE:
+        def to(self, dev):
+            te_moves.append(str(dev))
+            return self
+
+    class _FakePipeForEnc:
+        def __init__(self):
+            self.text_encoder = _FakeTE()
+            self.default_negative_prompt = "neg"
+
+        def encode_prompt(self, text: str, device=None):
+            return torch.ones((1, 2, 4)), torch.ones((1, 2), dtype=torch.long)
+
+    enc_pipe = _FakePipeForEnc()
+    stage_p = StageIsolatedPipeline(enc_pipe, device="cpu")
+    monkeypatch.setattr("orbit_x2v.scheduler._release_cuda_cache", lambda: None)
+    stage_p.encode_prompts("pos", "neg", keep_text_encoder_on_cpu=False, free_text_encoder=True)
+    assert te_moves == ["cpu"]  # only self.device == "cpu" forward placement; never an extra offload after encode
+    assert enc_pipe.text_encoder is None
+
+    # 4. _cmd_run isolates Stage-1 (no VAE) -> free text_encoder -> Stage-2 (defer_gpu_alloc=False + close) -> Stage-3 VAE
+    events: list[tuple] = []
+    model_root = tmp_path / "lingbot_mock"
+    (model_root / "text_encoder").mkdir(parents=True)
+    (model_root / "text_encoder" / "model.safetensors").write_bytes(b"0" * 16)
+
+    fake_lingbot_runtime = types.ModuleType("lingbot_sdnq_runtime")
+
+    class _NullCtx:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    fake_lingbot_runtime._patch_qwen_loader = lambda: _NullCtx()
+    monkeypatch.setitem(sys.modules, "lingbot_sdnq_runtime", fake_lingbot_runtime)
+
+    fake_lb_pkg = types.ModuleType("lingbot_video")
+    fake_lb_pipe_mod = types.ModuleType("lingbot_video.pipeline_lingbot_video")
+    fake_lb_pipe_mod.DEFAULT_NEGATIVE_PROMPT = "bad"
+
+    class _FakeLingBotPipe:
+        scheduler = object()
+        vae = None
+
+        @classmethod
+        def from_pretrained(cls, *_a, **kw):
+            events.append(("pipe_from_pretrained", kw.get("transformer"), kw.get("vae")))
+            return cls()
+
+    fake_lb_pipe_mod.LingBotVideoPipeline = _FakeLingBotPipe
+    monkeypatch.setitem(sys.modules, "lingbot_video", fake_lb_pkg)
+    monkeypatch.setitem(sys.modules, "lingbot_video.pipeline_lingbot_video", fake_lb_pipe_mod)
+
+    class _FakeVAE:
+        @classmethod
+        def from_pretrained(cls, *_a, **kw):
+            events.append(("vae_from_pretrained", kw.get("subfolder")))
+            return cls()
+
+    fake_diffusers = types.ModuleType("diffusers")
+    fake_diffusers.AutoencoderKLWan = _FakeVAE
+    fake_diffusers_utils = types.ModuleType("diffusers.utils")
+    fake_diffusers_utils.export_to_video = lambda frames, path, fps=24: events.append(("export_to_video", path, len(frames)))
+    monkeypatch.setitem(sys.modules, "diffusers", fake_diffusers)
+    monkeypatch.setitem(sys.modules, "diffusers.utils", fake_diffusers_utils)
+
+    class _MockStagePipe:
+        def __init__(self, pipe, **_kw):
+            self.pipe = pipe
+
+        def encode_prompts(self, *_a, **kw):
+            events.append(("encode_prompts", bool(kw.get("keep_text_encoder_on_cpu")), bool(kw.get("free_text_encoder"))))
+            t = torch.zeros((1, 2, 4))
+            m = torch.ones((1, 2), dtype=torch.long)
+            return t, m, t, m
+
+        def decode_latents(self, latents, **kw):
+            events.append(("decode_latents", self.pipe.vae is not None, bool(kw.get("offload_vae_after"))))
+            assert self.pipe.vae is not None
+            return torch.zeros((1, 5, 8, 8, 3), dtype=torch.uint8).numpy()
+
+    class _MockAdapter:
+        hw = types.SimpleNamespace(to_dict=lambda: {"gpu_name": "mock"})
+        plan = types.SimpleNamespace(to_dict=lambda: {"attn_backend": "flash"})
+        engine = types.SimpleNamespace(stats={"h2d_ms": 0.0})
+        step_cache = types.SimpleNamespace(stats={"steps_cached": 0})
+
+        @classmethod
+        def from_pretrained(cls, *_a, **kw):
+            events.append(("adapter_from_pretrained", bool(kw.get("defer_gpu_alloc"))))
+            return cls()
+
+        def close(self) -> None:
+            events.append(("adapter_close",))
+
+    class _MockMoERunner:
+        def __init__(self, _sched):
+            pass
+
+        def run(self, **kw):
+            events.append(("moe_run",))
+            return kw["latents"], {"moe_steps": kw["num_inference_steps"]}
+
+    monkeypatch.setattr("orbit_x2v.scheduler.StageIsolatedPipeline", _MockStagePipe)
+    monkeypatch.setattr("orbit_x2v.scheduler.MoEDenoiseRunner", _MockMoERunner)
+    monkeypatch.setattr("orbit_x2v.adapters.lingbot.LingBotMoEAdapter", _MockAdapter)
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda *_a: None)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *_a: None)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda *_a: 0)
+    monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda *_a: 0)
+    real_generator = torch.Generator
+    real_randn = torch.randn
+    monkeypatch.setattr(torch, "Generator", lambda device="cpu": real_generator(device="cpu"))
+    monkeypatch.setattr(
+        torch,
+        "randn",
+        lambda shape, **kw: real_randn(shape, **{**kw, "device": "cpu" if str(kw.get("device")) == "cuda" else kw.get("device")}),
+    )
+
+    run_args = types.SimpleNamespace(
+        preset=None,
+        model_root=str(model_root),
+        prompt="test prompt",
+        prompt_file=None,
+        vram_budget_gb=16.0,
+        width=64,
+        height=64,
+        num_frames=5,
+        steps=2,
+        guidance_scale=3.0,
+        shift=3.0,
+        seed=42,
+        step_cache_thresh=0.0,
+        moe_top_k=0,
+        no_pin_layer0=False,
+        no_vae_tiling=False,
+        kernel_mode="fused_w4a16",
+        precision_mode="fast",
+        attn_backend="auto",
+        no_fuse_adaln=False,
+        no_fuse_qk_rope=False,
+        batch_cfg=False,
+        output=str(tmp_path / "out.mp4"),
+    )
+    _cmd_run(run_args)
+    assert events == [
+        ("pipe_from_pretrained", None, None),
+        ("encode_prompts", False, True),
+        ("adapter_from_pretrained", False),
+        ("moe_run",),
+        ("adapter_close",),
+        ("vae_from_pretrained", "vae"),
+        ("decode_latents", True, True),
+        ("export_to_video", str(tmp_path / "out.mp4"), 5),
+    ]

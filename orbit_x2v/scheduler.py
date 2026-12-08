@@ -57,7 +57,8 @@ class StageIsolatedPipeline:
         self.pipe.text_encoder.to(self.device)
         prompt_embeds, prompt_mask = self.pipe.encode_prompt(prompt, device=self.device)
         neg_embeds, neg_mask = self.pipe.encode_prompt(negative_prompt, device=self.device)
-        torch.cuda.synchronize(self.device)
+        if self.device.type == "cuda" and torch.cuda.is_available():
+            torch.cuda.synchronize(self.device)
 
         prompt_embeds = prompt_embeds.detach().cpu()
         prompt_mask = prompt_mask.detach().cpu()
@@ -65,12 +66,14 @@ class StageIsolatedPipeline:
         neg_mask = neg_mask.detach().cpu()
 
         if free_text_encoder:
-            self.pipe.text_encoder.to("cpu")
-            del self.pipe.text_encoder
             self.pipe.text_encoder = None
         elif keep_text_encoder_on_cpu:
             self.pipe.text_encoder.to("cpu")
         _release_cuda_cache()
+        if free_text_encoder:
+            from .pinned_memory import malloc_trim
+
+            malloc_trim(0)
         return prompt_embeds, prompt_mask, neg_embeds, neg_mask
 
     @torch.no_grad()
@@ -88,7 +91,8 @@ class StageIsolatedPipeline:
             vae.enable_slicing()
         vae.to(self.device)
         frames = self.pipe._decode_latents(latents.to(self.device))
-        torch.cuda.synchronize(self.device)
+        if self.device.type == "cuda" and torch.cuda.is_available():
+            torch.cuda.synchronize(self.device)
         if offload_vae_after:
             vae.to("cpu")
             _release_cuda_cache()

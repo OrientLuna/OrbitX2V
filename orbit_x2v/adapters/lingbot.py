@@ -727,6 +727,7 @@ class LingBotMoEAdapter:
                     self.resolved_attn_backend = _resolve_attn_backend(
                         self.hw, precision_mode=self.precision_mode, attn_backend="auto"
                     )
+                    self.plan.attn_backend = self.resolved_attn_backend
                 self._deferred_probe_attn = False
             self.store.tier1_allocated_bytes = total_gpu_bytes
             self.engine = LayerStreamingEngine(

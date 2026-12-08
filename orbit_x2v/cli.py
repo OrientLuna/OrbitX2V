@@ -638,6 +638,8 @@ def _cmd_run(args: argparse.Namespace) -> None:
             "MAGI-2-114B presets use `orbit-x2v magi2-plan` or the Python `orbit_x2v.adapters.Magi2MoEAdapter` API, not `orbit-x2v run`."
         )
 
+    import gc
+
     import numpy as np
     import torch
 
@@ -650,10 +652,13 @@ def _cmd_run(args: argparse.Namespace) -> None:
         sys.path.insert(0, str(model_root))
 
     import lingbot_sdnq_runtime
+    from diffusers import AutoencoderKLWan
     from diffusers.utils import export_to_video
     from lingbot_video.pipeline_lingbot_video import DEFAULT_NEGATIVE_PROMPT, LingBotVideoPipeline
 
     from .adapters.lingbot import LingBotMoEAdapter
+    from .dense.loader import _should_drop_page_cache
+    from .pinned_memory import fadvise_dontneed, malloc_trim
     from .scheduler import MoEDenoiseRunner, StageIsolatedPipeline
 
     prompt = args.prompt
@@ -695,8 +700,9 @@ def _cmd_run(args: argparse.Namespace) -> None:
         pipe = LingBotVideoPipeline.from_pretrained(
             str(model_root),
             transformer=None,
+            vae=None,
             trust_remote_code=True,
-            torch_dtype={"default": torch.bfloat16, "text_encoder": torch.bfloat16, "vae": torch.float32},
+            torch_dtype={"default": torch.bfloat16, "text_encoder": torch.bfloat16},
         )
     stage_pipe = StageIsolatedPipeline(
         pipe,
@@ -704,10 +710,27 @@ def _cmd_run(args: argparse.Namespace) -> None:
         enable_vae_tiling=vae_tiling,
         enable_vae_slicing=vae_tiling,
     )
+    pipe_load_s = time.perf_counter() - t0
+
+    # Stage 1: Encode prompts and free text_encoder + OS page cache before loading 18G Transformer
+    t_enc0 = time.perf_counter()
+    p_emb, p_mask, n_emb, n_mask = stage_pipe.encode_prompts(
+        prompt, DEFAULT_NEGATIVE_PROMPT, keep_text_encoder_on_cpu=False, free_text_encoder=True
+    )
+    te_dir = model_root / "text_encoder"
+    if te_dir.is_dir():
+        for sf in sorted(te_dir.glob("*.safetensors")):
+            if _should_drop_page_cache(sf):
+                fadvise_dontneed(sf)
+    gc.collect()
+    malloc_trim(0)
+    enc_s = time.perf_counter() - t_enc0
 
     latent_t = (num_frames - 1) // 4 + 1
     expected_tokens = latent_t * (height // 16) * (width // 16) * (2 if args.batch_cfg else 1) + 256
 
+    # Stage 2: Load Transformer (placing Tier-1 directly on GPU), denoise, then release before Stage-3 VAE
+    t_adp0 = time.perf_counter()
     adapter = LingBotMoEAdapter.from_pretrained(
         model_root,
         vram_budget_gb=vram_gb,
@@ -715,7 +738,7 @@ def _cmd_run(args: argparse.Namespace) -> None:
         ring_layers=int(cfg.get("ring_layers", 2)),
         expected_num_tokens=expected_tokens,
         measure_pcie=True,
-        defer_gpu_alloc=True,
+        defer_gpu_alloc=False,
         step_cache_thresh=step_cache_thresh,
         step_cache_warmup=int(cfg.get("step_cache_warmup", 4)),
         step_cache_tail=int(cfg.get("step_cache_tail", 3)),
@@ -729,31 +752,57 @@ def _cmd_run(args: argparse.Namespace) -> None:
         precision_mode=precision_mode,
         device="cuda",
     )
-    load_s = time.perf_counter() - t0
+    adapter_load_s = time.perf_counter() - t_adp0
 
-    tg0 = time.perf_counter()
-    p_emb, p_mask, n_emb, n_mask = stage_pipe.encode_prompts(prompt, DEFAULT_NEGATIVE_PROMPT, keep_text_encoder_on_cpu=True)
-    gen = torch.Generator(device="cuda").manual_seed(seed)
-    latents = torch.randn((1, 16, latent_t, height // 8, width // 8), generator=gen, device="cuda", dtype=torch.float32)
+    adapter_closed = False
+    try:
+        t_den0 = time.perf_counter()
+        gen = torch.Generator(device="cuda").manual_seed(seed)
+        latents = torch.randn((1, 16, latent_t, height // 8, width // 8), generator=gen, device="cuda", dtype=torch.float32)
 
-    runner = MoEDenoiseRunner(pipe.scheduler)
-    latents, step_counts = runner.run(
-        moe_adapter=adapter,
-        latents=latents,
-        prompt_embeds=p_emb,
-        prompt_mask=p_mask,
-        neg_embeds=n_emb,
-        neg_mask=n_mask,
-        num_inference_steps=steps,
-        guidance_scale=guidance_scale,
-        shift=shift,
-        generator=gen,
-        batch_cfg=args.batch_cfg,
-        device=torch.device("cuda"),
-    )
+        runner = MoEDenoiseRunner(pipe.scheduler)
+        latents, step_counts = runner.run(
+            moe_adapter=adapter,
+            latents=latents,
+            prompt_embeds=p_emb,
+            prompt_mask=p_mask,
+            neg_embeds=n_emb,
+            neg_mask=n_mask,
+            num_inference_steps=steps,
+            guidance_scale=guidance_scale,
+            shift=shift,
+            generator=gen,
+            batch_cfg=args.batch_cfg,
+            device=torch.device("cuda"),
+        )
+        hw_dict = adapter.hw.to_dict()
+        plan_dict = adapter.plan.to_dict()
+        engine_stats = dict(adapter.engine.stats) if adapter.engine is not None else {}
+        step_cache_stats = dict(adapter.step_cache.stats)
+        adapter.close()
+        adapter_closed = True
+        del adapter
+        gc.collect()
+        malloc_trim(0)
+        den_s = time.perf_counter() - t_den0
+    finally:
+        if not adapter_closed:
+            adapter.close()
+
+    # Stage 3: Deferred VAE load -> decode -> release
+    t_vae0 = time.perf_counter()
+    vae = AutoencoderKLWan.from_pretrained(str(model_root), subfolder="vae", torch_dtype=torch.float32)
+    pipe.vae = vae
     frames = stage_pipe.decode_latents(latents, offload_vae_after=True)
     torch.cuda.synchronize()
-    gen_s = time.perf_counter() - tg0
+    pipe.vae = None
+    del vae
+    gc.collect()
+    malloc_trim(0)
+    vae_s = time.perf_counter() - t_vae0
+
+    load_s = pipe_load_s + adapter_load_s
+    gen_s = enc_s + den_s + vae_s
 
     arr = np.asarray(frames)
     if arr.ndim == 5 and arr.shape[0] == 1:
@@ -763,10 +812,10 @@ def _cmd_run(args: argparse.Namespace) -> None:
     export_to_video(list(arr), str(out_path), fps=24)
 
     report = {
-        "hardware": adapter.hw.to_dict(),
-        "tier_plan": adapter.plan.to_dict(),
-        "engine_stats": adapter.engine.stats,
-        "step_cache_stats": adapter.step_cache.stats,
+        "hardware": hw_dict,
+        "tier_plan": plan_dict,
+        "engine_stats": engine_stats,
+        "step_cache_stats": step_cache_stats,
         "step_counts": step_counts,
         "load_seconds": round(load_s, 3),
         "generation_seconds": round(gen_s, 3),
@@ -775,7 +824,6 @@ def _cmd_run(args: argparse.Namespace) -> None:
         "output": str(out_path),
     }
     print(json.dumps(report, indent=2))
-    adapter.close()
 
 
 def _cmd_magi2_plan(args: argparse.Namespace) -> None:
