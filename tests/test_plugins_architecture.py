@@ -1303,8 +1303,8 @@ def test_uma_zero_cgroup_headroom_not_overwritten_by_host_avail(monkeypatch) -> 
     assert policy.offload is True
 
 
-def test_dense_cli_image_and_route_guards(tmp_path: Path) -> None:
-    """Round-2/3/4 CLI guards: unified explicit route precedence, --is-ph3 + video task conflict, P-H3 VAE check, and image suffix allowlist."""
+def test_dense_cli_image_and_route_guards(tmp_path: Path, monkeypatch) -> None:
+    """Round-2/3/4/5 CLI guards: unified explicit route precedence, --is-ph3 + video task conflict, single-source VAE/CLIP precedence, P-H3 VAE/CLIP checks, and image suffix allowlist."""
     from orbit_x2v.cli import _cmd_dense, _cmd_run, _preset_entry_point, _resolve_preset_route
 
     assert _preset_entry_point({"route": "experimental_x"}, "foo") == "unknown (experimental_x)"
@@ -1362,9 +1362,89 @@ def test_dense_cli_image_and_route_guards(tmp_path: Path) -> None:
         with pytest.raises(ValueError, match="unsupported suffix"):
             _cmd_dense(types.SimpleNamespace(**ns))
 
-    # P-H3 image mode must require an explicit P-H3 VAE rather than defaulting to minimax_h3_image_vae
+    # P-H3 image mode must require explicit Qwen3-VL-4B TE and P-H3 VAE
+    with pytest.raises(ValueError, match="Qwen3-VL-4B"):
+        _cmd_dense(types.SimpleNamespace(**dict(base_ns, task="image", is_ph3=True, video_vae="ph3_vae.safetensors", output="out.png")))
     with pytest.raises(ValueError, match="P-H3 image VAE"):
-        _cmd_dense(types.SimpleNamespace(**dict(base_ns, task="image", is_ph3=True, output="out.png")))
+        _cmd_dense(types.SimpleNamespace(**dict(base_ns, task="image", is_ph3=True, clip_name="ph3_te.safetensors", output="out.png")))
+
+    # Verify CLI single-source VAE precedence (--video-vae overrides preset image_vae_path; preset video_vae_name works)
+    recorded_img_calls: list[dict[str, object]] = []
+    from orbit_x2v.dense import runner as runner_mod
+
+    class _RecordingRunner:
+        def __init__(self, **_kw):
+            pass
+
+        def generate_image(self, **kw):
+            recorded_img_calls.append(kw)
+            return {"output_png": kw["output_png"]}
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(runner_mod, "MiniMaxH3Runner", _RecordingRunner)
+    vae_name_preset = tmp_path / "ph3_vae_name.json"
+    vae_name_preset.write_text(
+        json.dumps(
+            {
+                "name": "ph3_img",
+                "route": "dense",
+                "task": "image",
+                "is_ph3": True,
+                "unet_path": "ph3.safetensors",
+                "clip_name": "ph3_te.safetensors",
+                "video_vae_name": "preset_ph3_vae.safetensors",
+                "image_vae_path": "/preset/stale_vae.safetensors",
+            }
+        ),
+        encoding="utf-8",
+    )
+    img_ns = dict(
+        base_ns,
+        preset=str(vae_name_preset),
+        unet=None,
+        task="auto",
+        is_ph3=False,
+        clip_name=None,
+        clip_path=None,
+        video_vae="cli_ph3_vae.safetensors",
+        video_vae_path=None,
+        sampler=None,
+        scheduler=None,
+        width=None,
+        height=None,
+        steps=None,
+        seed=None,
+        mlp_chunk_size=None,
+        vram_budget_gb=None,
+        sage_fp8=False,
+        step_cache_thresh=None,
+        no_pruned_loader=False,
+        output="out.png",
+    )
+    _cmd_dense(types.SimpleNamespace(**img_ns))
+    assert recorded_img_calls[-1]["image_vae_name"] == "cli_ph3_vae.safetensors"
+    assert recorded_img_calls[-1]["image_vae_path"] is None
+
+    vae_name_only = tmp_path / "ph3_vae_name_only.json"
+    vae_name_only.write_text(
+        json.dumps(
+            {
+                "name": "ph3_img",
+                "route": "dense",
+                "task": "image",
+                "is_ph3": True,
+                "unet_path": "ph3.safetensors",
+                "clip_name": "ph3_te.safetensors",
+                "video_vae_name": "preset_ph3_vae.safetensors",
+            }
+        ),
+        encoding="utf-8",
+    )
+    _cmd_dense(types.SimpleNamespace(**dict(img_ns, preset=str(vae_name_only), video_vae=None)))
+    assert recorded_img_calls[-1]["image_vae_name"] == "preset_ph3_vae.safetensors"
+    assert recorded_img_calls[-1]["image_vae_path"] is None
 
 
 def test_dense_runner_non_resident_stage2_cleanup_no_nameerror(tmp_path: Path, monkeypatch) -> None:
@@ -1540,11 +1620,30 @@ def test_dense_runner_non_resident_stage2_cleanup_no_nameerror(tmp_path: Path, m
     assert scheduler_models[-1][1] is False
     assert guider_models[-1][1] is False
 
+    with pytest.raises(ValueError, match="text encoder"):
+        runner.generate_image(
+            unet_path=fake_unet,
+            prompt="missing te",
+            output_png=tmp_path / "err_te.png",
+            image_vae_name="ph3_vae.safetensors",
+            is_ph3=True,
+        )
+    with pytest.raises(ValueError, match="image VAE"):
+        runner.generate_image(
+            unet_path=fake_unet,
+            prompt="missing vae",
+            output_png=tmp_path / "err_vae.png",
+            clip_name="ph3_te.safetensors",
+            is_ph3=True,
+        )
+
     res_ph3 = runner.generate_image(
         unet_path=fake_unet,
         prompt="test ph3 img",
         output_png=tmp_path / "out_ph3.png",
         steps=2,
+        clip_name="ph3_te.safetensors",
+        image_vae_name="ph3_vae.safetensors",
         is_ph3=True,
         keep_gpu_blocks=0,
         step_cache_thresh=0.05,

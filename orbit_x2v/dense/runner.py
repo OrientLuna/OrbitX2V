@@ -938,9 +938,9 @@ class MiniMaxH3Runner:
         sampler_name: str = "euler",
         scheduler_name: str = "simple",
         seed: int = 9202,
-        clip_name: str = "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+        clip_name: str | None = None,
         clip_path: str | Path | None = None,
-        image_vae_name: str = "minimax_h3_image_vae_fp16.safetensors",
+        image_vae_name: str | None = None,
         image_vae_path: str | Path | None = None,
         is_ph3: bool = False,
         pruned_loader: bool = True,
@@ -952,6 +952,17 @@ class MiniMaxH3Runner:
         parallel_workers: int = 8,
     ) -> dict[str, Any]:
         """Stage-isolated or resident MiniMax-H3-Image / P-H3-Image inference producing a PNG image."""
+        if is_ph3:
+            if not clip_path and not clip_name:
+                raise ValueError(
+                    "generate_image(is_ph3=True) requires a P-H3 Qwen3-VL-4B text encoder via clip_path or clip_name."
+                )
+            if not image_vae_path and not image_vae_name:
+                raise ValueError(
+                    "generate_image(is_ph3=True) requires a P-H3 image VAE via image_vae_path or image_vae_name."
+                )
+        eff_clip_name = str(clip_name or ("" if is_ph3 else "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"))
+        eff_image_vae_name = str(image_vae_name or ("" if is_ph3 else "minimax_h3_image_vae_fp16.safetensors"))
         self._bootstrap()
 
         import folder_paths
@@ -982,8 +993,8 @@ class MiniMaxH3Runner:
             self._clear_vram(runtime=self.runtime)
             _apply_comfy_reserve_vram_gb(resolve_stage_reserve_vram_gb(self._total_vram_gb, self.vram_budget_gb, stage=1, stage1_vram_budget_gb=self.stage1_vram_budget_gb, runtime_paradigm=policy.paradigm))
         try:
-            clip = self._get_clip(clip_name, clip_path=clip_path)
-            vae = self._get_std_video_vae(image_vae_name, video_vae_path=image_vae_path)
+            clip = self._get_clip(eff_clip_name, clip_path=clip_path)
+            vae = self._get_std_video_vae(eff_image_vae_name, video_vae_path=image_vae_path)
             if is_ph3:
                 from comfy_extras.nodes_minimax_h3 import PH3ImageConditioning
 
@@ -1085,7 +1096,7 @@ class MiniMaxH3Runner:
 
         # Stage 3: Image VAE decode (no audio) -> PNG
         t3 = time.perf_counter()
-        dec_vae = self._get_std_video_vae(image_vae_name, video_vae_path=image_vae_path)
+        dec_vae = self._get_std_video_vae(eff_image_vae_name, video_vae_path=image_vae_path)
         images = nodes.VAEDecode().decode(dec_vae, out_latent)[0]
         arr_u8 = (torch.clamp(images[0], 0.0, 1.0) * 255.0).round().to(torch.uint8).cpu().numpy()
         out_p = Path(output_png)

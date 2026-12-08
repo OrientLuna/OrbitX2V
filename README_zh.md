@@ -61,9 +61,9 @@ orbit-x2v dense \
   --prompt "Steady medium cinematic shot inside a dimly lit blacksmith forge." \
   --output outputs/fl2va_out.mp4
 
-# H3-Image / P-H3 生图 + 外挂 TE-PK / 匹配图像 VAE 路径（需图像后缀如 .png；P-H3 需传入配套 P-H3 VAE）：
+# H3-Image / P-H3 生图 + 外挂文本编码器 / 匹配图像 VAE 路径（需图像后缀如 .png；P-H3 需配套 Qwen3-VL-4B 文本编码器与 P-H3 VAE）：
 # orbit-x2v dense --unet minimax_h3_image.safetensors --task image --clip-path qwen35_9b_te_pk.safetensors --video-vae-path minimax_h3_image_vae_fp16.safetensors --ref-image ref.png --prompt "..." --output outputs/h3_image.png
-# orbit-x2v dense --unet p_h3_image.safetensors --task image --is-ph3 --clip-path qwen35_9b_te_pk.safetensors --video-vae-path p_h3_image_vae_fp16.safetensors --ref-image ref.png --prompt "..." --output outputs/ph3_image.png
+# orbit-x2v dense --unet p_h3_image.safetensors --task image --is-ph3 --clip-path qwen3vl_4b_ph3_image_te.safetensors --video-vae-path p_h3_image_vae_fp16.safetensors --ref-image ref.png --prompt "..." --output outputs/ph3_image.png
 # FL2VA 替换外挂 H3-VAE-MT（标准编解码路径）与 Regen2K 调度档位（--regen-profile balanced|text_preserve|creative|none）：
 # orbit-x2v dense --preset configs/minimini_h3_fl2va_svdq_16g.json --video-vae-path h3_vae_mt.safetensors --first-frame keyframe.png --prompt "..." --output outputs/fl2va_mt_out.mp4
 # orbit-x2v dense --preset configs/minimini_h3_regen2k_svdq_16g.json --regen-profile balanced --prompt "..." --output outputs/regen2k_out.mp4

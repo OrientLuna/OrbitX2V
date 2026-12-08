@@ -599,8 +599,28 @@ def _cmd_dense(args: argparse.Namespace) -> None:
     }
     raw_regen = getattr(args, "regen_profile", None)
     _IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
-    eff_image_vae_path = getattr(args, "video_vae_path", None) or cfg.get("image_vae_path") or cfg.get("video_vae_path")
-    eff_image_vae_name = resolved_video_vae_name if args.video_vae else cfg.get("image_vae_name")
+    if getattr(args, "video_vae_path", None):
+        eff_image_vae_path, eff_image_vae_name = getattr(args, "video_vae_path"), None
+    elif args.video_vae:
+        eff_image_vae_path, eff_image_vae_name = None, str(args.video_vae)
+    elif cfg.get("image_vae_path") or cfg.get("video_vae_path"):
+        eff_image_vae_path, eff_image_vae_name = (cfg.get("image_vae_path") or cfg.get("video_vae_path")), None
+    elif cfg.get("image_vae_name") or cfg.get("video_vae_name"):
+        eff_image_vae_path, eff_image_vae_name = None, str(cfg.get("image_vae_name") or cfg.get("video_vae_name"))
+    else:
+        eff_image_vae_path, eff_image_vae_name = None, None
+
+    if getattr(args, "clip_path", None):
+        eff_clip_path, eff_clip_name = getattr(args, "clip_path"), None
+    elif getattr(args, "clip_name", None):
+        eff_clip_path, eff_clip_name = None, str(getattr(args, "clip_name"))
+    elif cfg.get("clip_path"):
+        eff_clip_path, eff_clip_name = cfg.get("clip_path"), None
+    elif cfg.get("clip_name"):
+        eff_clip_path, eff_clip_name = None, str(cfg.get("clip_name"))
+    else:
+        eff_clip_path, eff_clip_name = None, None
+
     if eff_task == "image":
         if ref_audios:
             raise ValueError("Image mode (--task image / --is-ph3) does not accept --ref-audio.")
@@ -609,6 +629,10 @@ def _cmd_dense(args: argparse.Namespace) -> None:
         if Path(args.output).suffix.lower() not in _IMAGE_SUFFIXES:
             raise ValueError(
                 f"Image mode writes an image file, got unsupported suffix {Path(args.output).suffix!r} for --output {args.output!r}; pass one of {sorted(_IMAGE_SUFFIXES)} (e.g. output.png)."
+            )
+        if is_ph3_flag and not eff_clip_path and not eff_clip_name:
+            raise ValueError(
+                "P-H3 image mode (--is-ph3) requires the P-H3 Qwen3-VL-4B text encoder via --clip-path or --clip-name (cannot default to qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors)."
             )
         if is_ph3_flag and not eff_image_vae_path and not eff_image_vae_name:
             raise ValueError(
@@ -650,9 +674,9 @@ def _cmd_dense(args: argparse.Namespace) -> None:
                 sampler_name=str(args.sampler or cfg.get("sampler", "euler")),
                 scheduler_name=str(args.scheduler or cfg.get("scheduler", "simple")),
                 seed=int(args.seed if args.seed is not None else cfg.get("seed", 9202)),
-                clip_name=str(args.clip_name or cfg.get("clip_name", "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors")),
-                clip_path=getattr(args, "clip_path", None) or cfg.get("clip_path"),
-                image_vae_name=str(eff_image_vae_name or ("" if is_ph3_flag else "minimax_h3_image_vae_fp16.safetensors")),
+                clip_name=eff_clip_name if is_ph3_flag else str(eff_clip_name or "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"),
+                clip_path=eff_clip_path,
+                image_vae_name=eff_image_vae_name if is_ph3_flag else str(eff_image_vae_name or "minimax_h3_image_vae_fp16.safetensors"),
                 image_vae_path=eff_image_vae_path,
                 is_ph3=is_ph3_flag,
                 pruned_loader=bool(not args.no_pruned_loader and cfg.get("pruned_loader", True)),

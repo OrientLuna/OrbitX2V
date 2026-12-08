@@ -61,9 +61,9 @@ orbit-x2v dense \
   --prompt "Steady medium cinematic shot inside a dimly lit blacksmith forge." \
   --output outputs/fl2va_out.mp4
 
-# Image / P-H3 generation + custom TE-PK / image VAE paths (image suffix required; P-H3 requires its matching VAE):
+# Image / P-H3 generation + custom TE-PK / image VAE paths (image suffix required; P-H3 requires its Qwen3-VL-4B TE + matching VAE):
 # orbit-x2v dense --unet minimax_h3_image.safetensors --task image --clip-path qwen35_9b_te_pk.safetensors --video-vae-path minimax_h3_image_vae_fp16.safetensors --ref-image ref.png --prompt "..." --output outputs/h3_image.png
-# orbit-x2v dense --unet p_h3_image.safetensors --task image --is-ph3 --clip-path qwen35_9b_te_pk.safetensors --video-vae-path p_h3_image_vae_fp16.safetensors --ref-image ref.png --prompt "..." --output outputs/ph3_image.png
+# orbit-x2v dense --unet p_h3_image.safetensors --task image --is-ph3 --clip-path qwen3vl_4b_ph3_image_te.safetensors --video-vae-path p_h3_image_vae_fp16.safetensors --ref-image ref.png --prompt "..." --output outputs/ph3_image.png
 # Custom H3-VAE-MT override on FL2VA (standard encode+decode) and Regen2K sigma schedule (--regen-profile balanced|text_preserve|creative|none):
 # orbit-x2v dense --preset configs/minimini_h3_fl2va_svdq_16g.json --video-vae-path h3_vae_mt.safetensors --first-frame keyframe.png --prompt "..." --output outputs/fl2va_mt_out.mp4
 # orbit-x2v dense --preset configs/minimini_h3_regen2k_svdq_16g.json --regen-profile balanced --prompt "..." --output outputs/regen2k_out.mp4
