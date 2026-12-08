@@ -1277,3 +1277,211 @@ def test_v043_prerelease_hardening_guards(monkeypatch, tmp_path: Path) -> None:
     wan_adp._activate("high")
     assert len(seen_unet_gib) == 1 and seen_unet_gib[0] is not None and seen_unet_gib[0] > 0.0
     wan_adp.close()
+
+
+def test_uma_zero_cgroup_headroom_not_overwritten_by_host_avail(monkeypatch) -> None:
+    """Exhausted cgroup (0.0 GiB) must NOT be replaced by host_available_gib in resolve_runtime_policy()."""
+    from orbit_x2v import hardware as hw_mod
+    from orbit_x2v import uma as uma_mod
+
+    monkeypatch.setattr(
+        uma_mod,
+        "detect_unified_memory",
+        lambda _dev=0: (
+            True,
+            {
+                "gpu_total_gib": 121.6,
+                "host_total_gib": 121.6,
+                "host_available_gib": 96.0,
+                "reason": "mock UMA",
+            },
+        ),
+    )
+    monkeypatch.setattr(hw_mod, "read_cgroup_available_mb", lambda: 0.0)
+    policy = uma_mod.resolve_runtime_policy(0)
+    assert policy.paradigm == "uma_staged_resident"
+    assert policy.offload is True
+
+
+def test_dense_cli_image_and_route_guards(tmp_path: Path) -> None:
+    """Round-2 CLI guards: unknown explicit route, --is-ph3 + video task conflict, and image suffix allowlist."""
+    from orbit_x2v.cli import _cmd_dense, _preset_entry_point
+
+    assert _preset_entry_point({"route": "experimental_x"}, "foo") == "unknown (experimental_x)"
+
+    bad_preset = tmp_path / "bad_route.json"
+    bad_preset.write_text(json.dumps({"name": "custom_x", "route": "experimental_x"}), encoding="utf-8")
+    with pytest.raises(ValueError, match="Unsupported preset route"):
+        _cmd_dense(types.SimpleNamespace(preset=str(bad_preset)))
+
+    base_ns = dict(
+        preset=None,
+        unet="dummy.safetensors",
+        models_dir=None,
+        comfyui_root=None,
+        prompt="hello",
+        prompt_file=None,
+        video_vae=None,
+        fast_vae=None,
+        resident=False,
+        keep_gpu_blocks=None,
+        stage1_vram_budget_gb=None,
+        fast_disk=False,
+        ref_image=None,
+        ref_audio=None,
+        ref_image_size="match",
+        task="fl2va",
+        is_ph3=True,
+        regen_profile=None,
+        output="out.png",
+    )
+    with pytest.raises(ValueError, match="--is-ph3"):
+        _cmd_dense(types.SimpleNamespace(**base_ns))
+
+    for bad_out in ("out.json", "out_noext"):
+        ns = dict(base_ns, task="image", is_ph3=False, output=bad_out)
+        with pytest.raises(ValueError, match="unsupported suffix"):
+            _cmd_dense(types.SimpleNamespace(**ns))
+
+
+def test_dense_runner_non_resident_stage2_cleanup_no_nameerror(tmp_path: Path, monkeypatch) -> None:
+    """Non-resident generate() and generate_image() must clean up without NameError and release Stage-2 streamer/dm before Stage 3."""
+    import gc
+    import weakref
+    from orbit_x2v.dense import runner as runner_mod
+    from orbit_x2v.dense import fast_attention as fa_mod
+    from orbit_x2v.dense import step_cache as sc_mod
+    from orbit_x2v.dense import streaming as stream_mod
+
+    # Minimal mocked ComfyUI ecosystem
+    folder_paths_mod = types.ModuleType("folder_paths")
+    folder_paths_mod.get_full_path = lambda _f, _n: None
+    folder_paths_mod.get_full_path_or_raise = lambda _f, n: str(tmp_path / n)
+
+    class _VAEDecode:
+        def decode(self, _vae, _latent):
+            return (torch.zeros((1, 2, 2, 3), dtype=torch.float32),)
+
+    nodes_mod = types.ModuleType("nodes")
+    nodes_mod.VAEDecode = _VAEDecode
+
+    comfy_extras_mod = types.ModuleType("comfy_extras")
+    nodes_audio_mod = types.ModuleType("comfy_extras.nodes_audio")
+    nodes_audio_mod.vae_decode_audio = lambda _vae, _lat: {"waveform": torch.zeros((1, 1, 4)), "sample_rate": 16000}
+
+    class _ExecNode:
+        @classmethod
+        def execute(cls, *a, **kw):
+            return ("pos", "lat")
+
+    class _SamplerCustom:
+        @classmethod
+        def execute(cls, *a, **kw):
+            return ({"samples": torch.zeros((1, 4, 1, 1, 1))}, None)
+
+    nodes_sampler_mod = types.ModuleType("comfy_extras.nodes_custom_sampler")
+    nodes_sampler_mod.BasicGuider = _ExecNode
+    nodes_sampler_mod.BasicScheduler = _ExecNode
+    nodes_sampler_mod.KSamplerSelect = _ExecNode
+    nodes_sampler_mod.RandomNoise = _ExecNode
+    nodes_sampler_mod.SamplerCustomAdvanced = _SamplerCustom
+
+    nodes_h3_mod = types.ModuleType("comfy_extras.nodes_minimax_h3")
+    nodes_h3_mod.MiniMaxH3ImageToVideo = _ExecNode
+    nodes_h3_mod.MiniMaxH3ReferenceToVideo = _ExecNode
+    nodes_h3_mod.MiniMaxH3ImageConditioning = _ExecNode
+    nodes_h3_mod.PH3ImageConditioning = _ExecNode
+
+    monkeypatch.setitem(sys.modules, "folder_paths", folder_paths_mod)
+    monkeypatch.setitem(sys.modules, "nodes", nodes_mod)
+    monkeypatch.setitem(sys.modules, "comfy_extras", comfy_extras_mod)
+    monkeypatch.setitem(sys.modules, "comfy_extras.nodes_audio", nodes_audio_mod)
+    monkeypatch.setitem(sys.modules, "comfy_extras.nodes_custom_sampler", nodes_sampler_mod)
+    monkeypatch.setitem(sys.modules, "comfy_extras.nodes_minimax_h3", nodes_h3_mod)
+
+    class _FakeStreamer:
+        def __init__(self, dm, **_kw):
+            self.dm = dm
+
+        def close(self):
+            pass  # Intentionally keep self.dm (matches real FixedSlotBlockStreamer) to verify runner deletes `streamer`!
+
+    class _FakeCacheHandle:
+        def __init__(self, dm):
+            self.dm = dm
+            self.stats = types.SimpleNamespace(steps_cached=0, steps_total=2)
+
+        def uninstall(self):
+            pass
+
+    monkeypatch.setattr(stream_mod, "FixedSlotBlockStreamer", _FakeStreamer)
+    monkeypatch.setattr(stream_mod, "install_sequence_chunked_mlp", lambda *a, **kw: None)
+    monkeypatch.setattr(stream_mod, "_find_block_container", lambda dm: ("blocks", dm.blocks))
+    monkeypatch.setattr(fa_mod, "install_dense_sage_fp8", lambda *a, **kw: None)
+    monkeypatch.setattr(sc_mod, "install_dense_step_cache", lambda mp, **_kw: _FakeCacheHandle(mp.model.diffusion_model))
+    monkeypatch.setattr(runner_mod, "_apply_comfy_reserve_vram_gb", lambda *_a, **_kw: None)
+    monkeypatch.setattr(runner_mod, "_mux_mp4", lambda frames, wav, sr, out_p, **_kw: Path(out_p).write_bytes(b"mp4"))
+
+    class _FakeDM:
+        def __init__(self):
+            self.blocks = [types.SimpleNamespace()]
+
+    dm_refs: list[weakref.ref[object]] = []
+    stage2_dm_dead_checks: list[bool] = []
+
+    class _TestableRunner(runner_mod.MiniMaxH3Runner):
+        def _bootstrap(self) -> None:
+            return None
+
+        def _get_clip(self, *_a, **_kw):
+            return object()
+
+        def _get_std_video_vae(self, *_a, **_kw):
+            return object()
+
+        def _get_decode_video_vae(self, *_a, **_kw):
+            return object()
+
+        def _get_audio_vae(self, *_a, **_kw):
+            return object()
+
+        def _get_unet(self, *_a, **_kw):
+            dm = _FakeDM()
+            dm_refs.append(weakref.ref(dm))
+            return types.SimpleNamespace(
+                model=types.SimpleNamespace(diffusion_model=dm),
+                load=lambda *a, **kw: None,
+                model_size=lambda: 100,
+            )
+
+        def _clear_vram(self, *, discard_models: bool = False, drop_cache_paths=(), **_kw) -> None:
+            if discard_models and drop_cache_paths and any("unet.safetensors" in str(p) for p in drop_cache_paths):
+                gc.collect()
+                stage2_dm_dead_checks.append(dm_refs[-1]() is None)
+
+    fake_unet = tmp_path / "unet.safetensors"
+    fake_unet.write_bytes(b"0")
+    runner = _TestableRunner(comfyui_root=tmp_path, models_dir=tmp_path, vram_budget_gb=16.0, resident=False)
+
+    res_vid = runner.generate(
+        unet_path=fake_unet,
+        prompt="test video",
+        output_mp4=tmp_path / "out.mp4",
+        steps=2,
+        keep_gpu_blocks=0,
+        step_cache_thresh=0.05,
+        runtime_paradigm="discrete_offload",
+    )
+    assert Path(res_vid.output_mp4).exists()
+
+    res_img = runner.generate_image(
+        unet_path=fake_unet,
+        prompt="test img",
+        output_png=tmp_path / "out.png",
+        steps=2,
+        keep_gpu_blocks=0,
+        step_cache_thresh=0.05,
+        runtime_paradigm="discrete_offload",
+    )
+    assert Path(res_img["output_png"]).exists()
+    assert stage2_dm_dead_checks == [True, True]

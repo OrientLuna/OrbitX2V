@@ -854,7 +854,7 @@ class MiniMaxH3Runner:
         s2_res_mb = self.runtime.max_memory_reserved(self.device) / (1024**2)
         del guider, noise, sampler, sigmas, positive, latent
         if not self.resident:
-            del guider, noise, sampler, sigmas, positive, latent, blocks, blocks_raw, orig_load, orig_size, dm, model_patcher
+            del blocks, blocks_raw, orig_load, orig_model_size, streamer, sage_handle, cache_handle, dm, model_patcher
             self._clear_vram(
                 discard_models=True,
                 drop_cache_paths=[unet_p],
@@ -1069,7 +1069,7 @@ class MiniMaxH3Runner:
             if streamer is not None:
                 streamer.close()
         if not self.resident:
-            del guider, noise, sampler, sigmas, positive, latent, blocks, blocks_raw, orig_load, orig_size, dm, model_patcher
+            del guider, noise, sampler, sigmas, positive, latent, blocks, blocks_raw, orig_load, orig_size, streamer, sage_handle, cache_handle, dm, model_patcher
             self._clear_vram(
                 discard_models=True,
                 drop_cache_paths=[unet_p],

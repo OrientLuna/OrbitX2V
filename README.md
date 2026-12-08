@@ -63,8 +63,9 @@ orbit-x2v dense \
 
 # Image / P-H3 generation + custom TE-PK / H3-VAE-MT paths (image suffix required, e.g. .png):
 # orbit-x2v dense --unet h3_image.safetensors --task image --is-ph3 --clip-path qwen35_9b_te_pk.safetensors --video-vae-path minimax_h3_image_vae_fp16.safetensors --ref-image ref.png --prompt "..." --output outputs/h3_image.png
-# Custom H3-VAE-MT & Regen2K sigma schedule (--regen-profile balanced|text_preserve|creative|none):
-# orbit-x2v dense --preset configs/minimini_h3_regen2k_svdq_16g.json --regen-profile balanced --video-vae-path h3_vae_mt.safetensors --prompt "..." --output outputs/regen2k_out.mp4
+# Custom H3-VAE-MT override on FL2VA (standard encode+decode) and Regen2K sigma schedule (--regen-profile balanced|text_preserve|creative|none):
+# orbit-x2v dense --preset configs/minimini_h3_fl2va_svdq_16g.json --video-vae-path h3_vae_mt.safetensors --first-frame keyframe.png --prompt "..." --output outputs/fl2va_mt_out.mp4
+# orbit-x2v dense --preset configs/minimini_h3_regen2k_svdq_16g.json --regen-profile balanced --prompt "..." --output outputs/regen2k_out.mp4
 # Native Ref2VA CLI (maps repeatable --ref-image to <Picture 1..N> and --ref-audio to <Audio 1..N>):
 # orbit-x2v dense --preset configs/minimini_h3_ref2va_svdq_16g.json --models-dir /path/to/models/minimax-h3 --comfyui-root /path/to/ComfyUI --ref-image char.png --ref-image scene.png --prompt "<Picture 1> enters <Picture 2>..." --output outputs/ref2va_out.mp4
 

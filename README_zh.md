@@ -63,8 +63,9 @@ orbit-x2v dense \
 
 # H3-Image / P-H3 生图 + 外挂 TE-PK / VAE 路径（需指定图像输出后缀如 .png）：
 # orbit-x2v dense --unet h3_image.safetensors --task image --is-ph3 --clip-path qwen35_9b_te_pk.safetensors --video-vae-path minimax_h3_image_vae_fp16.safetensors --ref-image ref.png --prompt "..." --output outputs/h3_image.png
-# 指定 H3-VAE-MT 与 Regen2K 调度档位（--regen-profile balanced|text_preserve|creative|none）：
-# orbit-x2v dense --preset configs/minimini_h3_regen2k_svdq_16g.json --regen-profile balanced --video-vae-path h3_vae_mt.safetensors --prompt "..." --output outputs/regen2k_out.mp4
+# FL2VA 替换外挂 H3-VAE-MT（标准编解码路径）与 Regen2K 调度档位（--regen-profile balanced|text_preserve|creative|none）：
+# orbit-x2v dense --preset configs/minimini_h3_fl2va_svdq_16g.json --video-vae-path h3_vae_mt.safetensors --first-frame keyframe.png --prompt "..." --output outputs/fl2va_mt_out.mp4
+# orbit-x2v dense --preset configs/minimini_h3_regen2k_svdq_16g.json --regen-profile balanced --prompt "..." --output outputs/regen2k_out.mp4
 # 原生多图/音频参考 Ref2VA 命令行（可重复传入 --ref-image 映射 <Picture 1..N> 与 --ref-audio 映射 <Audio 1..N>）：
 # orbit-x2v dense --preset configs/minimini_h3_ref2va_svdq_16g.json --models-dir /path/to/models/minimax-h3 --comfyui-root /path/to/ComfyUI --ref-image char.png --ref-image scene.png --prompt "<Picture 1> enters <Picture 2>..." --output outputs/ref2va_out.mp4
 

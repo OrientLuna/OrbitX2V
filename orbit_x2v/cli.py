@@ -70,6 +70,10 @@ def _preset_entry_point(cfg: dict[str, Any], preset_stem: str) -> str:
         return "orbit-x2v magi2-plan / orbit_x2v.adapters.Magi2MoEAdapter"
     if route == "dense" or name.startswith(("dense_", "minimini_", "uma_128g_h3", "uma_spark_h3")):
         return "orbit-x2v dense"
+    if route == "moe":
+        return "orbit-x2v run"
+    if route and route not in ("dense", "moe", "magi2", "rpc_hub"):
+        return f"unknown ({route})"
     return "orbit-x2v run"
 
 
@@ -488,6 +492,8 @@ def _cmd_dense(args: argparse.Namespace) -> None:
         raise ValueError("MAGI-2 presets use `orbit-x2v magi2-plan` or `orbit_x2v.adapters.Magi2MoEAdapter`, not `orbit-x2v dense`.")
     if route == "moe" or preset_name.startswith(("lingbot_", "uma_128g_moe", "uma_spark_moe")):
         raise ValueError("MoE presets must be launched with `orbit-x2v run --preset ...`, not `orbit-x2v dense`.")
+    if route and route != "dense":
+        raise ValueError(f"Unsupported preset route {route!r} for `orbit-x2v dense`.")
     prompt_val = args.prompt
     if args.prompt_file:
         raw = json.loads(Path(args.prompt_file).read_text(encoding="utf-8"))
@@ -549,9 +555,12 @@ def _cmd_dense(args: argparse.Namespace) -> None:
     ref_images = args.ref_image if args.ref_image else cfg.get("ref_images")
     ref_audios = args.ref_audio if args.ref_audio else cfg.get("ref_audios")
     cfg_task = str(cfg.get("task", "")).strip().lower()
+    if getattr(args, "is_ph3", False) and args.task in ("fl2va", "ref2va"):
+        raise ValueError("--is-ph3 is only valid for image mode (--task image or --task auto), not video tasks.")
+    is_ph3_flag = bool(getattr(args, "is_ph3", False) or cfg.get("is_ph3", False))
     if args.task and args.task != "auto":
         eff_task = str(args.task)
-    elif getattr(args, "is_ph3", False) or cfg_task == "image":
+    elif is_ph3_flag or cfg_task == "image":
         eff_task = "image"
     elif ref_images or ref_audios:
         eff_task = "ref2va"
@@ -565,16 +574,17 @@ def _cmd_dense(args: argparse.Namespace) -> None:
         "creative": [0.909375, 0.8571428571428571, 0.6666666666666666, 0.0],
     }
     raw_regen = getattr(args, "regen_profile", None)
+    _IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
     if eff_task == "image":
         if ref_audios:
             raise ValueError("Image mode (--task image / --is-ph3) does not accept --ref-audio.")
         if raw_regen is not None and str(raw_regen).strip().lower() != "none":
             raise ValueError("Image mode (--task image / --is-ph3) does not accept --regen-profile.")
-        if Path(args.output).suffix.lower() in {".mp4", ".mkv", ".mov", ".avi", ".webm"}:
+        if Path(args.output).suffix.lower() not in _IMAGE_SUFFIXES:
             raise ValueError(
-                f"Image mode writes an image file, got video suffix {Path(args.output).suffix!r} for --output {args.output!r}; pass e.g. output.png."
+                f"Image mode writes an image file, got unsupported suffix {Path(args.output).suffix!r} for --output {args.output!r}; pass one of {sorted(_IMAGE_SUFFIXES)} (e.g. output.png)."
             )
-    if raw_regen is not None and str(raw_regen).strip().lower() == "none":
+    if eff_task == "image" or (raw_regen is not None and str(raw_regen).strip().lower() == "none"):
         regen_profile = None
     else:
         regen_profile = raw_regen or cfg.get("regen_profile")
@@ -614,7 +624,7 @@ def _cmd_dense(args: argparse.Namespace) -> None:
                 clip_path=getattr(args, "clip_path", None) or cfg.get("clip_path"),
                 image_vae_name=resolved_video_vae_name if args.video_vae else str(cfg.get("image_vae_name", "minimax_h3_image_vae_fp16.safetensors")),
                 image_vae_path=getattr(args, "video_vae_path", None) or cfg.get("image_vae_path") or cfg.get("video_vae_path"),
-                is_ph3=bool(getattr(args, "is_ph3", False) or cfg.get("is_ph3", False)),
+                is_ph3=is_ph3_flag,
                 pruned_loader=bool(not args.no_pruned_loader and cfg.get("pruned_loader", True)),
                 keep_gpu_blocks=keep_gpu_blocks,
                 mlp_chunk_size=(

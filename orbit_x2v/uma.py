@@ -192,15 +192,19 @@ def resolve_runtime_policy(
 
             cg_mb = read_cgroup_available_mb()
             if cg_mb is not None:
-                cg_gib = float(cg_mb) / 1024.0
+                cg_gib = max(0.0, float(cg_mb) / 1024.0)
         except Exception:
             cg_gib = None
-        eff_pool_gib = min(pool_gib, cg_gib) if (pool_gib > 0.0 and cg_gib is not None) else (cg_gib if cg_gib is not None else pool_gib)
+        candidates: list[float] = []
+        if pool_gib > 0.0:
+            candidates.append(pool_gib)
+        if cg_gib is not None:
+            candidates.append(cg_gib)
         raw_host_avail = info.get("host_available_gib")
         if raw_host_avail is not None:
-            host_avail_gib = max(0.0, float(raw_host_avail))
-            eff_pool_gib = min(eff_pool_gib, host_avail_gib) if eff_pool_gib > 0.0 else host_avail_gib
-        if (cg_gib is not None and eff_pool_gib < 64.0) or (raw_host_avail is not None and eff_pool_gib < 64.0) or (eff_pool_gib > 0.0 and eff_pool_gib < 64.0):
+            candidates.append(max(0.0, float(raw_host_avail)))
+        eff_pool_gib = min(candidates) if candidates else 0.0
+        if candidates and eff_pool_gib < 64.0:
             return UMARuntimePolicy(
                 paradigm="uma_staged_resident",
                 is_unified_memory=True,

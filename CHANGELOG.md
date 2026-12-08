@@ -6,7 +6,7 @@ All notable changes to **OrbitX2V (`orbit-x2v`)** are documented in this file.
 
 ### Added
 - **Community MiniMax-H3 Derivative Ecosystem & Image / P-H3 Support (`model_registry.py`, `dense/loader.py`, `dense/runner.py`, `cli.py`, `backends/comfy_kitchen_backend.py`)**:
-  - Structural detection and loader guards for **`MiniMax-H3-Image`** / **`P-H3-Image`** (`--task image`, `--is-ph3`), **`H3-VAE-MT`** (`--video-vae-path`), **`Qwen3.5-9B TE-PK`** (`--clip-path`, `orbit-x2v probe --te-profile qwen35_9b_te_pk`), **`INT8 ConvRot`** (`int8_convrot`), **`16G-HiFi` mixed BF16/ConvRot** (`adaln_curve_grid` check), and **`Sulphur` asymmetric W4A8**.
+  - Structural detection and loader guards for **`MiniMax-H3-Image`** / **`P-H3-Image`** (`--task image`, `--is-ph3`), **`INT8 ConvRot`** (`int8_convrot`), **`16G-HiFi` mixed BF16/ConvRot** (`adaln_curve_grid` check), and **`Sulphur` asymmetric W4A8**, plus named planning profiles & explicit Comfy loader path overrides for **`H3-VAE-MT`** (`--video-vae-path`) and **`Qwen3.5-9B TE-PK`** (`--clip-path`, `orbit-x2v probe --te-profile qwen35_9b_te_pk`).
   - Added `--regen-profile {balanced,text_preserve,creative,none}` to `orbit-x2v dense` and task/suffix fail-fast validation for Image outputs.
 - **Rotational Storage Protection (`dense/loader.py`, `dense/runner.py`)**:
   - Added `detect_storage_kind()` automatically constraining Linux rotational HDD or unknown storage paths to `parallel_workers=1` sequential mmap loading to prevent disk head thrashing.
