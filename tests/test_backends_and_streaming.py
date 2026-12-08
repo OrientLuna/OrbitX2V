@@ -64,6 +64,22 @@ def test_sequence_chunked_mlp_exact_cpu() -> None:
     assert dm.blocks[0].mlp.chunk_size == 8
     assert set(dm.blocks[0].mlp.state_dict().keys()) == {"fc1.weight", "fc2.weight"}
 
+    # Round-7 P2 regression: deep-copied chunked MLP must bind forward to the copy's weights
+    import copy
+
+    with torch.no_grad():
+        dm.blocks[0].mlp.fc1.weight.fill_(1.0)
+        dm.blocks[0].mlp.fc2.weight.fill_(1.0)
+    mlp_copy = copy.deepcopy(dm.blocks[0].mlp)
+    with torch.no_grad():
+        mlp_copy.fc1.weight.fill_(3.0)
+    x_probe = torch.ones((2, 32))
+    with torch.inference_mode():
+        y_orig = dm.blocks[0].mlp(x_probe)
+        y_copy = mlp_copy(x_probe)
+    assert not torch.allclose(y_orig, y_copy)
+    assert torch.allclose(y_copy, mlp_copy._orbit_orig_mlp_forward(x_probe), atol=1e-5)
+
 
 def test_mmap_host_pinned_region_cpu_slicing() -> None:
     arr = torch.arange(0, 1024, dtype=torch.float32).reshape(32, 32)

@@ -6,6 +6,7 @@ from contextlib import nullcontext
 import ctypes
 import dataclasses
 import mmap
+import types
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -88,6 +89,15 @@ class SequenceChunkedMLP(torch.nn.Module):
         return _run_chunked_mlp_forward(self.mlp, int(self.chunk_size), x)
 
 
+def _chunked_mlp_bound_forward(self: torch.nn.Module, x: torch.Tensor) -> torch.Tensor:
+    orig_fn = getattr(self, "_orbit_orig_mlp_fn", None)
+    if callable(orig_fn):
+        orig_call = orig_fn.__get__(self, type(self)) if hasattr(orig_fn, "__get__") else orig_fn
+    else:
+        orig_call = type(self).forward.__get__(self, type(self))
+    return _run_chunked_mlp_forward(orig_call, int(getattr(self, "chunk_size", 0)), x)
+
+
 def install_sequence_chunked_mlp(model_patcher: Any, chunk_size: int = 16384) -> int:
     """Wrap every block MLP/FFN/FF forward in-place for sequence chunking without altering state_dict keys."""
     dm = model_patcher.model.diffusion_model if hasattr(model_patcher, "model") else model_patcher
@@ -104,13 +114,13 @@ def install_sequence_chunked_mlp(model_patcher: Any, chunk_size: int = 16384) ->
                 mod.chunk_size = int(chunk_size)
             else:
                 orig_forward = mod.forward
-                mod._orbit_orig_mlp_forward = orig_forward
+                orig_fn = getattr(orig_forward, "__func__", orig_forward)
+                mod._orbit_orig_mlp_fn = orig_fn
+                mod._orbit_orig_mlp_forward = (
+                    types.MethodType(orig_fn, mod) if getattr(orig_forward, "__self__", None) is mod else orig_forward
+                )
                 mod.chunk_size = int(chunk_size)
-
-                def _chunked_forward(x: torch.Tensor, _m: torch.nn.Module = mod, _orig: Any = orig_forward) -> torch.Tensor:
-                    return _run_chunked_mlp_forward(_orig, int(getattr(_m, "chunk_size", 0)), x)
-
-                mod.forward = _chunked_forward
+                mod.forward = types.MethodType(_chunked_mlp_bound_forward, mod)
                 count += 1
             break
     return count
