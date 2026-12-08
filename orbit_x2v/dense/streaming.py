@@ -510,6 +510,7 @@ class FixedSlotBlockStreamer:
 
     def refresh_offloaded_blocks(self, block_indices: Any = None) -> None:
         """Repack CPU offloaded blocks into host_packed after external weight mutations (e.g. ComfyUI weight hooks)."""
+        self.dm._orbit_weight_epoch = int(getattr(self.dm, "_orbit_weight_epoch", 0)) + 1
         if self.keep >= self.n_blocks:
             return
         if self.has_streams and self.copy_stream is not None:

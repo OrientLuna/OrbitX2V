@@ -1071,6 +1071,97 @@ def test_streamer_refresh_offloaded_blocks_reflects_weight_hook_in_forward() -> 
         streamer.close()
 
 
+def test_step_cache_invalidates_on_weight_epoch_change(monkeypatch) -> None:
+    """Round-12 P1 #2 regression: DenseStepCache invalidates cached tail residuals when weight epoch changes."""
+    import sys
+    import types
+    from orbit_x2v.dense.step_cache import install_dense_step_cache
+    from orbit_x2v.dense.streaming import FixedSlotBlockStreamer
+
+    comfy_mod = types.ModuleType("comfy")
+    comfy_ldm = types.ModuleType("comfy.ldm")
+    comfy_mm_pkg = types.ModuleType("comfy.ldm.minimax")
+    comfy_mm_model = types.ModuleType("comfy.ldm.minimax.model")
+    comfy_mm_model.rope_rotation_table = lambda rf, _dt: rf
+    comfy_prefetch = types.ModuleType("comfy.model_prefetch")
+    comfy_prefetch.make_prefetch_queue = lambda *_a, **_kw: None
+    comfy_prefetch.prefetch_queue_pop = lambda *_a, **_kw: None
+    for mod_name, mod_obj in (
+        ("comfy", comfy_mod),
+        ("comfy.ldm", comfy_ldm),
+        ("comfy.ldm.minimax", comfy_mm_pkg),
+        ("comfy.ldm.minimax.model", comfy_mm_model),
+        ("comfy.model_prefetch", comfy_prefetch),
+    ):
+        monkeypatch.setitem(sys.modules, mod_name, mod_obj)
+
+    class _Blk(torch.nn.Module):
+        def __init__(self, fill_val: float) -> None:
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.full((2, 2), fill_val, dtype=torch.float32), requires_grad=False)
+
+        def forward(self, h, *_a, **_kw):
+            return h * self.weight.mean()
+
+    class _DM(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.blocks = torch.nn.ModuleList([_Blk(2.0), _Blk(3.0)])
+
+        def rope_freqs(self, pos_ids, _dev):
+            return pos_ids
+
+        def _run_blocks(self, h, t_emb, mod_segments, layout, transformer_options):
+            for blk in self.blocks:
+                h = blk(h, t_emb, mod_segments, None, transformer_options=transformer_options)
+            return h
+
+    dm = _DM()
+    mp = types.SimpleNamespace(model=types.SimpleNamespace(diffusion_model=dm, current_weight_patches_uuid=None))
+    streamer = FixedSlotBlockStreamer(dm, keep_gpu_blocks=1, device="cpu", pin_host=False, pack_workers=1)
+    cache = install_dense_step_cache(mp, thresh=0.1, warmup_steps=1, tail_steps=0, max_consecutive_skips=4, total_steps=10)
+    try:
+        layout = types.SimpleNamespace(position_ids=torch.zeros((1, 1)))
+        x = torch.ones((2, 2), dtype=torch.float32)
+
+        # Call 0: warmup, computes block0 (*2.0) * block1 (*3.0) = 6.0 and caches residual (+4.0)
+        y0 = dm._run_blocks(x.clone(), None, None, layout, {})
+        assert torch.allclose(y0, torch.full((2, 2), 6.0))
+        assert cache.stats.steps_cached == 0
+
+        # Call 1: same weight epoch & identical b0 -> skips block 1 and returns cached 6.0
+        y1 = dm._run_blocks(x.clone(), None, None, layout, {})
+        assert torch.allclose(y1, torch.full((2, 2), 6.0))
+        assert cache.stats.steps_cached == 1
+
+        # Mutate block 1 weight + refresh streamer (bumps dm._orbit_weight_epoch) -> MUST recompute!
+        streamer.restore_host_refs()
+        with torch.no_grad():
+            dm.blocks[1].weight.fill_(5.0)
+        streamer.refresh_offloaded_blocks()
+
+        y2 = dm._run_blocks(x.clone(), None, None, layout, {})
+        assert torch.allclose(y2, torch.full((2, 2), 10.0))
+        assert cache.stats.steps_cached == 1
+
+        # Call 3: identical b0 under new epoch -> caches new residual -> skips cleanly (10.0)
+        y3 = dm._run_blocks(x.clone(), None, None, layout, {})
+        assert torch.allclose(y3, torch.full((2, 2), 10.0))
+        assert cache.stats.steps_cached == 2
+
+        # Non-streamed/direct epoch bump (e.g., revert weight to 3.0 and bump _orbit_weight_epoch) -> recomputes 6.0!
+        streamer.restore_host_refs()
+        with torch.no_grad():
+            dm.blocks[1].weight.fill_(3.0)
+        streamer.refresh_offloaded_blocks()
+        y4 = dm._run_blocks(x.clone(), None, None, layout, {})
+        assert torch.allclose(y4, torch.full((2, 2), 6.0))
+        assert cache.stats.steps_cached == 2
+    finally:
+        cache.uninstall()
+        streamer.close()
+
+
 if __name__ == "__main__":
     test_sequence_chunked_mlp_exact_cpu()
     test_mmap_host_pinned_region_cpu_slicing()

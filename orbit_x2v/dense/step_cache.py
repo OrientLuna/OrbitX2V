@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import types
+import weakref
 from dataclasses import dataclass
 from typing import Any
 
@@ -43,11 +44,24 @@ class DenseStepCache:
         self.max_consecutive_skips = max(0, int(max_consecutive_skips))
         self.default_total_steps = int(total_steps) if total_steps is not None else None
 
+        model_obj = getattr(model_patcher, "model", None)
+        try:
+            self._model_ref = weakref.ref(model_obj) if model_obj is not None else None
+        except TypeError:
+            self._model_ref = None
+
         self._orig_run_blocks = getattr(self.dm, "_orbit_step_cache_orig_run_blocks", self.dm._run_blocks)
         self._tls = threading.local()
         self._stats = StepCacheStats()
         self._lock = threading.Lock()
         self._installed = False
+
+    def _current_weight_sig(self, dm_self: Any) -> tuple[int, Any]:
+        m_obj = self._model_ref() if self._model_ref is not None else None
+        return (
+            int(getattr(dm_self, "_orbit_weight_epoch", 0)),
+            getattr(m_obj, "current_weight_patches_uuid", None) if m_obj is not None else None,
+        )
 
     def _state(self, branch_key: Any = "__default__") -> dict[str, Any]:
         states = getattr(self._tls, "states", None)
@@ -64,6 +78,7 @@ class DenseStepCache:
                 "prev_sigma": None,
                 "steps_total": 0,
                 "steps_cached": 0,
+                "weight_sig": None,
             }
             states[branch_key] = st
         return st
@@ -99,6 +114,7 @@ class DenseStepCache:
             states.clear()
         self._tls.last_call_sigma = None
         self._tls.same_sigma_counts = {}
+        self._tls.last_weight_sig = None
 
     @property
     def stats(self) -> StepCacheStats:
@@ -183,6 +199,18 @@ class DenseStepCache:
         import comfy.ldm.minimax.model as mm_model
         from .streaming import _cuda_device_ctx
 
+        cur_weight_sig = self._current_weight_sig(dm_self)
+        last_weight_sig = getattr(self._tls, "last_weight_sig", None)
+        if last_weight_sig is not None and cur_weight_sig != last_weight_sig:
+            states = getattr(self._tls, "states", None)
+            if isinstance(states, dict):
+                for _st in states.values():
+                    _st["prev_b0"] = None
+                    _st["cached_residual"] = None
+                    _st["consec_skips"] = 0
+                    _st["weight_sig"] = None
+        self._tls.last_weight_sig = cur_weight_sig
+
         branch_key = self._resolve_branch_key(transformer_options)
         st = self._state(branch_key)
         step_idx, total_steps = self._resolve_step_progress(transformer_options, st, self.default_total_steps)
@@ -225,6 +253,7 @@ class DenseStepCache:
                 and not in_tail
                 and st["prev_b0"] is not None
                 and st["cached_residual"] is not None
+                and st.get("weight_sig") == cur_weight_sig
                 and st["consec_skips"] < self.max_consecutive_skips
                 and st["prev_b0"].shape == b0_snap.shape
             )
@@ -271,9 +300,11 @@ class DenseStepCache:
             if is_final_step:
                 st["prev_b0"] = None
                 st["cached_residual"] = None
+                st["weight_sig"] = None
             else:
                 st["prev_b0"] = b0_snap
                 st["cached_residual"] = (h_tail - b0_snap).detach().clone()
+                st["weight_sig"] = cur_weight_sig
             st["consec_skips"] = 0
             with self._lock:
                 self._stats.steps_total += 1
