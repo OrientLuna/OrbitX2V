@@ -27,7 +27,7 @@ orbit-x2v/
 │   ├── uma.py                    # 统一内存（UMA）探测与 UMARuntimePolicy 策略解析
 │   ├── hardware.py               # GPU / cgroup / Attention / DMA 探测与 UMA 感知 auto_tune_plan()
 │   ├── cli.py                    # `orbit-x2v` 命令行入口：info, probe, dense, run, magi2-plan, topology
-│   ├── fusion_kernels.py         # Triton 融合算子：RMSNorm+AdaLN (Opt A), RMSNorm+RoPE (Opt B), SageFP8 (Opt C, S_bucket)
+│   ├── fusion_kernels.py         # Triton 融合算子：RMSNorm+AdaLN, RMSNorm+RoPE, SageFP8 (S_bucket)
 │   ├── kernels.py                # Tiered W4A16 Triton 分组矩阵乘
 │   ├── kernels_nvfp4.py          # 零解包 NVFP4 Triton 分组矩阵乘（MAGI-2）
 │   ├── pinned_memory.py          # 精确 4 KiB cudaHostRegister 内存池、fadvise_dontneed、malloc_trim
@@ -90,5 +90,5 @@ orbit-x2v/
 - `dense_h3_ref2va_{16g,12g,8g}.json` — Ref2VA W4A8 显式三档分流预设（`keep=50 / 20 / 0`）。
 - `lingbot_*.json` — `LingBot-Video-MoE-30B-A3B` 12G/16G 无损与 FastCache 预设。
 - `magi2_*.json` — `MAGI-2-preview-114B NVFP4` 单卡 24G 探针、单卡 48G 无损/StepCache/裁剪 60% 及双卡 `PP=2` 预设。
-- `uma_spark_*.json` — 大容量统一内存平台专用 `uma_resident` 预设（`h3_nvfp4_resident`、`moe_zero_swap_cache`、`disagg_hub`）。
+- `uma_128g_*.json` — 大容量统一内存平台专用 `uma_resident` 预设（`h3_nvfp4_resident`、`moe_zero_swap_cache`、`disagg_hub`）。
 - `wan22_a14b_{16g,12g}.json` — 实验性 `Wan2.2-A14B` 预设（在 `orbit-x2v info` 中归入 `experimental_presets`）。

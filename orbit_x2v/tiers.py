@@ -178,7 +178,7 @@ def compute_resident_mask(
 
 
 class TieredExpertStore:
-    """Strata-inspired Tier-1 (GPU VRAM Cache) + Tier-2 (Pinned Host Arena) store."""
+    """Two-tier expert store: Tier-1 (Accelerator VRAM Cache) + Tier-2 (Host Arena)."""
 
     def __init__(
         self,
@@ -366,10 +366,13 @@ class TieredExpertStore:
                         s_off, s_len, tuple(cs.shape), cs.dtype,
                         zp_off, zp_len, tuple(czp.shape), czp.dtype,
                     )
+                from .backends.runtime import HostMemoryManager
+
+                eff_pin = bool(self.pin_cold_memory and HostMemoryManager.effective_host_available_bytes() >= offset + 2 * (1024**3))
                 if self.use_exact_page_pinning:
-                    flat_host = self._pinned_pool.alloc(offset, pin=self.pin_cold_memory)
+                    flat_host = self._pinned_pool.alloc(offset, pin=eff_pin)
                 else:
-                    use_torch_pin = bool(self.pin_cold_memory and torch.cuda.is_available())
+                    use_torch_pin = bool(eff_pin and torch.cuda.is_available() and self.device.type == "cuda")
                     flat_host = torch.empty((offset,), dtype=torch.uint8, pin_memory=use_torch_pin)
                 for name, cw, cs, czp in cold_chunks:
                     wo, wl, ws, wd, so, sl, ss, sd, zo, zl, zs, zd = layout[name]

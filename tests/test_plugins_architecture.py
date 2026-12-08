@@ -626,3 +626,119 @@ def test_community_h3_derivatives_and_h3_image_detection(tmp_path: Path) -> None
     assert wl_img.num_frames == 1
     assert wl_img.audio_vae_size_gib == 0.0
     assert wl_img.text_encoder_size_gib == 6.8
+
+
+def test_p0_p1_remediation_cgroup_moe_honesty_registry_and_selftest(tmp_path: Path, monkeypatch) -> None:
+    from orbit_x2v._selftest import run_selftest
+    from orbit_x2v.cli import _cmd_run
+    from orbit_x2v.hardware import HardwareProfile, auto_tune_plan, read_cgroup_available_mb
+    from orbit_x2v.plugins import get_builtin_workload_spec, inspect_safetensors_signature
+    from orbit_x2v.plugins.recommender import recommend_best_plan
+
+    # 1. Nested cgroup v2 parent limit + inactive_file + cgroup v1 fallback
+    cg2_root = tmp_path / "cg2"
+    leaf = cg2_root / "parent.slice" / "leaf.scope"
+    leaf.mkdir(parents=True)
+    proc_cg = tmp_path / "proc_cgroup"
+    proc_cg.write_text("0::/parent.slice/leaf.scope\n", encoding="utf-8")
+    (cg2_root / "parent.slice" / "memory.max").write_text(str(20 * 1024 * 1024), encoding="utf-8")
+    (cg2_root / "parent.slice" / "memory.current").write_text(str(12 * 1024 * 1024), encoding="utf-8")
+    (cg2_root / "parent.slice" / "memory.stat").write_text(f"inactive_file {2 * 1024 * 1024}\n", encoding="utf-8")
+    (leaf / "memory.max").write_text("max\n", encoding="utf-8")
+    (leaf / "memory.current").write_text(str(4 * 1024 * 1024), encoding="utf-8")
+    # Effective parent usage = 12 - 2 = 10 MiB -> avail = 20 - 10 = 10.0 MiB
+    assert read_cgroup_available_mb(proc_cgroup_path=proc_cg, cgroup_v2_root=cg2_root, cgroup_v1_root=tmp_path / "none") == 10.0
+
+    # cgroup v1 fallback
+    proc_cg1 = tmp_path / "proc_cgroup1"
+    proc_cg1.write_text("4:memory:/job1\n", encoding="utf-8")
+    cg1_job = tmp_path / "cg1" / "job1"
+    cg1_job.mkdir(parents=True)
+    (cg1_job / "memory.limit_in_bytes").write_text(str(16 * 1024 * 1024), encoding="utf-8")
+    (cg1_job / "memory.usage_in_bytes").write_text(str(6 * 1024 * 1024), encoding="utf-8")
+    (cg1_job / "memory.stat").write_text(f"total_inactive_file {2 * 1024 * 1024}\n", encoding="utf-8")
+    assert read_cgroup_available_mb(proc_cgroup_path=proc_cg1, cgroup_v2_root=tmp_path / "no2", cgroup_v1_root=tmp_path / "cg1") == 12.0
+
+    # 2. LingBot Tier-3 honesty (never claim Tier-3 NVMe is feasible under tight RAM)
+    hw_tight = _make_hw([_make_dev(0, vram_gib=16.0, sm_count=36)], ram_total_gib=20.0, ram_avail_gib=18.0)
+    rec_moe = recommend_best_plan(hw_tight, get_builtin_workload_spec("lingbot_moe_30b"))
+    assert rec_moe.feasible is False
+    assert any("host RAM" in w or "Tier-3" in w for w in rec_moe.warnings)
+    plan_disc = auto_tune_plan(
+        HardwareProfile("GPU", 0, 16384.0, 20480.0, 12000.0),
+        vram_budget_gb=16.0,
+        backbone_mb=8500.0,
+        expert_size_mb=5.8,
+        num_layers=48,
+        experts_per_layer=128,
+        uma_resident=False,
+    )
+    assert plan_disc.disk_cold_slots > 0 and plan_disc.enable_tier3_disk is False
+
+    # 3. Tight RAM fails Dense host check & narrow aux GPU fails Heterogeneous split
+    rec_dense_tight = recommend_best_plan(
+        _make_hw([_make_dev(0, vram_gib=16.0, sm_count=36)], ram_total_gib=12.0, ram_avail_gib=10.0),
+        get_builtin_workload_spec("minimax_h3_svdq_576p"),
+    )
+    assert rec_dense_tight.feasible is False
+
+    hw_het_small_aux = _make_hw(
+        [_make_dev(0, vram_gib=24.0, sm_count=100, arch=(8, 9)), _make_dev(1, vram_gib=8.0, sm_count=28, arch=(8, 6))]
+    )
+    recs_het = recommend_execution_plan(hw_het_small_aux, get_builtin_workload_spec("minimax_h3_svdq_576p"))
+    split_rec = next(r for r in recs_het if r.paradigm == "multi_gpu_heterogeneous_stage_split")
+    assert split_rec.feasible is False
+
+    # 4. Audio-stripped H3 video stays minimax_h3_dense (not minimax_h3_image); Wan2.2 + multi-shard index.json work
+    vid_no_audio = _write_synthetic_safetensors(
+        tmp_path / "vid_no_audio.safetensors",
+        {
+            "token_refiner.blocks.0.attn.qkv_proj.weight": ("BF16", [21504, 5376], 64),
+            "blocks.0.attn.qkv_proj.weight": ("BF16", [21504, 5376], 64),
+            "final_layer.video_out.weight": ("BF16", [96, 5376], 64),
+        },
+    )
+    fam_vna, _ = detect_model_family(inspect_safetensors_signature(vid_no_audio))
+    assert fam_vna.family_id == "minimax_h3_dense"
+
+    wan_ckpt = _write_synthetic_safetensors(
+        tmp_path / "wan22.safetensors",
+        {
+            "blocks.0.self_attn.q.weight": ("BF16", [5120, 5120], 64),
+            "blocks.29.cross_attn.k.weight": ("BF16", [5120, 5120], 64),
+        },
+    )
+    fam_wan, _ = detect_model_family(inspect_safetensors_signature(wan_ckpt))
+    assert fam_wan.family_id == "wan22_dense"
+
+    # Sharded index.json + non-DiT filtering
+    s_dir = tmp_path / "sharded_moe"
+    s_dir.mkdir()
+    _write_synthetic_safetensors(s_dir / "part1.safetensors", {"blocks.0.self_attn.q.weight": ("BF16", [64, 64], 128)})
+    _write_synthetic_safetensors(s_dir / "part2.safetensors", {"blocks.45.ffn.experts.w1": ("U8", [128, 64], 128)})
+    idx_p = s_dir / "model.safetensors.index.json"
+    idx_p.write_text(
+        json.dumps({"weight_map": {"blocks.0.self_attn.q.weight": "part1.safetensors", "blocks.45.ffn.experts.w1": "part2.safetensors"}}),
+        encoding="utf-8",
+    )
+    sig_sh = inspect_safetensors_signature(idx_p)
+    assert sig_sh.num_blocks == 46 and detect_model_family(sig_sh)[0].family_id == "lingbot_moe"
+
+    llm_ckpt = _write_synthetic_safetensors(
+        tmp_path / "text_enc.safetensors",
+        {"model.layers.0.self_attn.q_proj.weight": ("BF16", [64, 64], 64), "model.embed_tokens.weight": ("BF16", [64, 64], 64)},
+    )
+    fam_llm, conf_llm = detect_model_family(inspect_safetensors_signature(llm_ckpt))
+    assert fam_llm.family_id == "generic_dit" and conf_llm == 0.0
+
+    # 5. CLI mismatched preset guard + in-package self-test
+    import pytest as _pytest
+
+    class _RunArgs:
+        preset = "configs/magi2_dual_pp2_48g_stepcache.json"
+
+    with _pytest.raises(ValueError, match="MAGI-2"):
+        _cmd_run(_RunArgs())
+
+    st_res = run_selftest()
+    assert st_res["passed"] is True

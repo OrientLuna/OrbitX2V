@@ -17,6 +17,23 @@ from .base import (
     resolve_runtime_policy,
 )
 from .comfy_kitchen_backend import ComfyKitchenBackend
+from .runtime import (
+    CommBackend,
+    CpuDeviceRuntime,
+    CudaDeviceRuntime,
+    CudaHostMemoryManager,
+    DeviceRuntime,
+    HostMemoryManager,
+    KernelDispatcher,
+    MpsDeviceRuntime,
+    PageableHostMemoryManager,
+    RocmDeviceRuntime,
+    get_device_runtime,
+    get_host_memory_manager,
+    list_device_runtimes,
+    register_device_runtime,
+    register_host_memory_manager,
+)
 
 _BACKENDS: dict[str, Type[ExecutionBackend]] = {}
 
@@ -50,7 +67,22 @@ __all__ = [
     "recommend_topology_from_snapshot",
     "resolve_runtime_policy",
     "ComfyKitchenBackend",
+    "CommBackend",
+    "CpuDeviceRuntime",
+    "CudaDeviceRuntime",
+    "CudaHostMemoryManager",
+    "DeviceRuntime",
+    "HostMemoryManager",
+    "KernelDispatcher",
+    "MpsDeviceRuntime",
+    "PageableHostMemoryManager",
+    "RocmDeviceRuntime",
+    "get_device_runtime",
+    "get_host_memory_manager",
+    "list_device_runtimes",
     "register_backend",
+    "register_device_runtime",
+    "register_host_memory_manager",
     "get_backend",
     "list_backends",
 ]

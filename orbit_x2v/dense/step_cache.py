@@ -49,8 +49,12 @@ class DenseStepCache:
         self._lock = threading.Lock()
         self._installed = False
 
-    def _state(self) -> dict[str, Any]:
-        st = getattr(self._tls, "state", None)
+    def _state(self, branch_key: Any = "__default__") -> dict[str, Any]:
+        states = getattr(self._tls, "states", None)
+        if states is None:
+            states = {}
+            self._tls.states = states
+        st = states.get(branch_key)
         if st is None:
             st = {
                 "prev_b0": None,
@@ -61,16 +65,36 @@ class DenseStepCache:
                 "steps_total": 0,
                 "steps_cached": 0,
             }
-            self._tls.state = st
+            states[branch_key] = st
         return st
 
+    def _resolve_branch_key(self, transformer_options: dict[str, Any] | None) -> Any:
+        opts = transformer_options or {}
+        if "cond_or_uncond" in opts and opts["cond_or_uncond"] is not None:
+            val = opts["cond_or_uncond"]
+            if isinstance(val, (list, tuple)):
+                return ("cfg", tuple(int(x) for x in val))
+            return ("cfg", str(val))
+        cur_sigma_t = opts.get("sigmas")
+        if cur_sigma_t is not None and hasattr(cur_sigma_t, "numel") and cur_sigma_t.numel() >= 1:
+            cur_s = round(float(cur_sigma_t.flatten()[0].item()), 6)
+            last_s = getattr(self._tls, "last_anon_sigma", None)
+            slot = getattr(self._tls, "last_anon_slot", 0)
+            if last_s is not None and abs(cur_s - last_s) <= 1e-6:
+                slot += 1
+            else:
+                slot = 0
+            self._tls.last_anon_sigma = cur_s
+            self._tls.last_anon_slot = slot
+            return ("slot", slot)
+        return "__default__"
+
     def reset(self) -> None:
-        st = self._state()
-        st["prev_b0"] = None
-        st["cached_residual"] = None
-        st["consec_skips"] = 0
-        st["call_idx"] = 0
-        st["prev_sigma"] = None
+        states = getattr(self._tls, "states", None)
+        if isinstance(states, dict):
+            states.clear()
+        self._tls.last_anon_sigma = None
+        self._tls.last_anon_slot = 0
 
     @property
     def stats(self) -> StepCacheStats:
@@ -143,7 +167,8 @@ class DenseStepCache:
         import comfy.ldm.minimax.model as mm_model
         from .streaming import _cuda_device_ctx
 
-        st = self._state()
+        branch_key = self._resolve_branch_key(transformer_options)
+        st = self._state(branch_key)
         step_idx, total_steps = self._resolve_step_progress(transformer_options, st, self.default_total_steps)
         in_tail = total_steps is not None and step_idx >= max(0, total_steps - self.tail_steps)
 

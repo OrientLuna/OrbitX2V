@@ -39,6 +39,9 @@ class AcceleratorDevice:
     relative_perf_score: float = 1.0
     interconnect: str = "pcie"
     h2d_gbps: float | None = None
+    torch_device_type: str = "cuda"
+    fp8_dtype: str | None = None
+    visible_devices_env_var: str = "CUDA_VISIBLE_DEVICES"
     extra: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -250,6 +253,9 @@ class CudaProbePlugin(AcceleratorProbePlugin):
                     relative_perf_score=perf,
                     interconnect="unified" if is_uma else "pcie",
                     h2d_gbps=bw_gbps,
+                    torch_device_type="cuda",
+                    fp8_dtype="float8_e4m3fn" if (cc >= (8, 9)) else None,
+                    visible_devices_env_var="CUDA_VISIBLE_DEVICES",
                     extra={"uma_reason": uma_reason, "is_integrated": is_int},
                 )
             )
@@ -257,7 +263,6 @@ class CudaProbePlugin(AcceleratorProbePlugin):
         p2p_matrix: tuple[tuple[bool, ...], ...] | None = None
         if len(devices) >= 2:
             rows: list[tuple[bool, ...]] = []
-            has_p2p = False
             for d_i in devices:
                 row: list[bool] = []
                 for d_j in devices:
@@ -268,18 +273,22 @@ class CudaProbePlugin(AcceleratorProbePlugin):
                             can_peer = bool(torch.cuda.can_device_access_peer(d_i.index, d_j.index))
                         except Exception:
                             can_peer = False
-                        if can_peer:
-                            has_p2p = True
                         row.append(can_peer)
                 rows.append(tuple(row))
             p2p_matrix = tuple(rows)
-            if has_p2p:
-                devices = [
-                    AcceleratorDevice(
-                        **{**d.to_dict(), "interconnect": "nvlink_or_p2p" if not d.is_unified_memory else d.interconnect}
-                    )
-                    for d in devices
-                ]
+            devices = [
+                AcceleratorDevice(
+                    **{
+                        **d.to_dict(),
+                        "interconnect": (
+                            "nvlink_or_p2p"
+                            if (not d.is_unified_memory and any(p2p_matrix[idx][j] for j in range(len(devices)) if j != idx))
+                            else d.interconnect
+                        ),
+                    }
+                )
+                for idx, d in enumerate(devices)
+            ]
 
         topo_kind, topo_reason = classify_hardware_topology(devices)
         return HardwareSnapshot(
@@ -347,6 +356,9 @@ class RocmProbePlugin(AcceleratorProbePlugin):
                     relative_perf_score=perf,
                     interconnect="unified" if is_uma else "pcie",
                     h2d_gbps=None,
+                    torch_device_type="cuda",
+                    fp8_dtype="float8_e4m3fnuz" if (arch >= (9, 4)) else None,
+                    visible_devices_env_var="HIP_VISIBLE_DEVICES",
                     extra={"hip_version": str(getattr(torch.version, "hip", ""))},
                 )
             )
@@ -354,7 +366,6 @@ class RocmProbePlugin(AcceleratorProbePlugin):
         p2p_matrix: tuple[tuple[bool, ...], ...] | None = None
         if len(devices) >= 2:
             rows: list[tuple[bool, ...]] = []
-            has_p2p = False
             for d_i in devices:
                 row: list[bool] = []
                 for d_j in devices:
@@ -365,18 +376,22 @@ class RocmProbePlugin(AcceleratorProbePlugin):
                             can_peer = bool(torch.cuda.can_device_access_peer(d_i.index, d_j.index))
                         except Exception:
                             can_peer = False
-                        if can_peer:
-                            has_p2p = True
                         row.append(can_peer)
                 rows.append(tuple(row))
             p2p_matrix = tuple(rows)
-            if has_p2p:
-                devices = [
-                    AcceleratorDevice(
-                        **{**d.to_dict(), "interconnect": "xgmi" if not d.is_unified_memory else d.interconnect}
-                    )
-                    for d in devices
-                ]
+            devices = [
+                AcceleratorDevice(
+                    **{
+                        **d.to_dict(),
+                        "interconnect": (
+                            "xgmi"
+                            if (not d.is_unified_memory and any(p2p_matrix[idx][j] for j in range(len(devices)) if j != idx))
+                            else d.interconnect
+                        ),
+                    }
+                )
+                for idx, d in enumerate(devices)
+            ]
 
         topo_kind, topo_reason = classify_hardware_topology(devices)
         return HardwareSnapshot(
@@ -426,6 +441,9 @@ class MpsProbePlugin(AcceleratorProbePlugin):
             relative_perf_score=0.5,
             interconnect="unified",
             h2d_gbps=None,
+            torch_device_type="mps",
+            fp8_dtype=None,
+            visible_devices_env_var="",
         )
         topo_kind, topo_reason = classify_hardware_topology([dev])
         return HardwareSnapshot(

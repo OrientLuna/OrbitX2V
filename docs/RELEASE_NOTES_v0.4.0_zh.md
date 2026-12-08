@@ -13,7 +13,7 @@
 - **`load_pruned_diffusion_model` 与 `SVDQuantBypassLinear`**：原生加载异构剪枝宽度、混合 `W3A8/W4A8` 量化与 Rank-32 SVDQuant 低秩旁路权重。
 - **`load_safetensors_parallel`**：多线程只读 `mmap` safetensors 加载器（8.75 GiB / 1,356 张量实测 `~9.0 GiB/s`，逐字节无损）。
 - **`FixedSlotBlockStreamer` 与 `SequenceChunkedMLP`**：双槽固定地址异步预取环（`rel_l2 = 0.0`），将 33B Ref2VA 峰值压入 `9.02 GiB`（`keep=20`，`<12G`）与 `4.89 GiB`（`keep=0`，`<8G`），并使 Regen2K `1080p/2K` 落入 `12.92–14.06 GiB`。
-- **无头 CLI 与预设模板**：新增 `orbit-x2v dense`、[scripts/verify_16g.py](../scripts/verify_16g.py)，以及 `configs/minimini_h3_*_svdq_16g.json` 与 `configs/dense_h3_ref2va_{16g,12g,8g}.json`。
+- **无头 CLI 与预设模板**：新增 `orbit-x2v dense`、`orbit-x2v probe` 硬件与模型规划工具，以及 `configs/minimini_h3_*_svdq_16g.json` 与 `configs/dense_h3_ref2va_{16g,12g,8g}.json`。
 
 ### 2. 统一内存（`uma_resident`）自动支持（`orbit_x2v/uma.py`、`orbit_x2v/hardware.py`）
 - `torch` 延迟导入探测统一内存设备（确保未安装 PyTorch 时 `orbit-x2v info` 与 `orbit-x2v topology` 仍可运行）。

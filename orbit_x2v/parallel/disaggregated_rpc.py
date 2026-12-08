@@ -1,4 +1,4 @@
-"""Lightweight HTTP + safetensors binary RPC for LAN disaggregated Spark <-> GPU serving."""
+"""Lightweight HTTP + safetensors binary RPC for LAN disaggregated UMA <-> GPU serving."""
 
 from __future__ import annotations
 

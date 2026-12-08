@@ -27,7 +27,7 @@ def _check_pow2(val: int, name: str) -> None:
 
 if HAS_TRITON:
     # -----------------------------------------------------------------------
-    # Opt A: Fused AdaLN / RMSNorm -> BF16 & In-place Residual + Gate * RMSNorm
+    # Fused AdaLN / RMSNorm -> BF16 & In-place Residual + Gate * RMSNorm
     # -----------------------------------------------------------------------
     @triton.jit
     def _rmsnorm_adaln_to_bf16_kernel(
@@ -76,7 +76,7 @@ if HAS_TRITON:
         tl.store(out_ptr + row * stride_out + offs, (x + gate * normed).to(out_ptr.dtype.element_ty))
 
     # -----------------------------------------------------------------------
-    # Opt B: In-place Fused QK-RMSNorm + Complex RoPE
+    # In-place Fused QK-RMSNorm + Complex RoPE
     # -----------------------------------------------------------------------
     @triton.jit
     def _rmsnorm_rope_inplace_kernel(
@@ -115,7 +115,7 @@ if HAS_TRITON:
         tl.store(base_x + 2 * offs_h + 1, oo)
 
     # -----------------------------------------------------------------------
-    # Opt C: sm_89+ Triton SageAttention-FP8 Full (Smooth-K + Smooth-V + FP8 QK/PV)
+    # sm_89+ Triton SageAttention-FP8 Full (Smooth-K + Smooth-V + FP8 QK/PV)
     # -----------------------------------------------------------------------
     @triton.jit
     def _quant_bshd_to_bhsd_fp8_blk64_kernel(

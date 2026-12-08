@@ -319,12 +319,23 @@ def test_analytical_keep_gpu_blocks_and_streamed_step_cache_cpu(monkeypatch) -> 
                 h = blk(h, t_emb, mod_segments, None, transformer_options=transformer_options)
             return h
 
+    fake_comfy = types.ModuleType("comfy")
+    fake_ldm = types.ModuleType("comfy.ldm")
+    fake_mm_pkg = types.ModuleType("comfy.ldm.minimax")
     fake_mm = types.ModuleType("comfy.ldm.minimax.model")
     fake_mm.rope_rotation_table = lambda rf, dt: rf
-    monkeypatch.setitem(sys.modules, "comfy", types.ModuleType("comfy"))
-    monkeypatch.setitem(sys.modules, "comfy.ldm", types.ModuleType("comfy.ldm"))
-    monkeypatch.setitem(sys.modules, "comfy.ldm.minimax", types.ModuleType("comfy.ldm.minimax"))
+    fake_prefetch = types.ModuleType("comfy.model_prefetch")
+    fake_prefetch.make_prefetch_queue = lambda *a, **kw: None
+    fake_prefetch.prefetch_queue_pop = lambda *a, **kw: None
+    fake_comfy.ldm = fake_ldm
+    fake_comfy.model_prefetch = fake_prefetch
+    fake_ldm.minimax = fake_mm_pkg
+    fake_mm_pkg.model = fake_mm
+    monkeypatch.setitem(sys.modules, "comfy", fake_comfy)
+    monkeypatch.setitem(sys.modules, "comfy.ldm", fake_ldm)
+    monkeypatch.setitem(sys.modules, "comfy.ldm.minimax", fake_mm_pkg)
     monkeypatch.setitem(sys.modules, "comfy.ldm.minimax.model", fake_mm)
+    monkeypatch.setitem(sys.modules, "comfy.model_prefetch", fake_prefetch)
 
     dm = _ToyStreamDM()
     layout = types.SimpleNamespace(position_ids=torch.zeros(1, 2))
@@ -349,6 +360,203 @@ def test_analytical_keep_gpu_blocks_and_streamed_step_cache_cpu(monkeypatch) -> 
     finally:
         cache.uninstall()
         streamer.close()
+
+
+def test_runtime_abstractions_comfy_backend_and_edge_cases(monkeypatch, tmp_path) -> None:
+    import types
+    from orbit_x2v.adapters.wan22 import Wan22DualExpertAdapter, Wan22DualExpertConfig
+    from orbit_x2v.backends import (
+        BackendCapabilities,
+        CommBackend,
+        ComfyKitchenBackend,
+        KernelDispatcher,
+        get_device_runtime,
+        get_host_memory_manager,
+    )
+    from orbit_x2v.dense.fast_attention import _supports_sage_fp8
+    from orbit_x2v.dense.loader import SVDQuantBypassLinear
+    from orbit_x2v.dense.step_cache import DenseStepCache
+    from orbit_x2v.dense.streaming import FixedSlotBlockStreamer, SequenceChunkedMLP, install_sequence_chunked_mlp
+    from orbit_x2v.parallel.multi_gpu_pool import MultiGPUDenseWorkerPool
+
+    # 1. Non-CUDA Runtime abstractions & ROCm guard
+    assert get_device_runtime("cpu").backend_name == "cpu"
+    assert get_host_memory_manager("cpu").alloc_pinned(32, pin=False).numel() == 32
+    assert CommBackend.resolve_dist_backend("rocm") == "rccl"
+    assert CommBackend.resolve_dist_backend("npu") == "hccl"
+    assert CommBackend.resolve_dist_backend("xpu") == "xccl"
+    assert BackendCapabilities("test", ("rocm",), ("bf16",), supports_device_graph=True).supports_cuda_graph is True
+
+    monkeypatch.setattr(torch.version, "hip", "6.2.0", raising=False)
+    assert KernelDispatcher.supports_sage_fp8("cuda") is False
+    assert _supports_sage_fp8(torch.device("cuda:0"), torch.bfloat16, 128) is False
+
+    # 2. SequenceChunkedMLP handles 3D [B, S, D] tensors and generic `ffn` attribute
+    class _FFNBlk(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.ffn = torch.nn.Linear(8, 8)
+
+    class _GenericDM(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.transformer_blocks = torch.nn.ModuleList([_FFNBlk() for _ in range(2)])
+
+    gdm = _GenericDM()
+    assert install_sequence_chunked_mlp(gdm, chunk_size=3) == 2
+    x3d = torch.randn(2, 7, 8)
+    y3d = gdm.transformer_blocks[0].ffn(x3d)
+    assert torch.allclose(y3d, gdm.transformer_blocks[0].ffn.mlp(x3d), atol=1e-6)
+
+    # 3. FixedSlotBlockStreamer supports generic transformer_blocks + packs _lora_adapters + patches_replace
+    lin = SVDQuantBypassLinear(torch.nn.Linear(8, 8, bias=False))
+    lin._lora_adapters.append((torch.randn(2, 8), torch.randn(8, 2), 0.5, None))
+
+    class _PatchedBlk(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.lin = lin
+
+        def forward(self, h, t_emb, mod_segments, rope_freqs, transformer_options=None, attention=None):
+            return self.lin(h)
+
+    class _GenericH3(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.transformer_blocks = torch.nn.ModuleList([_PatchedBlk()])
+
+        def rope_freqs(self, pos_ids, device):
+            return pos_ids
+
+        def _run_blocks(self, h, t_emb, mod_segments, layout, transformer_options):
+            return h
+
+    fake_comfy = types.ModuleType("comfy")
+    fake_ldm = types.ModuleType("comfy.ldm")
+    fake_mm_pkg = types.ModuleType("comfy.ldm.minimax")
+    fake_mm = types.ModuleType("comfy.ldm.minimax.model")
+    fake_mm.rope_rotation_table = lambda rf, dt: rf
+    fake_prefetch = types.ModuleType("comfy.model_prefetch")
+    fake_prefetch.make_prefetch_queue = lambda *a, **kw: None
+    fake_prefetch.prefetch_queue_pop = lambda *a, **kw: None
+    fake_comfy.ldm = fake_ldm
+    fake_comfy.model_prefetch = fake_prefetch
+    fake_ldm.minimax = fake_mm_pkg
+    fake_mm_pkg.model = fake_mm
+    monkeypatch.setitem(sys.modules, "comfy", fake_comfy)
+    monkeypatch.setitem(sys.modules, "comfy.ldm", fake_ldm)
+    monkeypatch.setitem(sys.modules, "comfy.ldm.minimax", fake_mm_pkg)
+    monkeypatch.setitem(sys.modules, "comfy.ldm.minimax.model", fake_mm)
+    monkeypatch.setitem(sys.modules, "comfy.model_prefetch", fake_prefetch)
+
+    gh3 = _GenericH3()
+    st = FixedSlotBlockStreamer(gh3, keep_gpu_blocks=0, device="cpu", pin_host=False, pack_workers=1)
+    assert any(kind == "attr" and name == "_lora_adapters" for _s, kind, name, _o in st.slot_bindings[0][0])
+    replace_called: list[int] = []
+
+    def _replace_blk(args, extra):
+        replace_called.append(args["transformer_options"]["block_index"])
+        out = extra["original_block"](args)
+        out["img"] = out["img"] + 1.0
+        return out
+
+    layout = types.SimpleNamespace(position_ids=torch.zeros(1, 2))
+    out_rep = gh3._run_blocks(
+        torch.ones(2, 8),
+        None,
+        None,
+        layout,
+        {"patches_replace": {"dit": {("double_block", 0): _replace_blk}}},
+    )
+    assert replace_called == [0]
+    assert torch.allclose(out_rep, lin(torch.ones(2, 8)) + 1.0, atol=1e-6)
+    st.close()
+
+    # 4. DenseStepCache CFG branch isolation (cond vs uncond never corrupt each other)
+    class _DualCfgBlk(torch.nn.Module):
+        def forward(self, h, t_emb, mod_segments, rope_freqs, transformer_options=None, attention=None):
+            return h * 2.0
+
+    class _DualDM(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.blocks = torch.nn.ModuleList([_DualCfgBlk(), _DualCfgBlk()])
+
+        def rope_freqs(self, pos_ids, device):
+            return pos_ids
+
+        def _run_blocks(self, h, t_emb, mod_segments, layout, transformer_options):
+            return h
+
+    ddm = _DualDM()
+    sc = DenseStepCache(ddm, thresh=10.0, warmup_steps=1, tail_steps=0, max_consecutive_skips=2, total_steps=4).install()
+    try:
+        sigmas = torch.tensor([1.0, 0.75, 0.5, 0.25, 0.0])
+        # Step 0: cond passes x=1 -> out=4, cached_res=2; uncond passes x=10 -> out=40, cached_res=20
+        y_c0 = ddm._run_blocks(torch.ones(2, 4), None, None, layout, {"sample_sigmas": sigmas, "sigmas": sigmas[0:1], "cond_or_uncond": [0]})
+        y_u0 = ddm._run_blocks(torch.ones(2, 4) * 10.0, None, None, layout, {"sample_sigmas": sigmas, "sigmas": sigmas[0:1], "cond_or_uncond": [1]})
+        assert torch.allclose(y_c0, torch.ones(2, 4) * 4.0)
+        assert torch.allclose(y_u0, torch.ones(2, 4) * 40.0)
+        # Step 1 (cached hit): each branch uses its own residual!
+        y_c1 = ddm._run_blocks(torch.ones(2, 4), None, None, layout, {"sample_sigmas": sigmas, "sigmas": sigmas[1:2], "cond_or_uncond": [0]})
+        y_u1 = ddm._run_blocks(torch.ones(2, 4) * 10.0, None, None, layout, {"sample_sigmas": sigmas, "sigmas": sigmas[1:2], "cond_or_uncond": [1]})
+        assert torch.allclose(y_c1, torch.ones(2, 4) * 4.0)
+        assert torch.allclose(y_u1, torch.ones(2, 4) * 40.0)
+    finally:
+        sc.uninstall()
+
+    # 5. ComfyKitchenBackend "all", profile forwarding, truthful capabilities, release closes runner
+    ckpt_dummy = tmp_path / "dummy.safetensors"
+    ckpt_dummy.write_bytes(b"{}")
+    ckb = ComfyKitchenBackend()
+    assert ckb.capabilities.supports_ulysses_sp is False
+    assets = ckb.resolve_assets({"unet_path": str(ckpt_dummy), "keep_gpu_blocks": "all", "mlp_chunk_size": 0})
+    assert assets["keep_gpu_blocks"] == "all" and assets["chunk_size"] == 0
+    gen_calls: list[dict] = []
+
+    class _FakeRunner:
+        def generate(self, **kw):
+            gen_calls.append(kw)
+            return {"ok": True}
+
+        def close(self):
+            gen_calls.append({"closed": True})
+
+    inst = {"runner": _FakeRunner(), "assets": assets, "streamer": None}
+    prof = ckb.prepare_profile(inst, ckb.canonicalize_request({"prompt": "hi", "output_mp4": "out.mp4"}))
+    ckb.execute(inst, prof, ckb.canonicalize_request({"prompt": "hi", "output_mp4": "out.mp4"}))
+    ckb.release(inst)
+    assert gen_calls[0]["keep_gpu_blocks"] == "all" and gen_calls[0]["mlp_chunk_size"] == 0
+    assert gen_calls[-1] == {"closed": True}
+
+    # 6. MultiGPUDenseWorkerPool fails fast on dead worker instead of deadlocking
+    import queue as py_queue
+    pool = object.__new__(MultiGPUDenseWorkerPool)
+    pool.gpu_ids = [0]
+    pool._started = True
+    pool._job_q = py_queue.Queue()
+    pool._res_q = py_queue.Queue()
+    pool._procs = [types.SimpleNamespace(pid=99999, exitcode=-9, is_alive=lambda: False, join=lambda timeout=None: None, terminate=lambda: None)]
+    try:
+        pool.map_jobs([{"unet_path": "a", "prompt": "p", "output_mp4": "o"}])
+        assert False, "Expected RuntimeError when worker died"
+    except RuntimeError as exc:
+        assert "died" in str(exc).lower()
+
+    # 7. Wan22DualExpertAdapter reads current_stream dynamically
+    class _ToyMod(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.blocks = torch.nn.ModuleList([torch.nn.Linear(4, 4), torch.nn.Linear(4, 4)])
+
+        def forward(self, x):
+            for b in self.blocks:
+                x = b(x)
+            return x
+
+    wan = Wan22DualExpertAdapter(_ToyMod(), _ToyMod(), Wan22DualExpertConfig(vram_budget_gb=8.0, keep_gpu_blocks=1), device="cpu", pin_host=False)
+    assert wan(950, torch.ones(1, 4)).shape == (1, 4)
+    wan.close()
 
 
 if __name__ == "__main__":

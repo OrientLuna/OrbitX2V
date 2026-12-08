@@ -20,11 +20,17 @@ class BackendCapabilities:
     device_types: tuple[str, ...]
     precisions: tuple[str, ...]
     supports_cuda_graph: bool = False
+    supports_device_graph: bool = False
     supports_fixed_slot_streaming: bool = False
     supports_shared_weight_concurrency: bool = False
     supports_ulysses_sp: bool = False
     supports_moe_ep: bool = False
     supports_unified_memory: bool = False
+
+    def __post_init__(self) -> None:
+        graph_cap = bool(self.supports_cuda_graph or self.supports_device_graph)
+        object.__setattr__(self, "supports_cuda_graph", graph_cap)
+        object.__setattr__(self, "supports_device_graph", graph_cap)
 
 
 @dataclass(frozen=True)
@@ -47,8 +53,8 @@ class ParallelTopology:
 class SharedWeightWorkerPool:
     """Describes intra-GPU shared-weight multi-stream concurrency for throughput multiplication.
 
-    With an 8.75 GiB distilled H3 checkpoint on a 32 GiB (RTX 5090) or 48 GiB (RTX 4090 / Pro 5500)
-    GPU, one copy of the read-only DiT weights can serve 2-4 independent CUDA-stream requests
+    With an 8.75 GiB distilled H3 checkpoint on a 32 GiB or 48 GiB workstation/prosumer GPU,
+    one copy of the read-only DiT weights can serve 2-4 independent accelerator-stream requests
     simultaneously, avoiding duplicated weight VRAM and amortizing PCIe/weight-fetch pressure.
     """
 
@@ -136,7 +142,7 @@ def recommend_topology(profile: str, *, workload: str = "h3_576p") -> ParallelTo
             dp_replicas=1,
             shared_weight_workers_per_gpu=1,
             disaggregated_stages=("uma_128g_encoder_ref_vae_pool", "discrete_dit_compute_pool"),
-            notes="Zero-offload 128G residency; bandwidth-bound -> quantized + cached kernels yield 2-3x speedup.",
+            notes="Zero-offload 128G unified-memory residency; bandwidth-bound -> quantized + cached kernels yield 2-3x speedup.",
         )
 
     if key == "heterogeneous_dual_pcie":
@@ -162,11 +168,12 @@ def recommend_topology_from_snapshot(hw: Any, *, workload: str = "h3_576p") -> P
     from ..plugins.recommender import recommend_best_plan
 
     wl_map = {
-        "h3_576p": "minimax_h3_svdq_576p",
-        "h3_1080p": "minimax_h3_svdq_1080p",
-        "h3_2k": "minimax_h3_svdq_1080p",
+        "h3_576p": ("minimax_h3_svdq_576p", {}),
+        "h3_1080p": ("minimax_h3_svdq_1080p", {}),
+        "h3_2k": ("minimax_h3_svdq_1080p", {"width": 2048, "height": 1152, "num_frames": 124}),
     }
-    spec = get_builtin_workload_spec(wl_map.get(workload, "minimax_h3_svdq_576p"))
+    wl_key, dim_kw = wl_map.get(workload, ("minimax_h3_svdq_576p", {}))
+    spec = get_builtin_workload_spec(wl_key, **dim_kw)
     best = recommend_best_plan(hw, spec)
     n_dev = len(getattr(hw, "devices", ()))
     min_vram = min((float(d.vram_total_gib) for d in hw.devices), default=0.0)

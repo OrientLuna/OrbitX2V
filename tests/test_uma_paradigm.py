@@ -117,9 +117,9 @@ def test_resolve_keep_gpu_blocks_and_presets() -> None:
 
     presets_dir = REPO_ROOT / "configs"
     expected = (
-        "uma_spark_h3_nvfp4_resident.json",
-        "uma_spark_moe_zero_swap_cache.json",
-        "uma_spark_disagg_hub.json",
+        "uma_128g_h3_nvfp4_resident.json",
+        "uma_128g_moe_zero_swap_cache.json",
+        "uma_128g_disagg_hub.json",
     )
     for name in expected:
         p = presets_dir / name
@@ -158,10 +158,12 @@ def test_resolve_stage_reserve_and_uma_mem_patch() -> None:
 
 
 def test_cli_dense_vae_and_uma_resident_resolution() -> None:
-    from orbit_x2v.cli import _resolve_dense_vae_and_resident_opts
+    from orbit_x2v.cli import _load_preset, _resolve_dense_vae_and_resident_opts
 
-    # Updated preset
-    cfg = json.loads((REPO_ROOT / "configs/uma_spark_h3_nvfp4_resident.json").read_text(encoding="utf-8"))
+    # Updated preset + legacy uma_spark_* filename alias
+    cfg = json.loads((REPO_ROOT / "configs/uma_128g_h3_nvfp4_resident.json").read_text(encoding="utf-8"))
+    cfg_alias = _load_preset("configs/uma_spark_h3_nvfp4_resident.json")
+    assert cfg_alias["name"] == cfg["name"]
     v_vae, f_vae, res = _resolve_dense_vae_and_resident_opts(cfg, video_vae_arg=None, fast_vae_arg=None, resident_arg=False)
     assert v_vae == "minimax_h3_video_vae_fp16.safetensors"
     assert f_vae == "fast_h3_vae_noncausal_24l_bf16.safetensors"
@@ -178,6 +180,56 @@ def test_cli_dense_vae_and_uma_resident_resolution() -> None:
     assert lv == "minimax_h3_video_vae_fp16.safetensors"
     assert lf == "fast_h3_vae_noncausal_24l_bf16.safetensors"
     assert lr is True
+
+
+def test_uma_p0_discrete_64g_no_misclass_small_uma_staged_and_per_device_patch() -> None:
+    from unittest import mock
+    from orbit_x2v.dense.runner import resolve_stage_reserve_vram_gb
+    from orbit_x2v.uma import install_uma_mem_info_patch, uninstall_uma_mem_info_patch
+
+    # 1. Discrete 80G / 96G GPUs on 80G / 96G hosts MUST NOT be misclassified as UMA
+    is_uma_h100, _ = classify_uma_hardware(
+        gpu_name="NVIDIA H100 80GB HBM3",
+        is_integrated=False,
+        gpu_total_bytes=80 * (1024**3),
+        host_total_bytes=80 * (1024**3),
+        sm_major=9,
+        sm_minor=0,
+    )
+    assert is_uma_h100 is False
+
+    # 2. Small 24G integrated UMA switches automatically to uma_staged_resident with offload=True
+    with mock.patch(
+        "orbit_x2v.uma.detect_unified_memory",
+        return_value=(True, {"is_uma": True, "gpu_total_gib": 24.0, "reason": "small APU"}),
+    ):
+        small_pol = resolve_runtime_policy(0)
+        assert small_pol.paradigm == "uma_staged_resident"
+        assert small_pol.offload is True
+        assert small_pol.sequence_chunked_mlp is True
+        assert small_pol.tiled_vae is True
+
+    # 3. install_uma_mem_info_patch isolates ONLY UMA device index on hybrid systems
+    fake_orig = mock.MagicMock(side_effect=lambda dev=None: (2 * (1024**3), 24 * (1024**3)))
+    with (
+        mock.patch.object(torch.cuda, "is_available", return_value=True),
+        mock.patch.object(torch.cuda, "current_device", return_value=1),
+        mock.patch.object(torch.cuda, "mem_get_info", fake_orig),
+        mock.patch("orbit_x2v.uma.detect_unified_memory", return_value=(True, {"is_uma": True, "device_index": 0})),
+        mock.patch("orbit_x2v.uma.effective_uma_free_bytes", return_value=18 * (1024**3)),
+    ):
+        assert install_uma_mem_info_patch(0, headroom_gib=4.0) is True
+        free_uma, _ = torch.cuda.mem_get_info(0)
+        free_disc, _ = torch.cuda.mem_get_info(1)
+        free_cur, _ = torch.cuda.mem_get_info(None)  # current_device() == 1 -> discrete untouched!
+        assert free_uma == 18 * (1024**3)
+        assert free_disc == 2 * (1024**3)
+        assert free_cur == 2 * (1024**3)
+        uninstall_uma_mem_info_patch()
+
+    # 4. 8 GiB cards get nonzero Stage-1 & Stage-2 reserve (no max(8.0) hard floor break)
+    assert resolve_stage_reserve_vram_gb(8.0, 8.0, stage=1, runtime_paradigm="discrete_offload") == 2.0
+    assert resolve_stage_reserve_vram_gb(8.0, 8.0, stage=2, runtime_paradigm="discrete_offload") == 0.8
 
 
 if __name__ == "__main__":

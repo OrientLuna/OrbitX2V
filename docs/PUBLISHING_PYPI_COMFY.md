@@ -13,12 +13,12 @@ The workflow `.github/workflows/publish-pypi.yml` is already included in `OrbitX
    - **Workflow name**: `publish-pypi.yml`
    - **Environment name**: *(leave blank)*
 2. Commit and push `.github/workflows/publish-pypi.yml` (plus updated `pyproject.toml` and `MANIFEST.in`) to `OrientLuna/OrbitX2V` `main`.
-3. Either **Publish a GitHub Release** (e.g. `v0.4.0`) or manually run **Actions → Publish orbit-x2v to PyPI → Run workflow**.
+3. Either **Publish a GitHub Release** (e.g. `v0.4.2`) or manually run **Actions → Publish orbit-x2v to PyPI → Run workflow**.
    GitHub builds the wheel/sdist cleanly in CI and publishes directly to `https://pypi.org/project/orbit-x2v/` via OIDC without storing any password or token!
 
 ### Option B: Manual Upload with `twine`
 
-Local builds (`orbit_x2v-0.4.0.tar.gz` and `orbit_x2v-0.4.0-py3-none-any.whl`) are built into `dist/` by `python -m build`.
+Local builds (`orbit_x2v-0.4.2.tar.gz` and `orbit_x2v-0.4.2-py3-none-any.whl`) are built into `dist/` by `python -m build`.
 ```bash
 pip install --upgrade twine
 twine check dist/*
@@ -37,8 +37,8 @@ orbit-x2v --help
 
 ## 2. Publish `ComfyUI-OrbitX2V` to GitHub & Comfy Registry
 
-Once `orbit-x2v==0.4.0` is live on PyPI:
-1. Push the standalone `ComfyUI-OrbitX2V` directory to `git@github.com:OrientLuna/ComfyUI-OrbitX2V.git` (`main` + tag `v0.4.0`).
+Once `orbit-x2v==0.4.2` is live on PyPI:
+1. Push the standalone `ComfyUI-OrbitX2V` directory to `git@github.com:OrientLuna/ComfyUI-OrbitX2V.git` (`main` + tag `v0.4.2`).
 2. Register publisher `orientluna` at [registry.comfy.org](https://registry.comfy.org), create an API key, and store it as GitHub Actions Secret `REGISTRY_ACCESS_TOKEN` in `OrientLuna/ComfyUI-OrbitX2V`.
 3. Trigger `.github/workflows/publish.yml` (or bump `version` in `pyproject.toml` on `main`). Users can then install via `comfy node install comfyui-orbitx2v` or ComfyUI-Manager!
 

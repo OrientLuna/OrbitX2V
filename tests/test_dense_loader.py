@@ -511,7 +511,83 @@ def test_rotational_storage_disables_parallel_loader(monkeypatch, tmp_path) -> N
     assert loader_mod._should_use_parallel_loader(ckpt, 8) is False
 
     monkeypatch.setattr(loader_mod, "_is_rotational_storage", lambda _p: False)
+    monkeypatch.setattr(loader_mod, "detect_storage_kind", lambda _p: "unknown")
+    assert loader_mod._should_use_parallel_loader(ckpt, 8) is False
+
+    monkeypatch.setattr(loader_mod, "detect_storage_kind", lambda _p: "non_rotational")
     assert loader_mod._should_use_parallel_loader(ckpt, 8) is True
+
+
+def test_load_pruned_diffusion_model_fails_fast_on_unresolved_svdquant_lora(monkeypatch, tmp_path) -> None:
+    import types
+    import pytest
+    import orbit_x2v.dense.loader as loader_mod
+
+    ckpt = tmp_path / "dummy_non_blocks.safetensors"
+    ckpt.write_bytes(b"1234")
+
+    fake_sd = {
+        "custom_proj.weight": torch.zeros(4, 4),
+        "missing_sub.proj.lora_A": torch.zeros(2, 4),
+        "missing_sub.proj.lora_B": torch.zeros(4, 2),
+    }
+
+    comfy_pkg = types.ModuleType("comfy")
+    comfy_pkg.utils = types.SimpleNamespace(
+        load_torch_file=lambda _p, return_metadata=True: (dict(fake_sd), {"orbit_x2v_svdquant": '{"rank":2,"alpha":2}'}),
+        convert_old_quants=lambda sd, _p, metadata=None: (sd, metadata),
+        state_dict_prefix_replace=lambda sd, _m, filter_keys=True: sd,
+        calculate_parameters=lambda _sd: 16,
+        weight_dtype=lambda _sd: torch.bfloat16,
+    )
+    comfy_pkg.model_detection = types.SimpleNamespace(
+        unet_prefix_from_state_dict=lambda _sd: "",
+        model_config_from_unet=lambda _sd, _p, metadata=None: types.SimpleNamespace(
+            supported_inference_dtypes=[torch.bfloat16],
+            quant_config=None,
+            unet_config={},
+            optimizations={},
+            custom_operations=None,
+            set_inference_dtype=lambda *_a, **_kw: None,
+            get_model=lambda _sd, _p: types.SimpleNamespace(
+                diffusion_model=torch.nn.Module(),  # has NO .blocks and NO missing_sub
+                manual_cast_dtype=None,
+                to=lambda *_a, **_kw: None,
+                load_model_weights=lambda sd, _p, assign=False: sd.clear(),
+            ),
+        ),
+    )
+    comfy_pkg.model_management = types.SimpleNamespace(
+        get_torch_device=lambda: torch.device("cpu"),
+        unet_offload_device=lambda: torch.device("cpu"),
+        unet_dtype=lambda **_kw: torch.bfloat16,
+        unet_manual_cast=lambda *_a, **_kw: None,
+        is_device_cpu=lambda _d: True,
+        archive_model_dtypes=lambda _m: None,
+        module_size=lambda _m: 64,
+    )
+    comfy_pkg.model_patcher = types.SimpleNamespace(
+        CoreModelPatcher=lambda m, **_kw: types.SimpleNamespace(model=m, is_dynamic=lambda: False),
+        ModelPatcher=lambda m, **_kw: types.SimpleNamespace(model=m, is_dynamic=lambda: False),
+    )
+    comfy_pkg.ops = types.SimpleNamespace(pick_operations=lambda *_a, **_kw: None)
+    comfy_pkg.storage = types.SimpleNamespace(state_dict_fast_disk=lambda _sd: False)
+
+    for k, v in {
+        "comfy": comfy_pkg,
+        "comfy.utils": comfy_pkg.utils,
+        "comfy.model_detection": comfy_pkg.model_detection,
+        "comfy.model_management": comfy_pkg.model_management,
+        "comfy.model_patcher": comfy_pkg.model_patcher,
+        "comfy.ops": comfy_pkg.ops,
+        "comfy.storage": comfy_pkg.storage,
+    }.items():
+        monkeypatch.setitem(sys.modules, k, v)
+    monkeypatch.setattr(loader_mod, "_should_use_parallel_loader", lambda _p, _w: False)
+    monkeypatch.setattr(loader_mod, "validate_h3_checkpoint_runtime", lambda *_a: None)
+
+    with pytest.raises(RuntimeError, match="Cannot attach SVDQuant bypass module"):
+        loader_mod.load_pruned_diffusion_model(ckpt, parallel_workers=1)
 
 
 if __name__ == "__main__":

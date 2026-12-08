@@ -38,12 +38,11 @@ class DenseSageFP8Handle:
 
 
 def _supports_sage_fp8(device: torch.device, dtype: torch.dtype, head_dim: int) -> bool:
-    if device.type != "cuda" or dtype != torch.bfloat16:
+    if dtype != torch.bfloat16 or head_dim not in (64, 128):
         return False
-    if head_dim not in (64, 128):
-        return False
-    major, minor = torch.cuda.get_device_capability(device)
-    return (major, minor) >= (8, 9)
+    from ..backends.runtime import KernelDispatcher
+
+    return KernelDispatcher.supports_sage_fp8(device)
 
 
 def install_dense_sage_fp8(model_patcher: Any, *, min_seq_len: int = 512) -> DenseSageFP8Handle:
@@ -69,21 +68,22 @@ def install_dense_sage_fp8(model_patcher: Any, *, min_seq_len: int = 512) -> Den
         def _make_forward(mod: Any, orig_fn: Any):
             def _sage_forward(self_attn: Any, x: torch.Tensor, rope_freqs: Any = None, transformer_options: dict[str, Any] = {}):
                 s = int(x.shape[0])
-                if s < min_s or comfy.model_management.in_training or not _supports_sage_fp8(x.device, x.dtype, int(self_attn.head_dim)):
+                # Preserve gate_compress (Ref2VA), short sequences, non-NVIDIA/ROCm, and attn1 patches via original forward.
+                if (
+                    getattr(self_attn, "to_gate_compress", None) is not None
+                    or s < min_s
+                    or comfy.model_management.in_training
+                    or not _supports_sage_fp8(x.device, x.dtype, int(self_attn.head_dim))
+                ):
                     return orig_fn(x, rope_freqs=rope_freqs, transformer_options=transformer_options)
-                # Preserve non-trivial attention patches if the caller supplied any
                 patches_replace = transformer_options.get("patches_replace", {}) if isinstance(transformer_options, dict) else {}
-                if patches_replace.get("attn1") or patches_replace.get("dit"):
-                    # Check specifically for attention replacements; dit block replacement already dispatches here.
-                    if patches_replace.get("attn1"):
-                        return orig_fn(x, rope_freqs=rope_freqs, transformer_options=transformer_options)
+                if patches_replace.get("attn1"):
+                    return orig_fn(x, rope_freqs=rope_freqs, transformer_options=transformer_options)
 
-                dev_ctx = (
-                    torch.cuda.device(x.device)
-                    if (x.is_cuda and x.device.index is not None and torch.cuda.current_device() != x.device.index)
-                    else nullcontext()
-                )
-                with dev_ctx:
+                from ..backends.runtime import get_device_runtime
+
+                rt = get_device_runtime(x.device)
+                with rt.device_context(x.device):
                     h = int(self_attn.heads)
                     d = int(self_attn.head_dim)
                     qkv = self_attn.qkv_proj(x)

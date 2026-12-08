@@ -54,9 +54,10 @@ class Wan22DualExpertAdapter:
             "low": low_noise_expert,
         }
         self.config = config or Wan22DualExpertConfig()
-        self.device = torch.device(
-            device if device is not None else ("cuda" if torch.cuda.is_available() else "cpu")
-        )
+        from ..backends.runtime import get_device_runtime
+
+        self.runtime = get_device_runtime(device if device is not None else "auto")
+        self.device = self.runtime.normalize_device(device)
         self.is_cuda = self.device.type == "cuda"
         self.pin_host = bool(pin_host and self.is_cuda)
 
@@ -101,23 +102,20 @@ class Wan22DualExpertAdapter:
         self._hook_mode = False
 
     def _attach_generic_block_hooks(self, mod: torch.nn.Module, streamer: FixedSlotBlockStreamer) -> None:
-        """Drive FixedSlotBlockStreamer on modules that iterate ``self.blocks`` without ``_run_blocks``."""
-        blocks = getattr(mod, "blocks", None)
+        """Drive FixedSlotBlockStreamer on modules that iterate ``blocks``/``transformer_blocks`` without ``_run_blocks``."""
+        blocks = streamer._blocks
         if blocks is None or streamer.keep >= streamer.n_blocks:
             return
         self._hook_mode = True
         keep = streamer.keep
         n_blocks = streamer.n_blocks
-        compute_stream = torch.cuda.current_stream(self.device) if self.is_cuda else None
 
         def make_pre(idx: int):
             def _pre(_blk: torch.nn.Module, _inputs: Any) -> None:
                 slot = idx % 2
-                if idx == keep:
-                    # Wait only if not prefetched at start of forward
-                    pass
-                if self.is_cuda and compute_stream is not None:
-                    compute_stream.wait_event(streamer.ev_h2d_done[slot])
+                cur_stream = self.runtime.current_stream(self.device) if self.is_cuda else None
+                if self.is_cuda and cur_stream is not None:
+                    cur_stream.wait_event(streamer.ev_h2d_done[slot])
                 if idx + 1 < n_blocks:
                     streamer._fill_slot(idx + 1, (idx + 1) % 2)
                 streamer._bind_slot(idx, slot)
@@ -126,8 +124,9 @@ class Wan22DualExpertAdapter:
 
         def make_post(idx: int):
             def _post(_blk: torch.nn.Module, _inputs: Any, _outputs: Any) -> None:
-                if self.is_cuda and compute_stream is not None:
-                    streamer.ev_compute_done[idx % 2].record(compute_stream)
+                cur_stream = self.runtime.current_stream(self.device) if self.is_cuda else None
+                if self.is_cuda and cur_stream is not None:
+                    streamer.ev_compute_done[idx % 2].record(cur_stream)
 
             return _post
 
@@ -146,8 +145,7 @@ class Wan22DualExpertAdapter:
         if self.device.type != "cpu":
             mod.to("cpu")
             gc.collect()
-            if self.is_cuda:
-                torch.cuda.empty_cache()
+            self.runtime.empty_cache()
         self._active_name = None
 
     def _activate(self, target: Literal["high", "low"]) -> None:
@@ -203,8 +201,9 @@ class Wan22DualExpertAdapter:
             st._fill_slot(st.keep, st.keep % 2)
         out = mod(*args, **kwargs)
         if st is not None and self._hook_mode and self.is_cuda and st.keep < st.n_blocks:
-            cur = torch.cuda.current_stream(self.device)
-            cur.wait_stream(st.copy_stream)
+            cur = self.runtime.current_stream(self.device)
+            if cur is not None:
+                cur.wait_stream(st.copy_stream)
         return out
 
     __call__ = forward

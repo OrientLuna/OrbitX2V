@@ -35,6 +35,12 @@ def _load_preset(preset_path: str | None) -> dict[str, Any]:
         alt = cfg_dir.parent / p if p.parts[:1] == ("configs",) else cfg_dir / p.name
         if alt.exists():
             return json.loads(alt.read_text(encoding="utf-8"))
+        # Legacy alias: uma_spark_*.json -> uma_128g_*.json
+        if p.name.startswith("uma_spark_"):
+            alias_name = p.name.replace("uma_spark_", "uma_128g_", 1)
+            alias = cfg_dir / alias_name
+            if alias.exists():
+                return json.loads(alias.read_text(encoding="utf-8"))
     raise FileNotFoundError(f"Preset config not found: {p}")
 
 
@@ -106,6 +112,19 @@ def _cmd_info(_args: argparse.Namespace) -> None:
     print(json.dumps(payload, indent=2))
 
 
+def _default_dims_for_family(family: Any) -> tuple[int, int, int]:
+    fid = str(getattr(family, "family_id", ""))
+    if fid == "minimax_h3_image":
+        return 1024, 1024, 1
+    if fid == "lingbot_moe":
+        return 832, 480, 25
+    if fid == "magi2_moe":
+        return 960, 540, 49
+    if fid == "wan22_dense":
+        return 1280, 720, 81
+    return 1024, 576, 124
+
+
 def _scan_safetensors_dir(
     root_dir: Path,
     *,
@@ -122,6 +141,7 @@ def _scan_safetensors_dir(
         raise FileNotFoundError(f"Scan directory not found: {root_dir}")
 
     found: list[Path] = []
+    sharded_dirs: set[Path] = set()
     for cur_root, dirnames, filenames in os.walk(base):
         cur_path = Path(cur_root)
         rel_parts = cur_path.relative_to(base).parts
@@ -129,6 +149,11 @@ def _scan_safetensors_dir(
             dirnames[:] = []
         else:
             dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+        indexes = sorted(f for f in filenames if not f.startswith(".") and f.endswith(".safetensors.index.json"))
+        if indexes:
+            found.append(cur_path / indexes[0])
+            sharded_dirs.add(cur_path)
+            continue
         for fname in sorted(filenames):
             if fname.startswith(".") or not fname.endswith(".safetensors"):
                 continue
@@ -139,11 +164,12 @@ def _scan_safetensors_dir(
         try:
             sig = inspect_safetensors_signature(ckpt_p)
             family, confidence = detect_model_family(sig)
+            dw, dh, df = _default_dims_for_family(family)
             spec = family.build_workload_spec(
                 sig,
-                width=int(width) if width is not None else (832 if family.arch_type == "moe_dit" else 1024),
-                height=int(height) if height is not None else (480 if family.arch_type == "moe_dit" else 576),
-                num_frames=int(frames) if frames is not None else (25 if family.arch_type == "moe_dit" else 124),
+                width=int(width) if width is not None else dw,
+                height=int(height) if height is not None else dh,
+                num_frames=int(frames) if frames is not None else df,
             )
             ranked = recommend_execution_plan(hw, spec)
             scanned.append(
@@ -169,29 +195,35 @@ def _run_probe_self_tests() -> dict[str, Any]:
 
     repo_root = Path(__file__).resolve().parent.parent
     tests_dir = repo_root / "tests"
-    if not tests_dir.is_dir():
-        return {"passed": False, "returncode": 1, "summary": f"Tests directory not found: {tests_dir}"}
+    if tests_dir.is_dir():
+        existing_pp = os.environ.get("PYTHONPATH", "")
+        merged_pp = f"{repo_root}{os.pathsep}{existing_pp}" if existing_pp else str(repo_root)
+        env = {**os.environ, "PYTHONPATH": merged_pp, "CUDA_VISIBLE_DEVICES": ""}
+        cmd = [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            str(tests_dir),
+            "--ignore",
+            str(tests_dir / "test_orbit_x2v.py"),
+        ]
+        try:
+            proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+            if proc.returncode == 0 or "No module named pytest" not in (proc.stdout + proc.stderr):
+                lines = [ln.strip() for ln in (proc.stdout + "\n" + proc.stderr).splitlines() if ln.strip()]
+                summary = lines[-1] if lines else f"returncode={proc.returncode}"
+                return {
+                    "passed": proc.returncode == 0,
+                    "returncode": int(proc.returncode),
+                    "summary": summary,
+                }
+        except Exception:
+            pass
 
-    existing_pp = os.environ.get("PYTHONPATH", "")
-    merged_pp = f"{repo_root}{os.pathsep}{existing_pp}" if existing_pp else str(repo_root)
-    env = {**os.environ, "PYTHONPATH": merged_pp, "CUDA_VISIBLE_DEVICES": ""}
-    cmd = [
-        sys.executable,
-        "-m",
-        "pytest",
-        "-q",
-        str(tests_dir),
-        "--ignore",
-        str(tests_dir / "test_orbit_x2v.py"),
-    ]
-    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
-    lines = [ln.strip() for ln in (proc.stdout + "\n" + proc.stderr).splitlines() if ln.strip()]
-    summary = lines[-1] if lines else f"returncode={proc.returncode}"
-    return {
-        "passed": proc.returncode == 0,
-        "returncode": int(proc.returncode),
-        "summary": summary,
-    }
+    from ._selftest import run_selftest
+
+    return run_selftest()
 
 
 def _cmd_probe(args: argparse.Namespace) -> None:
@@ -216,14 +248,15 @@ def _cmd_probe(args: argparse.Namespace) -> None:
     workloads = []
     model_ref = str(args.model or "all").strip()
     model_p = Path(model_ref)
-    if model_ref.lower() != "all" and model_p.exists() and model_p.is_file():
+    if model_ref.lower() != "all" and model_p.exists() and (model_p.is_file() or model_p.is_dir()):
         sig = inspect_safetensors_signature(model_p)
         family, confidence = detect_model_family(sig)
+        dw, dh, df = _default_dims_for_family(family)
         spec = family.build_workload_spec(
             sig,
-            width=int(args.width) if args.width is not None else (832 if family.arch_type == "moe_dit" else 1024),
-            height=int(args.height) if args.height is not None else (480 if family.arch_type == "moe_dit" else 576),
-            num_frames=int(args.frames) if args.frames is not None else (25 if family.arch_type == "moe_dit" else 124),
+            width=int(args.width) if args.width is not None else dw,
+            height=int(args.height) if args.height is not None else dh,
+            num_frames=int(args.frames) if args.frames is not None else df,
         )
         checkpoint_info = {
             "path": str(model_p.resolve()),
@@ -389,7 +422,8 @@ def _cmd_dense(args: argparse.Namespace) -> None:
     if not prompt_val:
         raise ValueError("Pass --prompt or --prompt-file for dense generation.")
 
-    models_dir = str(args.models_dir or cfg.get("models_dir") or DEFAULT_MODELS_DIR)
+    models_dir = str(args.models_dir or os.environ.get("ORBIT_X2V_H3_MODELS_DIR") or cfg.get("models_dir") or DEFAULT_MODELS_DIR)
+    comfyui_root = str(args.comfyui_root or os.environ.get("ORBIT_X2V_COMFYUI_ROOT") or cfg.get("comfyui_root") or DEFAULT_COMFYUI_ROOT)
     unet_path = args.unet or cfg.get("unet_path")
     if not unet_path:
         raise ValueError("Missing --unet or preset unet_path.")
@@ -449,8 +483,17 @@ def _cmd_dense(args: argparse.Namespace) -> None:
         eff_task = str(cfg.get("task", "fl2va"))
     ref_image_size = str(args.ref_image_size or cfg.get("ref_image_size", "match"))
 
+    regen_profile = getattr(args, "regen_profile", None) or cfg.get("regen_profile")
+    custom_sigmas = None
+    if regen_profile and isinstance(cfg.get("regen_profiles"), dict):
+        custom_sigmas = cfg["regen_profiles"].get(str(regen_profile))
+        if custom_sigmas is None:
+            raise ValueError(
+                f"Unknown regen_profile {regen_profile!r}; available in preset: {sorted(cfg['regen_profiles'].keys())}"
+            )
+
     runner = MiniMaxH3Runner(
-        comfyui_root=args.comfyui_root or cfg.get("comfyui_root") or str(DEFAULT_COMFYUI_ROOT),
+        comfyui_root=comfyui_root,
         models_dir=models_dir,
         vram_budget_gb=float(args.vram_budget_gb if args.vram_budget_gb is not None else cfg.get("vram_budget_gb", 16.0)),
         resident=resident_mode,
@@ -458,6 +501,37 @@ def _cmd_dense(args: argparse.Namespace) -> None:
         fast_disk=fast_disk_opt,
     )
     try:
+        if eff_task == "image":
+            res_dict = runner.generate_image(
+                unet_path=unet_path,
+                prompt=prompt_val,
+                output_png=args.output,
+                ref_images=ref_images,
+                width=int(args.width if args.width is not None else cfg.get("width", 1024)),
+                height=int(args.height if args.height is not None else cfg.get("height", 1024)),
+                steps=int(args.steps if args.steps is not None else cfg.get("steps", 20)),
+                sampler_name=str(args.sampler or cfg.get("sampler", "euler")),
+                scheduler_name=str(args.scheduler or cfg.get("scheduler", "simple")),
+                seed=int(args.seed if args.seed is not None else cfg.get("seed", 9202)),
+                clip_name=str(args.clip_name or cfg.get("clip_name", "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors")),
+                clip_path=getattr(args, "clip_path", None) or cfg.get("clip_path"),
+                image_vae_name=resolved_video_vae_name if args.video_vae else str(cfg.get("image_vae_name", "minimax_h3_image_vae_fp16.safetensors")),
+                image_vae_path=getattr(args, "video_vae_path", None) or cfg.get("image_vae_path") or cfg.get("video_vae_path"),
+                pruned_loader=bool(not args.no_pruned_loader and cfg.get("pruned_loader", True)),
+                keep_gpu_blocks=keep_gpu_blocks,
+                mlp_chunk_size=(
+                    int(args.mlp_chunk_size)
+                    if args.mlp_chunk_size is not None
+                    else (int(cfg["mlp_chunk_size"]) if cfg.get("mlp_chunk_size") is not None else None)
+                ),
+                runtime_paradigm=cfg.get("runtime_paradigm"),
+                sage_fp8_attention=bool(args.sage_fp8 or cfg.get("sage_fp8_attention", False)),
+                step_cache_thresh=float(
+                    args.step_cache_thresh if args.step_cache_thresh is not None else cfg.get("step_cache_thresh", 0.0)
+                ),
+            )
+            print(json.dumps(res_dict, indent=2))
+            return
         res = runner.generate(
             unet_path=unet_path,
             prompt=prompt_val,
@@ -494,6 +568,7 @@ def _cmd_dense(args: argparse.Namespace) -> None:
                 args.step_cache_thresh if args.step_cache_thresh is not None else cfg.get("step_cache_thresh", 0.0)
             ),
             ffmpeg_preset=str(args.ffmpeg_preset or cfg.get("ffmpeg_preset", "slow")),
+            custom_sigmas=custom_sigmas,
         )
     finally:
         runner.close()
@@ -506,6 +581,13 @@ def _cmd_run(args: argparse.Namespace) -> None:
         raise NotImplementedError(
             "Wan2.2-A14B dual-expert handoff is currently exposed via the Python API "
             "(orbit_x2v.adapters.Wan22DualExpertAdapter) and is not yet wired to `orbit-x2v run`."
+        )
+    preset_name = str(cfg.get("name", ""))
+    if cfg.get("route") == "dense" or preset_name.startswith(("dense_", "minimini_", "uma_128g_h3", "uma_spark_h3")):
+        raise ValueError("Dense MiniMax-H3 presets must be launched with `orbit-x2v dense --preset ...`.")
+    if cfg.get("route") == "magi2" or preset_name.startswith("magi2_") or cfg.get("paradigm") == "dual_pp":
+        raise ValueError(
+            "MAGI-2-114B presets use `orbit-x2v magi2-plan` or the Python `orbit_x2v.adapters.Magi2MoEAdapter` API, not `orbit-x2v run`."
         )
 
     import numpy as np
@@ -708,7 +790,8 @@ def main() -> None:
     p_dense.add_argument("--prompt-file", default=None)
     p_dense.add_argument("--first-frame", default=None)
     p_dense.add_argument("--last-frame", default=None)
-    p_dense.add_argument("--task", choices=["auto", "fl2va", "ref2va"], default=None)
+    p_dense.add_argument("--task", choices=["auto", "fl2va", "ref2va", "image"], default=None)
+    p_dense.add_argument("--regen-profile", default=None, help="Select custom sigma profile defined in preset `regen_profiles` (e.g. balanced, text_preserve, creative)")
     p_dense.add_argument("--ref-image", action="append", default=None, help="Repeatable reference image (<Picture 1..N>)")
     p_dense.add_argument("--ref-audio", action="append", default=None, help="Repeatable reference audio (<Audio 1..N>)")
     p_dense.add_argument("--ref-image-size", choices=["match", "max"], default=None)
@@ -771,7 +854,7 @@ def main() -> None:
     p_m2.add_argument("--activation-reserve-gb", type=float, default=12.0)
     p_m2.set_defaults(func=_cmd_magi2_plan)
 
-    p_topo = sub.add_parser("topology", help="Recommend cluster/GPU parallel & concurrency topology (OrbitX2V v0.4.0)")
+    p_topo = sub.add_parser("topology", help="Recommend cluster/GPU parallel & concurrency topology")
     p_topo.add_argument(
         "--profile",
         required=True,

@@ -1,7 +1,8 @@
-"""Hardware detection, PCIe/Attention probing, and tier auto-tuning (Project Maya + Strata inspired)."""
+"""Hardware detection, PCIe/Attention probing, and tier auto-tuning."""
 
 from __future__ import annotations
 
+import logging
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -9,6 +10,8 @@ from typing import Any
 
 import psutil
 import torch
+
+_LOG = logging.getLogger(__name__)
 
 
 @dataclass
@@ -73,36 +76,106 @@ class TierPlan:
         return asdict(self)
 
 
-def read_cgroup_available_mb() -> float | None:
-    """Read remaining cgroup v2 memory headroom in MiB if capped, else None."""
-    cgroup_dirs: list[Path] = []
-    proc_cg = Path("/proc/self/cgroup")
+def _parse_stat_inactive_file(stat_path: Path, keys: tuple[str, ...]) -> int:
+    if not stat_path.is_file():
+        return 0
+    try:
+        for line in stat_path.read_text(encoding="utf-8").splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[0] in keys:
+                return max(0, int(parts[1]))
+    except (OSError, ValueError):
+        pass
+    return 0
+
+
+def _iter_cgroup_ancestors(root: Path, rel_path: str) -> list[Path]:
+    clean_parts = [p for p in Path(rel_path).parts if p not in ("", "/", ".")]
+    dirs: list[Path] = []
+    cur = root
+    dirs.append(cur)
+    for part in clean_parts:
+        cur = cur / part
+        dirs.append(cur)
+    dirs.reverse()
+    return dirs
+
+
+def read_cgroup_available_mb(
+    *,
+    proc_cgroup_path: str | Path = "/proc/self/cgroup",
+    cgroup_v2_root: str | Path = "/sys/fs/cgroup",
+    cgroup_v1_root: str | Path = "/sys/fs/cgroup/memory",
+) -> float | None:
+    """Read tightest remaining cgroup v2/v1 memory headroom (MiB), walking ancestors & subtracting inactive_file."""
+    proc_cg = Path(proc_cgroup_path)
+    v2_rel: str | None = None
+    v1_rel: str | None = None
     if proc_cg.is_file():
         try:
             for line in proc_cg.read_text(encoding="utf-8").splitlines():
                 parts = line.split(":", 2)
-                if len(parts) == 3 and parts[2].startswith("/"):
-                    rel = parts[2].lstrip("/")
-                    if rel:
-                        cgroup_dirs.append(Path("/sys/fs/cgroup") / rel)
+                if len(parts) != 3 or not parts[2].startswith("/"):
+                    continue
+                if parts[0] == "0" and parts[1] == "":
+                    v2_rel = parts[2]
+                else:
+                    subsystems = [s.strip() for s in parts[1].split(",") if s.strip()]
+                    if "memory" in subsystems:
+                        v1_rel = parts[2]
         except OSError:
             pass
-    cgroup_dirs.append(Path("/sys/fs/cgroup"))
 
-    for d in cgroup_dirs:
-        cur_p = d / "memory.current"
-        max_p = d / "memory.max"
-        if not (cur_p.is_file() and max_p.is_file()):
-            continue
-        try:
-            raw_max = max_p.read_text(encoding="utf-8").strip()
-            if raw_max == "max":
+    min_avail_bytes: int | None = None
+
+    # 1. Cgroup v2: walk leaf -> root and pick minimum remaining headroom
+    v2_root = Path(cgroup_v2_root)
+    if v2_root.is_dir():
+        for d in _iter_cgroup_ancestors(v2_root, v2_rel or "/"):
+            cur_p = d / "memory.current"
+            max_p = d / "memory.max"
+            if not (cur_p.is_file() and max_p.is_file()):
                 continue
-            mem_max = int(raw_max)
-            mem_cur = int(cur_p.read_text(encoding="utf-8").strip())
-            return round(max(0.0, (mem_max - mem_cur) / (1024.0**2)), 1)
-        except (OSError, ValueError):
-            continue
+            try:
+                raw_max = max_p.read_text(encoding="utf-8").strip()
+                if raw_max == "max":
+                    continue
+                mem_max = int(raw_max)
+                mem_cur = int(cur_p.read_text(encoding="utf-8").strip())
+                inactive = _parse_stat_inactive_file(d / "memory.stat", ("inactive_file",))
+                eff_used = max(0, mem_cur - inactive)
+                avail = max(0, mem_max - eff_used)
+                min_avail_bytes = avail if min_avail_bytes is None else min(min_avail_bytes, avail)
+            except (OSError, ValueError):
+                continue
+
+    if min_avail_bytes is not None:
+        return round(min_avail_bytes / (1024.0**2), 1)
+
+    # 2. Cgroup v1 fallback when no v2 numeric limit is active
+    v1_root = Path(cgroup_v1_root)
+    if v1_root.is_dir():
+        for d in _iter_cgroup_ancestors(v1_root, v1_rel or "/"):
+            cur_p = d / "memory.usage_in_bytes"
+            max_p = d / "memory.limit_in_bytes"
+            if not (cur_p.is_file() and max_p.is_file()):
+                continue
+            try:
+                mem_max = int(max_p.read_text(encoding="utf-8").strip())
+                if mem_max >= (1 << 60):
+                    continue
+                mem_cur = int(cur_p.read_text(encoding="utf-8").strip())
+                inactive = _parse_stat_inactive_file(
+                    d / "memory.stat", ("total_inactive_file", "inactive_file")
+                )
+                eff_used = max(0, mem_cur - inactive)
+                avail = max(0, mem_max - eff_used)
+                min_avail_bytes = avail if min_avail_bytes is None else min(min_avail_bytes, avail)
+            except (OSError, ValueError):
+                continue
+
+    if min_avail_bytes is not None:
+        return round(min_avail_bytes / (1024.0**2), 1)
     return None
 
 
@@ -137,50 +210,53 @@ def probe_attention_backends(
     import torch.nn.functional as F
     from torch.nn.attention import SDPBackend, sdpa_kernel
 
+    from .backends.runtime import KernelDispatcher, get_device_runtime
+
+    rt = get_device_runtime()
     dev = torch.device(f"cuda:{device}" if isinstance(device, int) else device)
-    cc = tuple(int(v) for v in torch.cuda.get_device_capability(dev)[:2])
-    q = torch.randn((1, seq_len, num_heads, head_dim), dtype=torch.bfloat16, device=dev)
-    k = torch.randn_like(q)
-    v = torch.randn_like(q)
+    with rt.device_context(dev):
+        q = torch.randn((1, seq_len, num_heads, head_dim), dtype=torch.bfloat16, device=dev)
+        k = torch.randn_like(q)
+        v = torch.randn_like(q)
 
-    def _time_ms(fn) -> float | None:
-        try:
-            _ = fn()
-            torch.cuda.synchronize(dev)
-            e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-            e0.record()
-            for _ in range(3):
+        def _time_ms(fn) -> float | None:
+            try:
                 _ = fn()
-            e1.record()
-            torch.cuda.synchronize(dev)
-            return e0.elapsed_time(e1) / 3.0
-        except Exception:
-            return None
+                torch.cuda.synchronize(dev)
+                e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+                e0.record()
+                for _ in range(3):
+                    _ = fn()
+                e1.record()
+                torch.cuda.synchronize(dev)
+                return e0.elapsed_time(e1) / 3.0
+            except Exception:
+                return None
 
-    def _sdpa(be):
-        qt, kt, vt = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
-        with sdpa_kernel([be]):
-            return F.scaled_dot_product_attention(qt, kt, vt).transpose(1, 2)
+        def _sdpa(be):
+            qt, kt, vt = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+            with sdpa_kernel([be]):
+                return F.scaled_dot_product_attention(qt, kt, vt).transpose(1, 2)
 
-    t_flash = _time_ms(lambda: _sdpa(SDPBackend.FLASH_ATTENTION))
-    t_cudnn = _time_ms(lambda: _sdpa(SDPBackend.CUDNN_ATTENTION))
-    exact_cands = [(n, t) for n, t in (("cudnn", t_cudnn), ("flash", t_flash)) if t is not None]
-    best_exact, best_exact_ms = min(exact_cands, key=lambda x: x[1]) if exact_cands else ("native", None)
+        t_flash = _time_ms(lambda: _sdpa(SDPBackend.FLASH_ATTENTION))
+        t_cudnn = _time_ms(lambda: _sdpa(SDPBackend.CUDNN_ATTENTION))
+        exact_cands = [(n, t) for n, t in (("cudnn", t_cudnn), ("flash", t_flash)) if t is not None]
+        best_exact, best_exact_ms = min(exact_cands, key=lambda x: x[1]) if exact_cands else ("native", None)
 
-    best_fast = best_exact
-    fp8_speedup: float | None = None
-    if cc >= (8, 9) and best_exact_ms is not None:
-        from .fusion_kernels import triton_sage_fp8_full_attn
+        best_fast = best_exact
+        fp8_speedup: float | None = None
+        if KernelDispatcher.supports_sage_fp8(dev) and best_exact_ms is not None:
+            from .fusion_kernels import triton_sage_fp8_full_attn
 
-        t_fp8 = _time_ms(lambda: triton_sage_fp8_full_attn(q, k, v))
-        if t_fp8 is not None and t_fp8 > 0.0:
-            fp8_speedup = round(best_exact_ms / t_fp8, 3)
-            if fp8_speedup >= 1.15:
-                best_fast = "sage_fp8"
+            t_fp8 = _time_ms(lambda: triton_sage_fp8_full_attn(q, k, v))
+            if t_fp8 is not None and t_fp8 > 0.0:
+                fp8_speedup = round(best_exact_ms / t_fp8, 3)
+                if fp8_speedup >= 1.15:
+                    best_fast = "sage_fp8"
 
-    del q, k, v
-    torch.cuda.empty_cache()
-    return best_exact, best_fast, fp8_speedup
+        del q, k, v
+        torch.cuda.empty_cache()
+        return best_exact, best_fast, fp8_speedup
 
 
 def detect_hardware(
@@ -231,7 +307,7 @@ def estimate_activation_workspace_mb(
     """Estimate transient VRAM needed for activations, attention, and micro-chunked dequant."""
     per_expert_bf16_mb = (hidden_size * moe_intermediate_size * 2) / (1024.0**2)
     dequant_buf_mb = dequant_chunk_experts * per_expert_bf16_mb
-    # Enabling scalar temb6 (Opt A) removes [S, 6D] mod/temb6 (~4.29 GiB at 73f), lowering slope
+    # Scalar temb6 eliminates redundant [S, 6D] modulation buffers, lowering activation slope.
     slope = 0.115 if scalar_temb6 else 0.245
     floor_mb = 2800.0 if scalar_temb6 else 3850.0
     return max(dequant_buf_mb + num_tokens * slope + safety_margin_mb, floor_mb)
@@ -290,7 +366,7 @@ def auto_tune_plan(
     est_block_compute_s: float | None = None,
     uma_resident: bool | None = None,
 ) -> TierPlan:
-    """Compute Strata-style VRAM/Pinned-RAM/Disk slot allocations and kernel strategy inside budget."""
+    """Compute tiered VRAM / Pinned-RAM / Cold-slot allocations and kernel strategy inside budget."""
     from .uma import classify_uma_hardware
 
     total_experts = num_layers * experts_per_layer
@@ -354,6 +430,14 @@ def auto_tune_plan(
         use_strata_hot = bool(rho_dma >= 0.7)
 
     cold_total_mb = remaining_experts * expert_size_mb
+    if disk_cold_slots > 0:
+        _LOG.warning(
+            "OrbitX2V Tier-3 NVMe cold expert paging is not implemented in TieredExpertStore; "
+            "%d cold experts still require %.1f MiB host RAM (available=%.1f MiB).",
+            disk_cold_slots,
+            cold_total_mb,
+            effective_host_avail_mb,
+        )
     use_exact_page_pinning = bool(
         not is_uma and effective_host_avail_mb > 0.0 and cold_total_mb > 0.65 * effective_host_avail_mb
     )
@@ -373,7 +457,7 @@ def auto_tune_plan(
         disk_cold_slots=disk_cold_slots,
         ring_layers=eff_ring_layers,
         dequant_chunk_experts=dequant_chunk_experts,
-        enable_tier3_disk=disk_cold_slots > 0,
+        enable_tier3_disk=False,
         scalar_temb6=bool(scalar_temb6),
         effective_host_avail_mb=round(effective_host_avail_mb, 1),
         attn_backend=resolved_attn,

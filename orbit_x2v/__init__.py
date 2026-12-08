@@ -8,7 +8,7 @@ from typing import Any
 __version__ = "0.4.2"
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
-    # UMA hardware detection & resident policy (v0.4.0)
+    # UMA hardware detection & resident policy
     "UMARuntimePolicy": (".uma", "UMARuntimePolicy"),
     "classify_uma_hardware": (".uma", "classify_uma_hardware"),
     "detect_unified_memory": (".uma", "detect_unified_memory"),
@@ -46,7 +46,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "Wan22DualExpertAdapter": (".adapters.wan22", "Wan22DualExpertAdapter"),
     "triton_tiered_nvfp4_mh_moe_fwd": (".kernels_nvfp4", "triton_tiered_nvfp4_mh_moe_fwd"),
     "unswizzle_nvfp4_to_device_layout": (".kernels_nvfp4", "unswizzle_nvfp4_to_device_layout"),
-    # Hardware probe, model family, LoRA mapper, and policy recommender plugins (v0.5)
+    # Hardware probe, model family, LoRA mapper, and policy recommender plugins
     "AcceleratorDevice": (".plugins", "AcceleratorDevice"),
     "AcceleratorProbePlugin": (".plugins", "AcceleratorProbePlugin"),
     "HardwareSnapshot": (".plugins", "HardwareSnapshot"),
@@ -66,6 +66,13 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "register_policy_strategy": (".plugins", "register_policy_strategy"),
     "recommend_execution_plan": (".plugins", "recommend_execution_plan"),
     "recommend_best_plan": (".plugins", "recommend_best_plan"),
+    # Standardized multi-backend runtime abstractions
+    "DeviceRuntime": (".backends", "DeviceRuntime"),
+    "HostMemoryManager": (".backends", "HostMemoryManager"),
+    "KernelDispatcher": (".backends", "KernelDispatcher"),
+    "CommBackend": (".backends", "CommBackend"),
+    "get_device_runtime": (".backends", "get_device_runtime"),
+    "get_host_memory_manager": (".backends", "get_host_memory_manager"),
 }
 
 

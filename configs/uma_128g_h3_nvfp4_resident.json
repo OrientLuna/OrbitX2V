@@ -1,7 +1,8 @@
 {
-  "name": "uma_spark_h3_nvfp4_resident",
+  "route": "dense",
+  "name": "uma_128g_h3_nvfp4_resident",
   "runtime_paradigm": "uma_resident",
-  "hardware_profile": "dgx_spark_unified",
+  "hardware_profile": "uma_unified_128g",
   "vram_budget_gb": 110.0,
   "offload": false,
   "keep_gpu_blocks": "all",
@@ -27,5 +28,5 @@
   "sampler": "euler",
   "scheduler": "simple",
   "seed": 9202,
-  "notes": "DGX Spark 128G UMA zero-offload resident MiniMax-H3 stack (MiniMini-H3-FL2VA v1.0 baseline + optional NVFP4 hybrid candidate)."
+  "notes": "128 GiB UMA zero-offload resident MiniMax-H3 stack (MiniMini-H3-FL2VA v1.0 baseline + optional NVFP4 hybrid candidate)."
 }

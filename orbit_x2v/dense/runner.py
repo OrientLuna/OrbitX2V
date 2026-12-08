@@ -96,22 +96,25 @@ def resolve_stage_reserve_vram_gb(
         return 0.0
 
     if stage == 1:
+        min_eff = min(max(2.0, total * 0.45), 8.0)
         if stage1_vram_budget_gb is not None:
-            effective = max(8.0, float(stage1_vram_budget_gb) - 0.5)
+            effective = max(min_eff, float(stage1_vram_budget_gb) - 0.5)
             return round(max(0.0, total - effective), 3)
         if budget >= 40.0 and total <= budget + 1.0:
             return 0.0
-        effective = max(8.0, budget - 0.8) if budget > 0 else total
+        effective = max(min_eff, budget - 0.8) if budget > 0 else total
         if total <= 20.0 or budget <= 18.0:
-            # Physical 16G cards (~15.48 GiB CUDA visible) need >= 3.5 GiB headroom so 32B Qwen3-VL + multi-ref VAE don't OOM.
-            effective = min(effective, max(8.0, total - 3.5))
+            # 16G cards (~15.48 GiB visible) need >= 3.5 GiB headroom so 32B Qwen3-VL + multi-ref VAE don't OOM.
+            headroom = 3.5 if total >= 12.0 else min(3.5, total * 0.25)
+            effective = min(effective, max(min_eff, total - headroom))
         return round(max(0.0, total - effective), 3)
 
     if budget >= 40.0 and total <= budget + 1.0:
         return 0.0
     if budget <= 0.0:
         return 0.0
-    effective = max(8.0, budget - 0.8)
+    min_eff = min(max(2.0, total * 0.45), 8.0)
+    effective = max(min_eff, budget - 0.8)
     return round(max(0.0, total - effective), 3)
 
 
@@ -183,6 +186,7 @@ def resolve_keep_gpu_blocks(
     width: int = 1024,
     height: int = 576,
     length: int = 124,
+    chunked_mlp: bool = False,
 ) -> int:
     """Resolve how many DiT blocks stay GPU-resident before 2-slot FixedSlotBlockStreamer takes over."""
     n = max(0, int(n_blocks))
@@ -204,7 +208,7 @@ def resolve_keep_gpu_blocks(
         )
 
         tokens = estimate_latent_tokens(width, height, length)
-        act_gib = estimate_dense_stage2_activation_gib(tokens, chunked_mlp=True)
+        act_gib = estimate_dense_stage2_activation_gib(tokens, chunked_mlp=bool(chunked_mlp))
         usable = max(1.0, float(vram_budget_gb) - 0.5)
         keep, _ = solve_dense_keep_gpu_blocks(
             usable,
@@ -258,13 +262,19 @@ class MiniMaxH3Runner:
         resident: bool = False,
         stage1_vram_budget_gb: float | None = None,
         fast_disk: bool | None = None,
+        device: int | str | torch.device = 0,
     ) -> None:
+        from ..backends.runtime import get_device_runtime
+
         self.comfyui_root = Path(comfyui_root).resolve()
         self.models_dir = Path(models_dir).resolve()
         self.vram_budget_gb = float(vram_budget_gb)
         self.resident = bool(resident)
         self.stage1_vram_budget_gb = float(stage1_vram_budget_gb) if stage1_vram_budget_gb is not None else None
         self.fast_disk = fast_disk
+        self.runtime = get_device_runtime("auto")
+        self.device = self.runtime.normalize_device(device)
+        self.device_index = int(self.device.index) if self.device.index is not None else 0
         if not self.comfyui_root.exists():
             raise FileNotFoundError(
                 f"ComfyUI backend runtime not found at {self.comfyui_root}. Pass --comfyui-root or set ORBIT_X2V_COMFYUI_ROOT."
@@ -274,14 +284,26 @@ class MiniMaxH3Runner:
         os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
         self._bootstrapped = False
         self._resident_cache: dict[str, Any] = {}
+        self._owned_model_ids: set[int] = set()
         self._total_vram_gb: float = 0.0
+
+    def _track_owned(self, obj: Any) -> Any:
+        if obj is None:
+            return obj
+        self._owned_model_ids.add(id(obj))
+        for attr in ("patcher", "first_stage_model", "model"):
+            inner = getattr(obj, attr, None)
+            if inner is not None:
+                self._owned_model_ids.add(id(inner))
+        return obj
 
     def close(self) -> None:
         """Release any resident cached models and empty CUDA cache."""
         if self._resident_cache:
             self._resident_cache.clear()
         if self._bootstrapped:
-            self._clear_vram()
+            self._clear_vram(owned_model_ids=self._owned_model_ids if self._owned_model_ids else None)
+            self._owned_model_ids.clear()
 
     def __enter__(self) -> "MiniMaxH3Runner":
         return self
@@ -289,11 +311,26 @@ class MiniMaxH3Runner:
     def __exit__(self, *_: Any) -> None:
         self.close()
 
-    def _should_enable_fast_disk(self, total_gb: float, *, runtime_paradigm: str | None = None) -> bool:
+    def _should_enable_fast_disk(
+        self,
+        total_gb: float,
+        *,
+        runtime_paradigm: str | None = None,
+        storage_path: Path | None = None,
+    ) -> bool:
         if self.fast_disk is not None:
             return bool(self.fast_disk)
         if runtime_paradigm == "uma_resident":
             return False
+        check_path = storage_path or getattr(self, "models_dir", None)
+        if check_path is not None:
+            try:
+                from .loader import detect_storage_kind
+
+                if Path(check_path).exists() and detect_storage_kind(check_path) == "rotational":
+                    return False
+            except Exception:
+                pass
         return self.vram_budget_gb <= 20.0 or (total_gb > 0.0 and total_gb <= 20.0)
 
     def _bootstrap(self) -> None:
@@ -305,13 +342,13 @@ class MiniMaxH3Runner:
         if root_str not in sys.path:
             sys.path.insert(0, root_str)
 
-        policy = resolve_runtime_policy(0) if torch.cuda.is_available() else None
+        policy = resolve_runtime_policy(self.device_index) if torch.cuda.is_available() else None
         paradigm = policy.paradigm if policy is not None else None
         if policy is not None and policy.paradigm == "uma_resident":
-            install_uma_mem_info_patch(0, headroom_gib=policy.memory_pool_headroom_gib)
+            install_uma_mem_info_patch(self.device_index, headroom_gib=policy.memory_pool_headroom_gib)
 
         total_gb = (
-            torch.cuda.get_device_properties(0).total_memory / (1024.0**3)
+            torch.cuda.get_device_properties(self.device_index).total_memory / (1024.0**3)
             if torch.cuda.is_available()
             else 0.0
         )
@@ -354,16 +391,30 @@ class MiniMaxH3Runner:
         *,
         discard_models: bool = False,
         drop_cache_paths: Sequence[str | Path] = (),
+        owned_model_ids: set[int] | None = None,
     ) -> None:
         import comfy.model_management
         from ..pinned_memory import fadvise_dontneed
 
         if discard_models:
-            # Drop non-resident models directly instead of copying multi-GB GPU weights back to CPU RAM.
+            # Drop only runner-owned models (or all when un-scoped) without spilling multi-GB back to CPU.
             loaded = list(getattr(comfy.model_management, "current_loaded_models", ()))
-            if hasattr(comfy.model_management, "current_loaded_models"):
-                comfy.model_management.current_loaded_models.clear()
+            kept: list[Any] = []
+            to_drop: list[Any] = []
             for lm in loaded:
+                mp = getattr(lm, "model", None)
+                is_owned = (
+                    owned_model_ids is None
+                    or id(mp) in owned_model_ids
+                    or id(getattr(mp, "model", None)) in owned_model_ids
+                )
+                if is_owned:
+                    to_drop.append(lm)
+                else:
+                    kept.append(lm)
+            if hasattr(comfy.model_management, "current_loaded_models"):
+                comfy.model_management.current_loaded_models[:] = kept
+            for lm in to_drop:
                 fin = getattr(lm, "model_finalizer", None)
                 if fin is not None:
                     try:
@@ -391,7 +442,7 @@ class MiniMaxH3Runner:
                     lm.real_model = None
                 mp = None
                 lm = None
-            del loaded
+            del loaded, to_drop
         else:
             comfy.model_management.unload_all_models()
 
@@ -430,17 +481,19 @@ class MiniMaxH3Runner:
             if self.resident and key in self._resident_cache:
                 return self._resident_cache[key]
             clip_type = getattr(comfy.sd.CLIPType, "MINIMAX", comfy.sd.CLIPType.STABLE_DIFFUSION)
-            clip = comfy.sd.load_clip(
-                ckpt_paths=[str(cp)],
-                embedding_directory=folder_paths.get_folder_paths("embeddings"),
-                clip_type=clip_type,
-                model_options={},
+            clip = self._track_owned(
+                comfy.sd.load_clip(
+                    ckpt_paths=[str(cp)],
+                    embedding_directory=folder_paths.get_folder_paths("embeddings"),
+                    clip_type=clip_type,
+                    model_options={},
+                )
             )
         else:
             key = f"clip:{clip_name}"
             if self.resident and key in self._resident_cache:
                 return self._resident_cache[key]
-            clip = nodes.CLIPLoader().load_clip(clip_name, type="minimax", device="default")[0]
+            clip = self._track_owned(nodes.CLIPLoader().load_clip(clip_name, type="minimax", device="default")[0])
         if self.resident:
             self._resident_cache[key] = clip
         return clip
@@ -464,8 +517,9 @@ class MiniMaxH3Runner:
                 return self._resident_cache[key]
             vae = nodes.VAELoader().load_vae(video_vae_name)[0]
         if self.resident:
-            self._resident_cache[key] = vae
-        return vae
+            self._resident_cache[key] = self._track_owned(vae)
+            return vae
+        return self._track_owned(vae)
 
     def _get_decode_video_vae(
         self,
@@ -482,8 +536,9 @@ class MiniMaxH3Runner:
             return self._resident_cache[key]
         vae = self._load_fast_video_vae(fvp)
         if self.resident:
-            self._resident_cache[key] = vae
-        return vae
+            self._resident_cache[key] = self._track_owned(vae)
+            return vae
+        return self._track_owned(vae)
 
     def _get_audio_vae(self, audio_vae_name: str):
         import nodes
@@ -493,8 +548,9 @@ class MiniMaxH3Runner:
             return self._resident_cache[key]
         vae = nodes.VAELoader().load_vae(audio_vae_name)[0]
         if self.resident:
-            self._resident_cache[key] = vae
-        return vae
+            self._resident_cache[key] = self._track_owned(vae)
+            return vae
+        return self._track_owned(vae)
 
     def _get_unet(self, unet_path: Path, *, pruned_loader: bool, parallel_workers: int):
         import comfy.sd
@@ -508,6 +564,7 @@ class MiniMaxH3Runner:
             mp = load_pruned_diffusion_model(unet_path, parallel_workers=int(parallel_workers))
         else:
             mp = comfy.sd.load_diffusion_model(str(unet_path))
+        self._track_owned(mp)
         if self.resident:
             self._resident_cache[key] = mp
         return mp
@@ -549,6 +606,7 @@ class MiniMaxH3Runner:
         step_cache_max_skips: int = 2,
         parallel_workers: int = 8,
         ffmpeg_preset: str = "slow",
+        custom_sigmas: Sequence[float] | None = None,
     ) -> DenseGenerationResult:
         self._bootstrap()
 
@@ -573,7 +631,7 @@ class MiniMaxH3Runner:
                 "or reference audio (--ref-audio <path>). / Ref2VA 模式至少需要提供一个参考图 (--ref-image) 或参考音频 (--ref-audio)。"
             )
 
-        policy = resolve_runtime_policy(0, override_paradigm=runtime_paradigm)
+        policy = resolve_runtime_policy(self.device_index, override_paradigm=runtime_paradigm)
         if policy.paradigm == "uma_resident" and not policy.sequence_chunked_mlp and mlp_chunk_size is None:
             eff_chunk_size = 0
         elif self.vram_budget_gb >= 32.0 and mlp_chunk_size is None:
@@ -581,7 +639,7 @@ class MiniMaxH3Runner:
         else:
             eff_chunk_size = 16384 if mlp_chunk_size is None else int(mlp_chunk_size)
 
-        torch.cuda.reset_peak_memory_stats()
+        self.runtime.reset_peak_memory_stats(self.device)
         t_all0 = time.perf_counter()
 
         def _resolve_model_file(folder: str, name: str | Path | None) -> Path | None:
@@ -671,18 +729,22 @@ class MiniMaxH3Runner:
             s1_drop = [p for p in (clip_file, std_vae_file) if p is not None]
             if eff_task == "ref2va" and ref_auds_list and audio_vae_file is not None:
                 s1_drop.append(audio_vae_file)
-            self._clear_vram(discard_models=True, drop_cache_paths=s1_drop)
+            self._clear_vram(
+                discard_models=True,
+                drop_cache_paths=s1_drop,
+                owned_model_ids=self._owned_model_ids if self._owned_model_ids else None,
+            )
         s1_time = time.perf_counter() - t1
 
         # Stage 2: Load Pruned+SVDQuant UNET cleanly and denoise (with optional SageFP8 + Step-Cache)
         t2 = time.perf_counter()
-        torch.cuda.reset_peak_memory_stats()
+        self.runtime.reset_peak_memory_stats(self.device)
         unet_p = Path(unet_path)
         if not unet_p.is_absolute():
             unet_p = Path(folder_paths.get_full_path_or_raise("diffusion_models", str(unet_path)))
-        from .loader import _is_rotational_storage
+        from .loader import detect_storage_kind
 
-        eff_parallel_workers = 1 if _is_rotational_storage(unet_p) else int(parallel_workers)
+        eff_parallel_workers = 1 if detect_storage_kind(unet_p) != "non_rotational" else int(parallel_workers)
         model_patcher = self._get_unet(unet_p, pruned_loader=pruned_loader, parallel_workers=eff_parallel_workers)
 
         dm = model_patcher.model.diffusion_model
@@ -692,9 +754,9 @@ class MiniMaxH3Runner:
         n_blocks = len(blocks)
         unet_size_gib = unet_p.stat().st_size / (1024.0**3) if unet_p.exists() else None
         eff_budget_gb = self.vram_budget_gb
-        if not self.resident and torch.cuda.is_available():
+        if not self.resident and self.runtime.backend_name in ("cuda", "rocm") and self.runtime.is_available():
             try:
-                free_b, _ = torch.cuda.mem_get_info(0)
+                free_b, _ = self.runtime.mem_get_info(self.device)
                 eff_budget_gb = min(eff_budget_gb, float(free_b) / (1024.0**3) + 0.5)
             except Exception:
                 pass
@@ -707,33 +769,39 @@ class MiniMaxH3Runner:
             width=int(width),
             height=int(height),
             length=int(length),
+            chunked_mlp=(eff_chunk_size > 0),
         )
-        streamer = FixedSlotBlockStreamer(dm, keep_gpu_blocks=resolved_keep) if (policy.offload and resolved_keep < n_blocks) else None
+        streamer = None
+        sage_handle = None
+        cache_handle = None
         orig_load = model_patcher.load
         orig_model_size = model_patcher.model_size
-        if streamer is not None:
-            # Prevent ComfyUI load_models_gpu() inside SamplerCustomAdvanced from pulling offloaded blocks to VRAM.
-            model_patcher.load = lambda *a, **kw: None
-            model_patcher.model_size = lambda: 0
-
-        sage_handle = install_dense_sage_fp8(model_patcher) if sage_fp8_attention else None
-        cache_handle = (
-            install_dense_step_cache(
-                model_patcher,
-                thresh=float(step_cache_thresh),
-                warmup_steps=int(step_cache_warmup),
-                tail_steps=int(step_cache_tail),
-                max_consecutive_skips=int(step_cache_max_skips),
-                total_steps=int(steps),
-            )
-            if float(step_cache_thresh) > 0.0
-            else None
-        )
-
         cache_skipped = 0
-        cache_total = int(steps)
+        eff_steps = len(custom_sigmas) - 1 if (custom_sigmas is not None and len(custom_sigmas) >= 2) else int(steps)
+        cache_total = int(eff_steps)
         try:
-            sigmas = BasicScheduler.execute(model_patcher, scheduler_name, int(steps), 1.0)[0]
+            if policy.offload and resolved_keep < n_blocks:
+                streamer = FixedSlotBlockStreamer(dm, keep_gpu_blocks=resolved_keep, device=self.device)
+                # Prevent ComfyUI load_models_gpu() inside SamplerCustomAdvanced from pulling offloaded blocks to VRAM.
+                model_patcher.load = lambda *a, **kw: None
+                model_patcher.model_size = lambda: 0
+
+            if sage_fp8_attention:
+                sage_handle = install_dense_sage_fp8(model_patcher)
+            if float(step_cache_thresh) > 0.0:
+                cache_handle = install_dense_step_cache(
+                    model_patcher,
+                    thresh=float(step_cache_thresh),
+                    warmup_steps=int(step_cache_warmup),
+                    tail_steps=int(step_cache_tail),
+                    max_consecutive_skips=int(step_cache_max_skips),
+                    total_steps=int(eff_steps),
+                )
+
+            if custom_sigmas is not None and len(custom_sigmas) >= 2:
+                sigmas = torch.tensor([float(s) for s in custom_sigmas], dtype=torch.float32)
+            else:
+                sigmas = BasicScheduler.execute(model_patcher, scheduler_name, int(steps), 1.0)[0]
             sampler = KSamplerSelect.execute(sampler_name)[0]
             noise = RandomNoise.execute(int(seed))[0]
             guider = BasicGuider.execute(model_patcher, positive)[0]
@@ -751,12 +819,16 @@ class MiniMaxH3Runner:
             model_patcher.model_size = orig_model_size
             if streamer is not None:
                 streamer.close()
-        s2_alloc_mb = torch.cuda.max_memory_allocated() / (1024**2)
-        s2_res_mb = torch.cuda.max_memory_reserved() / (1024**2)
+        s2_alloc_mb = self.runtime.max_memory_allocated(self.device) / (1024**2)
+        s2_res_mb = torch.cuda.max_memory_reserved(self.device) / (1024**2) if torch.cuda.is_available() else 0.0
         del guider, noise, sampler, sigmas, positive, latent
         if not self.resident:
             del dm, model_patcher
-            self._clear_vram(discard_models=True, drop_cache_paths=[unet_p])
+            self._clear_vram(
+                discard_models=True,
+                drop_cache_paths=[unet_p],
+                owned_model_ids=self._owned_model_ids if self._owned_model_ids else None,
+            )
         s2_time = time.perf_counter() - t2
 
         # Stage 3: Video VAE decode (Fast 24L, custom H3-VAE-MT, or Std 36L) + Audio VAE decode -> mux MP4
@@ -791,7 +863,7 @@ class MiniMaxH3Runner:
             width=int(frames_u8.shape[2]),
             height=int(frames_u8.shape[1]),
             frames=int(frames_u8.shape[0]),
-            steps=int(steps),
+            steps=int(eff_steps),
             seed=int(seed),
             audio_sample_rate=sr,
             vram_budget_gb=self.vram_budget_gb,
@@ -849,9 +921,9 @@ class MiniMaxH3Runner:
         from .step_cache import install_dense_step_cache
         from .streaming import FixedSlotBlockStreamer, install_sequence_chunked_mlp
 
-        policy = resolve_runtime_policy(0, override_paradigm=runtime_paradigm)
+        policy = resolve_runtime_policy(self.device_index, override_paradigm=runtime_paradigm)
         eff_chunk_size = 0 if (policy.paradigm == "uma_resident" or self.vram_budget_gb >= 32.0) and mlp_chunk_size is None else (16384 if mlp_chunk_size is None else int(mlp_chunk_size))
-        torch.cuda.reset_peak_memory_stats()
+        self.runtime.reset_peak_memory_stats(self.device)
         t_all0 = time.perf_counter()
 
         clip_file = Path(clip_path).resolve() if clip_path else None
@@ -863,15 +935,22 @@ class MiniMaxH3Runner:
         if not self.resident:
             self._clear_vram()
             _apply_comfy_reserve_vram_gb(resolve_stage_reserve_vram_gb(self._total_vram_gb, self.vram_budget_gb, stage=1, stage1_vram_budget_gb=self.stage1_vram_budget_gb, runtime_paradigm=policy.paradigm))
-        clip = self._get_clip(clip_name, clip_path=clip_path)
-        vae = self._get_std_video_vae(image_vae_name, video_vae_path=image_vae_path)
-        cond_node = PH3ImageConditioning if is_ph3 else MiniMaxH3ImageConditioning
-        positive, latent = cond_node.execute(clip, prompt, int(width), int(height), vae=vae, images=ref_imgs or None)
+        try:
+            clip = self._get_clip(clip_name, clip_path=clip_path)
+            vae = self._get_std_video_vae(image_vae_name, video_vae_path=image_vae_path)
+            cond_node = PH3ImageConditioning if is_ph3 else MiniMaxH3ImageConditioning
+            positive, latent = cond_node.execute(clip, prompt, int(width), int(height), vae=vae, images=ref_imgs or None)
+        finally:
+            if not self.resident:
+                _apply_comfy_reserve_vram_gb(resolve_stage_reserve_vram_gb(self._total_vram_gb, self.vram_budget_gb, stage=2, runtime_paradigm=policy.paradigm))
         if not self.resident:
             del clip, vae, ref_imgs
             drop = [p for p in (clip_file, vae_file) if p is not None]
-            self._clear_vram(discard_models=True, drop_cache_paths=drop)
-            _apply_comfy_reserve_vram_gb(resolve_stage_reserve_vram_gb(self._total_vram_gb, self.vram_budget_gb, stage=2, runtime_paradigm=policy.paradigm))
+            self._clear_vram(
+                discard_models=True,
+                drop_cache_paths=drop,
+                owned_model_ids=self._owned_model_ids if self._owned_model_ids else None,
+            )
         s1_time = time.perf_counter() - t1
 
         # Stage 2: Image DiT denoise
@@ -879,9 +958,9 @@ class MiniMaxH3Runner:
         unet_p = Path(unet_path)
         if not unet_p.is_absolute():
             unet_p = Path(folder_paths.get_full_path_or_raise("diffusion_models", str(unet_path)))
-        from .loader import _is_rotational_storage
+        from .loader import detect_storage_kind
 
-        eff_parallel_workers = 1 if _is_rotational_storage(unet_p) else int(parallel_workers)
+        eff_parallel_workers = 1 if detect_storage_kind(unet_p) != "non_rotational" else int(parallel_workers)
         model_patcher = self._get_unet(unet_p, pruned_loader=pruned_loader, parallel_workers=eff_parallel_workers)
         dm = model_patcher.model.diffusion_model
         blocks = getattr(dm, "blocks", [])
@@ -890,21 +969,36 @@ class MiniMaxH3Runner:
         n_blocks = len(blocks)
         unet_size_gib = unet_p.stat().st_size / (1024.0**3) if unet_p.exists() else None
         eff_budget_gb = self.vram_budget_gb
-        if not self.resident and torch.cuda.is_available():
+        if not self.resident and self.runtime.backend_name in ("cuda", "rocm") and self.runtime.is_available():
             try:
-                free_b, _ = torch.cuda.mem_get_info(0)
+                free_b, _ = self.runtime.mem_get_info(self.device)
                 eff_budget_gb = min(eff_budget_gb, float(free_b) / (1024.0**3) + 0.5)
             except Exception:
                 pass
-        resolved_keep = resolve_keep_gpu_blocks(eff_budget_gb, n_blocks, keep_gpu_blocks, runtime_paradigm=policy.paradigm, unet_size_gib=unet_size_gib, width=width, height=height, length=1)
-        streamer = FixedSlotBlockStreamer(dm, keep_gpu_blocks=resolved_keep) if (policy.offload and resolved_keep < n_blocks) else None
+        resolved_keep = resolve_keep_gpu_blocks(
+            eff_budget_gb,
+            n_blocks,
+            keep_gpu_blocks,
+            runtime_paradigm=policy.paradigm,
+            unet_size_gib=unet_size_gib,
+            width=width,
+            height=height,
+            length=1,
+            chunked_mlp=(eff_chunk_size > 0),
+        )
+        streamer = None
+        sage_handle = None
+        cache_handle = None
         orig_load, orig_size = model_patcher.load, model_patcher.model_size
-        if streamer is not None:
-            model_patcher.load = lambda *a, **kw: None
-            model_patcher.model_size = lambda: 0
-        sage_handle = install_dense_sage_fp8(model_patcher) if sage_fp8_attention else None
-        cache_handle = install_dense_step_cache(model_patcher, thresh=float(step_cache_thresh), total_steps=int(steps)) if float(step_cache_thresh) > 0.0 else None
         try:
+            if policy.offload and resolved_keep < n_blocks:
+                streamer = FixedSlotBlockStreamer(dm, keep_gpu_blocks=resolved_keep, device=self.device)
+                model_patcher.load = lambda *a, **kw: None
+                model_patcher.model_size = lambda: 0
+            if sage_fp8_attention:
+                sage_handle = install_dense_sage_fp8(model_patcher)
+            if float(step_cache_thresh) > 0.0:
+                cache_handle = install_dense_step_cache(model_patcher, thresh=float(step_cache_thresh), total_steps=int(steps))
             sigmas = BasicScheduler.execute(model_patcher, scheduler_name, int(steps), 1.0)[0]
             sampler = KSamplerSelect.execute(sampler_name)[0]
             noise = RandomNoise.execute(int(seed))[0]
@@ -921,7 +1015,11 @@ class MiniMaxH3Runner:
                 streamer.close()
         if not self.resident:
             del dm, model_patcher
-            self._clear_vram(discard_models=True, drop_cache_paths=[unet_p])
+            self._clear_vram(
+                discard_models=True,
+                drop_cache_paths=[unet_p],
+                owned_model_ids=self._owned_model_ids if self._owned_model_ids else None,
+            )
         s2_time = time.perf_counter() - t2
 
         # Stage 3: Image VAE decode (no audio) -> PNG

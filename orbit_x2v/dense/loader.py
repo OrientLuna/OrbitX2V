@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from contextlib import nullcontext
 import importlib.metadata
 import inspect
@@ -12,7 +13,7 @@ import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import psutil
 import torch
@@ -87,7 +88,7 @@ def validate_w3a8_int8_runtime(metadata: dict[str, Any] | None, unet_path: str =
         f"which require ComfyUI supporting `w3a8_int8` AND `comfy-kitchen>={min_ver}`.\n"
         f"Detected runtime: comfy.quant_ops.QUANT_ALGOS['w3a8_int8']={has_comfy_algo}, "
         f"comfy-kitchen={ck_ver_str or 'not installed'}.\n"
-        f"[中文提示] 该权重包含 128 层 `w3a8_int8`（8 项 codebook）量化层，旧版 ComfyUI 与 comfy-kitchen<=0.2.40 "
+        f"[中文提示] 该权重包含 `w3a8_int8`（8 项 codebook）量化层，旧版 ComfyUI 与 comfy-kitchen<=0.2.40 "
         f"不支持并会在后续报 `Unsupported quantization format: w3a8_int8` 或 `codebook must have shape (16,), got (8,)`。\n"
         f"请先升级后重试：\n"
         f"  1) 将 ComfyUI 更新至支持 `w3a8_int8` 的版本；\n"
@@ -138,10 +139,29 @@ def validate_h3_checkpoint_runtime(
 
     # 2. ComfyUI int8_convrot (.comfy_quant + ConvRot INT8) requires TensorWiseINT8Layout / int8_tensorwise
     h3_q = str(meta.get("h3_quantization", "")).lower()
+    has_comfy_quant = any(k.endswith(".comfy_quant") for k in keys)
+    has_int8_evidence = False
+    if header_or_keys:
+        saw_dtype = False
+        for k, v in header_or_keys.items():
+            if isinstance(v, Mapping) and "dtype" in v:
+                saw_dtype = True
+                if str(v.get("dtype", "")).upper() in ("I8", "INT8"):
+                    has_int8_evidence = True
+                    break
+            elif torch.is_tensor(v):
+                saw_dtype = True
+                if v.dtype == torch.int8:
+                    has_int8_evidence = True
+                    break
+        if not saw_dtype and has_comfy_quant:
+            has_int8_evidence = not any(
+                k.endswith(".weight_scale_2") or "fp8" in k.lower() or "nvfp4" in k.lower() for k in keys
+            )
     needs_convrot = (
-        any(k.endswith(".comfy_quant") for k in keys)
-        or "convrot-int8" in h3_q
+        "convrot-int8" in h3_q
         or "int8_convrot" in h3_q
+        or (has_comfy_quant and has_int8_evidence)
     )
     if needs_convrot:
         try:
@@ -156,7 +176,16 @@ def validate_h3_checkpoint_runtime(
                     "[中文提示] 该权重使用 ComfyUI `int8_convrot`（ConvRot INT8），请将 ComfyUI 升级至 >= 0.27 版本。"
                 )
         except ImportError:
-            pass
+            try:
+                import comfy
+
+                if getattr(comfy, "__file__", None):
+                    raise RuntimeError(
+                        f"[{ckpt_label}] Checkpoint uses `int8_convrot`, but `comfy.quant_ops` is unavailable. "
+                        "Please upgrade ComfyUI >= 0.27."
+                    )
+            except ImportError:
+                pass
 
 
 @dataclass
@@ -313,28 +342,104 @@ class SVDQuantBypassLinear(torch.nn.Module):
             return out_2d.view_as(out) if out_2d.data_ptr() != out.data_ptr() else out
 
 
-def _is_rotational_storage(file_path: str | Path) -> bool:
-    """Return True when file_path resides on a rotational HDD (sysfs queue/rotational == 1)."""
-    if not sys.platform.startswith("linux"):
-        return False
+def _resolve_mountinfo_device(dev_id: str) -> tuple[str | None, str | None]:
+    """Return ``(fstype, mount_source)`` for an anonymous device ID (major==0) via /proc/self/mountinfo."""
+    mi = Path("/proc/self/mountinfo")
+    if not mi.is_file():
+        return None, None
     try:
-        st = os.stat(file_path)
-    except OSError:
-        return False
-    dev_id = f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}"
-    sys_blk = Path("/sys/dev/block") / dev_id
-    candidates = [sys_blk / "queue" / "rotational"]
-    try:
-        candidates.append(sys_blk.resolve() / ".." / "queue" / "rotational")
+        for line in mi.read_text(encoding="utf-8").splitlines():
+            parts = line.split()
+            if len(parts) < 3 or parts[2] != dev_id:
+                continue
+            if "-" in parts:
+                sep = parts.index("-")
+                fstype = parts[sep + 1] if sep + 1 < len(parts) else None
+                source = parts[sep + 2] if sep + 2 < len(parts) else None
+                return fstype, source
     except OSError:
         pass
-    for cand in candidates:
+    return None, None
+
+
+def detect_storage_kind(file_path: str | Path) -> Literal["rotational", "non_rotational", "unknown"]:
+    """Classify backing block storage as ``rotational``, ``non_rotational``, or ``unknown``."""
+    if not sys.platform.startswith("linux"):
+        return "unknown"
+    try:
+        resolved_path = Path(file_path).resolve()
+        st = os.stat(resolved_path)
+    except OSError:
+        return "unknown"
+
+    maj, min_ = int(os.major(st.st_dev)), int(os.minor(st.st_dev))
+    dev_id = f"{maj}:{min_}"
+    if maj == 0:
+        fstype, msrc = _resolve_mountinfo_device(dev_id)
+        if fstype in ("tmpfs", "ramfs"):
+            return "non_rotational"
+        if msrc and msrc.startswith("/dev/"):
+            try:
+                mst = os.stat(msrc)
+                rdev = mst.st_rdev if mst.st_rdev else mst.st_dev
+                dev_id = f"{os.major(rdev)}:{os.minor(rdev)}"
+            except OSError:
+                return "unknown"
+        else:
+            return "unknown"
+
+    root_blk = Path("/sys/dev/block") / dev_id
+    if not root_blk.exists():
+        return "unknown"
+
+    queue: list[tuple[Path, int]] = [(root_blk, 0)]
+    visited: set[Path] = set()
+    saw_non_rotational = False
+    saw_usb = False
+
+    while queue:
+        blk_dir, depth = queue.pop(0)
         try:
-            if cand.is_file():
-                return cand.read_text(encoding="utf-8").strip() == "1"
+            real_blk = blk_dir.resolve()
         except OSError:
+            real_blk = blk_dir
+        if real_blk in visited:
             continue
-    return False
+        visited.add(real_blk)
+
+        if "/usb" in str(real_blk):
+            saw_usb = True
+
+        for rot_p in (real_blk / "queue" / "rotational", real_blk.parent / "queue" / "rotational"):
+            try:
+                if rot_p.is_file():
+                    val = rot_p.read_text(encoding="utf-8").strip()
+                    if val == "1":
+                        return "rotational"
+                    if val == "0":
+                        saw_non_rotational = True
+            except OSError:
+                continue
+
+        if depth < 4:
+            slaves_dir = real_blk / "slaves"
+            if slaves_dir.is_dir():
+                try:
+                    for slave in sorted(slaves_dir.iterdir()):
+                        queue.append((slave, depth + 1))
+                except OSError:
+                    pass
+
+    if saw_usb:
+        return "unknown"
+    if saw_non_rotational:
+        return "non_rotational"
+    return "unknown"
+
+
+def _is_rotational_storage(file_path: str | Path) -> bool:
+    """Return True when file_path resides on a rotational HDD (sysfs queue/rotational == 1)."""
+    return detect_storage_kind(file_path) == "rotational"
 
 
 def _should_drop_page_cache(file_path: str | Path) -> bool:
@@ -352,17 +457,19 @@ def _should_drop_page_cache(file_path: str | Path) -> bool:
             avail_bytes = min(avail_bytes, int(float(cg_avail_mb) * (1024**2)))
     except Exception:
         pass
-    if _is_rotational_storage(file_path):
-        # Preserve HDD page cache aggressively to avoid slow mechanical re-reads unless RAM is critically tight.
+    if detect_storage_kind(file_path) != "non_rotational":
+        # Preserve page cache aggressively on HDD / unknown USB/network storage to avoid slow re-reads.
         return avail_bytes < (file_bytes + 4 * (1024**3))
     return avail_bytes < (file_bytes * 2 + 8 * (1024**3))
 
 
 def _should_use_parallel_loader(file_path: str | Path, parallel_workers: int) -> bool:
-    """Use parallel anonymous-copy mmap loader only on non-rotational disks with aimdo off and ample RAM."""
+    """Use parallel anonymous-copy mmap loader only on confirmed non-rotational local storage."""
     if not str(file_path).endswith(".safetensors") or int(parallel_workers) <= 1:
         return False
     if _is_rotational_storage(file_path):
+        return False
+    if detect_storage_kind(file_path) != "non_rotational":
         return False
     try:
         import comfy.memory_management as cmm
@@ -425,17 +532,21 @@ def load_pruned_diffusion_model(
         if custom_operations is None:
             sd, metadata = comfy.utils.convert_old_quants(sd, "", metadata=metadata)
 
-    # Extract optional SVDQuant low-rank bypass weights (.lora_A / .lora_B) before model_config detection/load
+    # Extract optional SVDQuant low-rank bypass weights (.lora_A / .lora_B or .lora_A.weight / .lora_B.weight)
     lora_pairs: dict[str, dict[str, torch.Tensor]] = {}
     for k in list(sd.keys()):
-        if k.endswith(".lora_A"):
+        if k.endswith(".lora_A.weight"):
+            lora_pairs.setdefault(k[:-14], {})["A"] = sd.pop(k)
+        elif k.endswith(".lora_B.weight"):
+            lora_pairs.setdefault(k[:-14], {})["B"] = sd.pop(k)
+        elif k.endswith(".lora_A"):
             lora_pairs.setdefault(k[:-7], {})["A"] = sd.pop(k)
         elif k.endswith(".lora_B"):
             lora_pairs.setdefault(k[:-7], {})["B"] = sd.pop(k)
     svd_scale = 1.0
     svd_key = next(
         (k for k in ("orbit_x2v_svdquant", "orbitx2v_svdquant", "orient_svdquant", "svdquant") if metadata and k in metadata),
-        "orient_svdquant",
+        "orbit_x2v_svdquant",
     )
     if metadata and svd_key in metadata:
         try:
@@ -450,7 +561,7 @@ def load_pruned_diffusion_model(
     load_device = model_options.get("load_device", comfy.model_management.get_torch_device())
     model_config = comfy.model_detection.model_config_from_unet(sd, "", metadata=metadata)
     if model_config is None:
-        raise ValueError(f"Could not detect MiniMaxH3 config for {unet_path}")
+        raise ValueError(f"Could not detect diffusion model config for {unet_path}")
 
     offload_device = model_options.get("offload_device", comfy.model_management.unet_offload_device())
     unet_weight_dtype = list(model_config.supported_inference_dtypes)
@@ -526,17 +637,22 @@ def load_pruned_diffusion_model(
     model.load_model_weights(sd, "", assign=model_patcher.is_dynamic())
     if len(sd) > 0:
         raise RuntimeError(f"Left over unconsumed keys in {unet_path}: {list(sd.keys())[:10]}")
-    if lora_pairs and hasattr(dm, "blocks"):
+    if lora_pairs:
         wrapped_n = 0
         for mod_name, pair in lora_pairs.items():
             if "A" not in pair or "B" not in pair:
                 raise RuntimeError(f"Incomplete SVDQuant LoRA pair for {mod_name}: {list(pair.keys())}")
             parts = mod_name.split(".")
             parent: Any = dm
-            for p in parts[:-1]:
-                parent = parent[int(p)] if p.isdigit() else getattr(parent, p)
-            attr = parts[-1]
-            orig = getattr(parent, attr)
+            try:
+                for p in parts[:-1]:
+                    parent = parent[int(p)] if p.isdigit() else getattr(parent, p)
+                attr = parts[-1]
+                orig = getattr(parent, attr)
+            except (AttributeError, IndexError, KeyError, TypeError, ValueError) as exc:
+                raise RuntimeError(
+                    f"Cannot attach SVDQuant bypass module {mod_name!r} to model {type(dm).__name__}: {exc}"
+                ) from exc
             setattr(parent, attr, SVDQuantBypassLinear(orig, pair["A"], pair["B"], scale=svd_scale))
             wrapped_n += 1
         comfy.model_management.archive_model_dtypes(dm)

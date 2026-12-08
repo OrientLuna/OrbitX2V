@@ -11,10 +11,11 @@ from typing import Any, Callable, Iterable
 import torch
 
 from ..backends.base import SharedWeightWorkerPool
+from ..backends.runtime import get_device_runtime
 
 
 class SharedWeightInferencePool:
-    """Serve multiple concurrent requests against one read-only resident model on dedicated CUDA streams."""
+    """Serve multiple concurrent requests against one read-only resident model on dedicated accelerator streams."""
 
     def __init__(
         self,
@@ -25,17 +26,16 @@ class SharedWeightInferencePool:
         capacity_spec: SharedWeightWorkerPool | None = None,
     ) -> None:
         self.model = model
-        self.device = torch.device(
-            device if device is not None else ("cuda" if torch.cuda.is_available() else "cpu")
-        )
+        self.runtime = get_device_runtime(device if device is not None else "auto")
+        self.device = self.runtime.normalize_device(device)
         self.is_cuda = self.device.type == "cuda"
         cap = capacity_spec.max_concurrent_workers if capacity_spec is not None else int(max_workers)
         self.max_workers = max(1, min(int(max_workers), int(cap)))
 
         self._streams: list[Any]
         if self.is_cuda:
-            with torch.cuda.device(self.device):
-                self._streams = [torch.cuda.Stream(device=self.device) for _ in range(self.max_workers)]
+            with self.runtime.device_context(self.device):
+                self._streams = [self.runtime.create_stream(self.device) for _ in range(self.max_workers)]
         else:
             self._streams = [None] * self.max_workers
         self._slot_q: queue.Queue[int] = queue.Queue()
@@ -71,12 +71,12 @@ class SharedWeightInferencePool:
             try:
                 stream = self._streams[slot]
                 if self.is_cuda and stream is not None:
-                    with torch.cuda.device(self.device):
-                        with torch.cuda.stream(stream):
+                    with self.runtime.device_context(self.device):
+                        with self.runtime.stream_context(stream):
                             with torch.inference_mode():
                                 res = fn(self.model, *args, **kwargs)
                         stream.synchronize()
-                        alloc = torch.cuda.max_memory_allocated(self.device)
+                        alloc = self.runtime.max_memory_allocated(self.device)
                 else:
                     with torch.inference_mode():
                         res = fn(self.model, *args, **kwargs)

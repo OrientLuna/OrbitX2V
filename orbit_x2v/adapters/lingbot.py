@@ -455,10 +455,13 @@ class LingBotMoEAdapter:
                             s_off, s_len, tuple(cs.shape), cs.dtype,
                             zp_off, zp_len, tuple(czp.shape), czp.dtype,
                         )
+                    from ..backends.runtime import HostMemoryManager
+
+                    eff_pin = HostMemoryManager.effective_host_available_bytes() >= offset + 2 * (1024**3)
                     if plan.use_exact_page_pinning:
-                        flat_host = pinned_pool.alloc(offset, pin=True)
+                        flat_host = pinned_pool.alloc(offset, pin=eff_pin)
                     else:
-                        use_torch_pin = bool(torch.cuda.is_available() and dev.type == "cuda")
+                        use_torch_pin = bool(eff_pin and torch.cuda.is_available() and dev.type == "cuda")
                         flat_host = torch.empty((offset,), dtype=torch.uint8, pin_memory=use_torch_pin)
                     for name, cw, cs, czp in cold_chunks:
                         wo, wl, ws, wd, so, sl, ss, sd, zo, zl, zs, zd = layout[name]

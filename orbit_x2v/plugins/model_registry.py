@@ -75,13 +75,15 @@ def _has_adaln_curve_grid(norm_keys: set[str], metadata: Mapping[str, str]) -> b
 
 
 def _is_h3_image_checkpoint(sig: "CheckpointSignature") -> bool:
-    """Return True only when explicit MiniMax-H3-Image structural/metadata markers are present."""
+    """Return True only when explicit MiniMax-H3-Image markers (pdd_sigmas / image_model) are present."""
     has_audio = any(
         k.startswith(("audio_in", "audio_out", "audio_embed")) or k == "final_layer.audio_out.weight"
         for k in sig.keys
     )
     if has_audio:
         return False
+    if str(sig.metadata.get("task", "")).strip().lower() == "image":
+        return True
     cfg_raw = sig.metadata.get("config")
     if isinstance(cfg_raw, str) and cfg_raw.strip():
         try:
@@ -92,7 +94,7 @@ def _is_h3_image_checkpoint(sig: "CheckpointSignature") -> bool:
         except Exception:
             if '"pdd_sigmas"' in cfg_raw or '"minimax_h3_image"' in cfg_raw:
                 return True
-    return "final_layer.video_out.weight" in sig.keys
+    return False
 
 
 def _extract_quant_formats(
@@ -259,28 +261,57 @@ class ModelWorkloadSpec:
 
 
 def inspect_safetensors_signature(path: str | Path) -> CheckpointSignature:
-    """Inspect a .safetensors header cleanly in O(header) without reading tensor payloads."""
+    """Inspect a .safetensors checkpoint or sharded *.safetensors.index.json in O(header) without reading payloads."""
     from ..dense.parallel_loader import read_safetensors_header
 
-    header, _ = read_safetensors_header(path)
-    raw_meta = header.pop("__metadata__", None) or {}
-    metadata = {str(k): (v if isinstance(v, str) else json.dumps(v)) for k, v in raw_meta.items()}
+    p = Path(path)
+    shard_paths: list[Path] = []
+    if p.is_dir():
+        indexes = sorted(p.glob("*.safetensors.index.json"))
+        if indexes:
+            p = indexes[0]
+        else:
+            shards = sorted(p.glob("*.safetensors"))
+            if not shards:
+                raise FileNotFoundError(f"No safetensors or index.json found in {path}")
+            shard_paths = shards
+
+    if not shard_paths:
+        if p.name.endswith(".index.json"):
+            idx_obj = json.loads(p.read_text(encoding="utf-8"))
+            weight_map = idx_obj.get("weight_map", {})
+            seen_shards: list[str] = []
+            for sname in weight_map.values():
+                if sname not in seen_shards:
+                    seen_shards.append(sname)
+            if not seen_shards:
+                raise ValueError(f"Empty weight_map in safetensors index: {p}")
+            shard_paths = [p.parent / sname for sname in seen_shards]
+        else:
+            shard_paths = [p]
 
     norm_keys: set[str] = set()
     shapes: dict[str, tuple[int, ...]] = {}
     dtypes: dict[str, str] = {}
+    metadata: dict[str, str] = {}
     total_bytes = 0
 
-    for raw_k, info in header.items():
-        if not isinstance(info, dict):
-            continue
-        nk = _strip_common_prefix(str(raw_k))
-        norm_keys.add(nk)
-        shapes[nk] = tuple(int(x) for x in info.get("shape", ()))
-        dtypes[nk] = str(info.get("dtype", ""))
-        offs = info.get("data_offsets", (0, 0))
-        if len(offs) == 2:
-            total_bytes += max(0, int(offs[1]) - int(offs[0]))
+    for spath in shard_paths:
+        header, _ = read_safetensors_header(spath)
+        raw_meta = header.pop("__metadata__", None) or {}
+        for k, v in raw_meta.items():
+            metadata.setdefault(str(k), v if isinstance(v, str) else json.dumps(v))
+
+        for raw_k, info in header.items():
+            if not isinstance(info, dict):
+                continue
+            nk = _strip_common_prefix(str(raw_k))
+            norm_keys.add(nk)
+            shapes[nk] = tuple(int(x) for x in info.get("shape", ()))
+            dtypes[nk] = str(info.get("dtype", ""))
+            offs = info.get("data_offsets", (0, 0))
+            if len(offs) == 2:
+                total_bytes += max(0, int(offs[1]) - int(offs[0]))
 
     has_svdq, has_het = _detect_heterogeneity_and_svdquant(norm_keys, shapes)
     return CheckpointSignature(
@@ -513,7 +544,7 @@ H3_VAE_PROFILES: dict[str, dict[str, Any]] = {
 }
 
 
-class MiniMaxH3ImageFamilyPlugin(ModelFamilyPlugin):
+class MiniMaxH3ImageFamilyPlugin(MiniMaxH3FamilyPlugin):
     """Structural plugin for MiniMax-H3-Image / P-H3-Image dense image DiT checkpoints (no audio stream)."""
 
     family_id = "minimax_h3_image"
@@ -584,7 +615,7 @@ class LingBotMoEFamilyPlugin(ModelFamilyPlugin):
     priority = 90
 
     def match_signature(self, sig: CheckpointSignature) -> float:
-        has_experts = any(("experts." in k or ".router" in k or "gate.weight" in k) for k in sig.keys)
+        has_experts = any(("experts." in k or ".router" in k or ".moe.gate" in k) for k in sig.keys)
         has_wan_attn = any((".cross_attn." in k or ".self_attn." in k) for k in sig.keys)
         if has_experts and has_wan_attn:
             return 0.96
@@ -635,9 +666,9 @@ class Magi2MoEFamilyPlugin(ModelFamilyPlugin):
     priority = 85
 
     def match_signature(self, sig: CheckpointSignature) -> float:
-        has_experts = any(("experts." in k or ".router" in k or "moe" in k) for k in sig.keys)
+        has_experts = any(("experts." in k or ".router" in k or "moe" in k or "moe_mlp.W_gate" in k) for k in sig.keys)
         has_magi_meta = "magi" in sig.metadata.get("model_type", "").lower() or any(
-            "dense_layers" in k or "gate_up_proj" in k for k in sig.keys
+            "dense_layers" in k or "gate_up_proj" in k or "moe_mlp.W_gate" in k for k in sig.keys
         )
         if has_experts and (has_magi_meta or (34 <= sig.num_blocks <= 42 and "nvfp4" in sig.quant_formats)):
             return 0.94
@@ -677,6 +708,69 @@ class Magi2MoEFamilyPlugin(ModelFamilyPlugin):
         )
 
 
+class Wan22FamilyPlugin(ModelFamilyPlugin):
+    """Structural plugin for Wan2.1 / Wan2.2 dense / dual-expert DiT checkpoints."""
+
+    family_id = "wan22_dense"
+    display_name = "Wan2.1 / Wan2.2 Dense DiT"
+    arch_type = "dense_dit"
+    priority = 75
+
+    def match_signature(self, sig: CheckpointSignature) -> float:
+        has_experts = any(("experts." in k or ".router" in k) for k in sig.keys)
+        if has_experts:
+            return 0.0
+        has_self = any(".self_attn." in k for k in sig.keys)
+        has_cross = any(".cross_attn." in k for k in sig.keys)
+        if has_self and has_cross and sig.num_blocks >= 24:
+            return 0.91
+        return 0.0
+
+    def detect_subvariant(self, sig: CheckpointSignature) -> str:
+        return f"wan_{sig.quant_formats[0]}" if sig.quant_formats else "wan_dense_bf16"
+
+    def build_workload_spec(
+        self,
+        sig: CheckpointSignature,
+        *,
+        width: int = 1280,
+        height: int = 720,
+        num_frames: int = 81,
+    ) -> ModelWorkloadSpec:
+        size_gib = max(0.1, round(sig.total_bytes / (1024.0**3), 3))
+        return ModelWorkloadSpec(
+            family_id=self.family_id,
+            variant=self.detect_subvariant(sig),
+            arch_type="dense_dit",
+            unet_size_gib=size_gib,
+            num_blocks=sig.num_blocks or 40,
+            text_encoder_size_gib=6.5,
+            video_vae_size_gib=1.2,
+            audio_vae_size_gib=0.0,
+            width=int(width),
+            height=int(height),
+            num_frames=int(num_frames),
+            supports_block_streaming=True,
+            supports_sage_fp8=False,
+            supports_step_cache=True,
+            supports_stage_isolation=True,
+        )
+
+
+def _is_non_dit_asset(sig: CheckpointSignature) -> bool:
+    if not sig.keys:
+        return False
+    is_llm = any("embed_tokens." in k or ".self_attn.q_proj." in k for k in sig.keys) and any(
+        "model.layers." in k for k in sig.keys
+    )
+    is_vae = any(k.startswith(("encoder.down_blocks.", "decoder.up_blocks.", "quant_conv.")) for k in sig.keys)
+    is_lora_only = all(
+        (".lora_up." in k or ".lora_down." in k or k.endswith((".lora_A", ".lora_B", ".lora_A.weight", ".lora_B.weight", ".alpha")))
+        for k in sig.keys
+    )
+    return is_llm or is_vae or is_lora_only
+
+
 class GenericDiTFamilyPlugin(ModelFamilyPlugin):
     """Generic fallback plugin so third-party / fine-tuned DiTs work without hardcoded filenames or hashes."""
 
@@ -686,6 +780,8 @@ class GenericDiTFamilyPlugin(ModelFamilyPlugin):
     priority = 0
 
     def match_signature(self, sig: CheckpointSignature) -> float:
+        if _is_non_dit_asset(sig):
+            return 0.0
         if sig.num_blocks > 0:
             return 0.30
         if sig.keys:
@@ -718,8 +814,8 @@ class GenericDiTFamilyPlugin(ModelFamilyPlugin):
             width=int(width),
             height=int(height),
             num_frames=int(num_frames),
-            supports_block_streaming=True,
-            supports_sage_fp8=True,
+            supports_block_streaming=False,
+            supports_sage_fp8=False,
             supports_step_cache=False,
             supports_stage_isolation=True,
         )
@@ -751,15 +847,15 @@ def detect_model_family(sig: CheckpointSignature) -> tuple[ModelFamilyPlugin, fl
     """Select the highest-scoring ModelFamilyPlugin from structural checkpoint metadata."""
     ordered = sorted(_MODEL_FAMILIES.values(), key=lambda p: (-int(p.priority), p.family_id))
     best_plugin: ModelFamilyPlugin | None = None
-    best_score = -1.0
+    best_score = 0.0
     for plugin in ordered:
         score = float(plugin.match_signature(sig))
         if score > best_score:
             best_score = score
             best_plugin = plugin
-    if best_plugin is None:
+    if best_plugin is None or best_score <= 0.0:
         fallback = GenericDiTFamilyPlugin()
-        return fallback, fallback.match_signature(sig)
+        return fallback, max(0.0, float(fallback.match_signature(sig)))
     return best_plugin, best_score
 
 
@@ -857,6 +953,21 @@ def get_builtin_workload_spec(
             moe_total_experts=36 * 64,
             moe_expert_mb=24.0,
             supports_block_streaming=False,
+        ),
+        "wan22_a14b": ModelWorkloadSpec(
+            family_id="wan22_dense",
+            variant="wan_dense_bf16",
+            arch_type="dense_dit",
+            unet_size_gib=26.5,
+            num_blocks=40,
+            text_encoder_size_gib=6.5,
+            video_vae_size_gib=1.2,
+            audio_vae_size_gib=0.0,
+            width=1280,
+            height=720,
+            num_frames=81,
+            supports_block_streaming=True,
+            supports_sage_fp8=False,
         ),
     }
     key = name.strip().lower()
@@ -1047,6 +1158,7 @@ for _builtin_family in (
     MiniMaxH3FamilyPlugin(),
     LingBotMoEFamilyPlugin(),
     Magi2MoEFamilyPlugin(),
+    Wan22FamilyPlugin(),
     GenericDiTFamilyPlugin(),
 ):
     register_model_family(_builtin_family)

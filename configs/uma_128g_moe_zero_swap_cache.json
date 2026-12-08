@@ -1,8 +1,9 @@
 {
-  "name": "uma_spark_moe_zero_swap_cache",
+  "route": "moe",
+  "name": "uma_128g_moe_zero_swap_cache",
   "runtime_paradigm": "uma_resident",
-  "hardware_profile": "dgx_spark_unified",
-  "model_root": "models/lingbot-video-moe-uint4",
+  "hardware_profile": "uma_unified_128g",
+  "model_root": "WaveCut/LingBot-Video-MoE-30B-A3B-SDNQ-uint4-static",
   "vram_budget_gb": 100.0,
   "offload": false,
   "enable_expert_swap": false,
@@ -24,5 +25,5 @@
   "guidance_scale": 3.0,
   "shift": 3.0,
   "seed": 4201,
-  "notes": "DGX Spark 128G UMA zero-swap all-expert LingBot-MoE / Wan2.2 + FastCache/TeaCache; draft offload disabled."
+  "notes": "128 GiB UMA zero-swap all-expert LingBot-MoE + StepCache; draft offload disabled."
 }

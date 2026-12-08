@@ -27,7 +27,7 @@ orbit-x2v/
 │   ├── uma.py                    # UMA detection & UMARuntimePolicy (discrete_offload vs uma_resident)
 │   ├── hardware.py               # GPU/cgroup/attention/DMA probing + UMA-aware auto_tune_plan()
 │   ├── cli.py                    # `orbit-x2v` CLI: info, probe, dense, run, magi2-plan, topology
-│   ├── fusion_kernels.py         # Triton RMSNorm+AdaLN (Opt A), RMSNorm+RoPE (Opt B), SageFP8 (Opt C, S_bucket)
+│   ├── fusion_kernels.py         # Triton RMSNorm+AdaLN, RMSNorm+RoPE, SageFP8 (S_bucket)
 │   ├── kernels.py                # Tiered W4A16 Triton Grouped GEMM
 │   ├── kernels_nvfp4.py          # Zero-unpack NVFP4 Triton Grouped GEMM (MAGI-2)
 │   ├── pinned_memory.py          # Exact 4 KiB cudaHostRegister pool, fadvise_dontneed, malloc_trim
@@ -91,5 +91,5 @@ orbit-x2v/
 - `dense_h3_ref2va_{16g,12g,8g}.json` — Explicit W4A8 Reference-to-Audio-Video block-streaming presets (`keep=50 / 20 / 0`).
 - `lingbot_*.json` — `LingBot-Video-MoE-30B-A3B` (`12g` / `16g` lossless & FastCache presets).
 - `magi2_*.json` — `MAGI-2-preview-114B NVFP4` single-GPU (`24g` probe / `48g` lossless / StepCache / Pruned-60%) and dual-GPU `PP=2` presets.
-- `uma_spark_*.json` — Explicit `uma_resident` presets for `128 GB+` unified-memory platforms (`h3_nvfp4_resident`, `moe_zero_swap_cache`, `disagg_hub`).
+- `uma_128g_*.json` — Explicit `uma_resident` presets for `128 GB+` unified-memory platforms (`h3_nvfp4_resident`, `moe_zero_swap_cache`, `disagg_hub`).
 - `wan22_a14b_{16g,12g}.json` — Experimental `Wan2.2-A14B` configuration templates (surfaced under `experimental_presets` in `orbit-x2v info`).

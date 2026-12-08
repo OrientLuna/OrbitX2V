@@ -131,11 +131,17 @@ def _evaluate_moe_device(
     tier2_slots = min(remaining, int(usable_host_gib // max(expert_gib, 1e-5)))
     tier3_slots = max(0, remaining - tier2_slots)
     peak_vram = round(float(workload.moe_backbone_gib) + act_gib + tier1_slots * expert_gib + 0.9, 2)
-    peak_ram = round(max(float(workload.text_encoder_size_gib), tier2_slots * expert_gib) + 4.0, 2)
+    cold_host_gib = remaining * expert_gib
+    peak_ram = round(max(float(workload.text_encoder_size_gib), cold_host_gib) + 4.0, 2)
     warnings: list[str] = []
     if tier3_slots > 0:
-        warnings.append(f"Host RAM headroom allows {tier2_slots}/{remaining} pinned experts; {tier3_slots} spill to Tier-3 disk.")
-    feasible = peak_vram <= dev.vram_total_gib and tier1_slots >= 256
+        warnings.append(
+            f"Host RAM headroom allows {tier2_slots}/{remaining} pinned experts, while Tier-3 NVMe paging "
+            f"still allocates host RAM for all {remaining} cold experts ({cold_host_gib:.1f} GiB needed vs "
+            f"{hw.host.effective_available_gib:.1f} GiB effective available)."
+        )
+    host_ok = (tier3_slots == 0) and (hw.host.effective_available_gib >= cold_host_gib + 2.0)
+    feasible = peak_vram <= dev.vram_total_gib and tier1_slots >= 256 and host_ok
     return feasible, peak_vram, peak_ram, tier1_slots, tier2_slots, tier3_slots, warnings
 
 
@@ -369,7 +375,8 @@ class DiscreteSingleGpuStrategy(PolicyStrategyPlugin):
         pin_host = hw.host.effective_available_gib >= (float(workload.unet_size_gib) + 6.0)
         parallel_mmap = hw.host.effective_available_gib >= (2.0 * float(workload.unet_size_gib) + 8.0)
         peak_ram = estimate_host_ram_need_gib(workload, stage_isolated=stage_isolated, pin_host=pin_host)
-        ram_ok = hw.host.effective_available_gib >= (float(workload.unet_size_gib) + 2.0)
+        min_stage_host = max(float(workload.unet_size_gib), float(workload.text_encoder_size_gib)) + float(workload.video_vae_size_gib) + 1.5
+        ram_ok = hw.host.effective_available_gib >= max(peak_ram - 0.5, min_stage_host)
 
         warnings: list[str] = []
         step_cache_thresh = 0.0
@@ -424,7 +431,6 @@ class DiscreteSingleGpuStrategy(PolicyStrategyPlugin):
                     "parallel_mmap_copy": parallel_mmap,
                     "tiled_vae": dev.vram_total_gib < 28.0 or tokens >= 90000,
                     "sage_fp8_attention": bool(dev.fp8_supported and workload.supports_sage_fp8),
-                    # 2-slot FixedSlotBlockStreamer & DenseStepCache are mutually exclusive
                     "step_cache_thresh": step_cache_thresh,
                 },
                 warnings=warnings,
@@ -615,7 +621,7 @@ class HeterogeneousMultiGpuStrategy(PolicyStrategyPlugin):
         )
         primary_resident = keep_p >= workload.num_blocks
         aux_stage_need = min(float(workload.text_encoder_size_gib), 11.5) + 1.5
-        aux_can_hold_stage13 = aux_main.vram_total_gib >= 8.0
+        aux_can_hold_stage13 = aux_main.vram_total_gib >= aux_stage_need
         pin_host = hw.host.effective_available_gib >= (float(workload.unet_size_gib) + 6.0)
         peak_ram = estimate_host_ram_need_gib(workload, stage_isolated=True, pin_host=pin_host)
 

@@ -1,4 +1,4 @@
-"""ComfyKitchen / PyTorch ExecutionBackend wrapping Dense MiniMax-H3 (FL2VA / Ref2VA / Regen2K) and MoE runners."""
+"""ComfyKitchen / PyTorch ExecutionBackend wrapping Dense MiniMax-H3 (FL2VA / Ref2VA / Regen2K / Image)."""
 
 from __future__ import annotations
 
@@ -11,33 +11,55 @@ from .base import BackendCapabilities, ExecutionBackend, ParallelTopology
 class ComfyKitchenBackend(ExecutionBackend):
     capabilities = BackendCapabilities(
         name="comfy_kitchen",
-        device_types=("cuda", "cpu"),
-        precisions=("bf16", "fp8", "int8_convrot", "asym_w4a8_int8", "w3a8_int8"),
+        device_types=("cuda",),
+        precisions=("bf16", "fp8", "int8_convrot", "asym_w4a8_int8", "w3a8_int8", "nvfp4"),
         supports_cuda_graph=False,
+        supports_device_graph=False,
         supports_fixed_slot_streaming=True,
-        supports_shared_weight_concurrency=True,
-        supports_ulysses_sp=True,
-        supports_moe_ep=True,
+        supports_shared_weight_concurrency=False,
+        supports_ulysses_sp=False,
+        supports_moe_ep=False,
         supports_unified_memory=True,
     )
+
+    @staticmethod
+    def _parse_keep_gpu_blocks(raw_keep: Any) -> int | str | None:
+        if raw_keep is None:
+            return "auto"
+        if isinstance(raw_keep, str):
+            low = raw_keep.strip().lower()
+            if low in ("all", "auto"):
+                return low
+            return int(low)
+        return int(raw_keep)
 
     def resolve_assets(self, asset_spec: dict[str, Any]) -> dict[str, Any]:
         unet = Path(asset_spec["unet_path"])
         if not unet.exists():
             raise FileNotFoundError(f"ComfyKitchenBackend: missing UNET checkpoint: {unet}")
+        raw_chunk = asset_spec.get("chunk_size", asset_spec.get("mlp_chunk_size"))
         return {
             "unet_path": str(unet),
             "vram_budget_gb": float(asset_spec.get("vram_budget_gb", 16.0)),
-            "keep_gpu_blocks": int(asset_spec.get("keep_gpu_blocks", 50)),
-            "chunk_size": int(asset_spec.get("chunk_size", 16384)),
+            "keep_gpu_blocks": self._parse_keep_gpu_blocks(asset_spec.get("keep_gpu_blocks", "auto")),
+            "chunk_size": int(raw_chunk) if raw_chunk is not None else None,
+            "runtime_paradigm": asset_spec.get("runtime_paradigm"),
+            "sage_fp8_attention": bool(asset_spec.get("sage_fp8_attention", False)),
+            "step_cache_thresh": float(asset_spec.get("step_cache_thresh", 0.0)),
             "comfyui_root": asset_spec.get("comfyui_root"),
             "models_dir": asset_spec.get("models_dir"),
+            "resident": bool(asset_spec.get("resident", False)),
+            "device": asset_spec.get("device", 0),
         }
 
     def load_and_init(self, resolved_assets: dict[str, Any], *, topology: ParallelTopology | None = None) -> dict[str, Any]:
         from orbit_x2v.dense.runner import MiniMaxH3Runner
 
-        kw = {"vram_budget_gb": resolved_assets["vram_budget_gb"]}
+        kw: dict[str, Any] = {
+            "vram_budget_gb": resolved_assets["vram_budget_gb"],
+            "resident": bool(resolved_assets.get("resident", False)),
+            "device": resolved_assets.get("device", 0),
+        }
         if resolved_assets.get("comfyui_root"):
             kw["comfyui_root"] = resolved_assets["comfyui_root"]
         if resolved_assets.get("models_dir"):
@@ -50,15 +72,18 @@ class ComfyKitchenBackend(ExecutionBackend):
         }
 
     def canonicalize_request(self, request: dict[str, Any]) -> dict[str, Any]:
+        task = str(request.get("task", "fl2va")).strip().lower()
         return {
+            "task": task,
             "prompt": str(request["prompt"]),
             "image": request.get("image"),
-            "output_mp4": str(request["output_mp4"]),
+            "output_mp4": str(request.get("output_mp4") or request.get("output") or ""),
             "width": int(request.get("width", 1024)),
-            "height": int(request.get("height", 576)),
-            "frames": int(request.get("frames", 124)),
+            "height": int(request.get("height", 1024 if task == "image" else 576)),
+            "frames": int(request.get("frames", 1 if task == "image" else 124)),
             "steps": int(request.get("steps", 20)),
             "seed": int(request.get("seed", 42)),
+            "custom_sigmas": request.get("custom_sigmas"),
         }
 
     def prepare_profile(self, instance: dict[str, Any], canonical_req: dict[str, Any]) -> dict[str, Any]:
@@ -66,21 +91,40 @@ class ComfyKitchenBackend(ExecutionBackend):
         return {
             "keep_gpu_blocks": assets["keep_gpu_blocks"],
             "chunk_size": assets["chunk_size"],
+            "runtime_paradigm": assets.get("runtime_paradigm"),
+            "sage_fp8_attention": bool(assets.get("sage_fp8_attention", False)),
+            "step_cache_thresh": float(assets.get("step_cache_thresh", 0.0)),
             "shape_key": (canonical_req["width"], canonical_req["height"], canonical_req["frames"]),
         }
 
     def execute(self, instance: dict[str, Any], profile: dict[str, Any], canonical_req: dict[str, Any]) -> Any:
         runner = instance["runner"]
+        common_kw = {
+            "unet_path": instance["assets"]["unet_path"],
+            "prompt": canonical_req["prompt"],
+            "width": canonical_req["width"],
+            "height": canonical_req["height"],
+            "steps": canonical_req["steps"],
+            "seed": canonical_req["seed"],
+            "keep_gpu_blocks": profile.get("keep_gpu_blocks"),
+            "mlp_chunk_size": profile.get("chunk_size"),
+            "runtime_paradigm": profile.get("runtime_paradigm"),
+            "sage_fp8_attention": bool(profile.get("sage_fp8_attention", False)),
+            "step_cache_thresh": float(profile.get("step_cache_thresh", 0.0)),
+        }
+        if canonical_req["task"] == "image":
+            return runner.generate_image(
+                output_png=canonical_req["output_mp4"],
+                ref_images=[canonical_req["image"]] if canonical_req["image"] else None,
+                **common_kw,
+            )
         return runner.generate(
-            unet_path=instance["assets"]["unet_path"],
-            prompt=canonical_req["prompt"],
             first_frame=canonical_req["image"],
             output_mp4=canonical_req["output_mp4"],
-            width=canonical_req["width"],
-            height=canonical_req["height"],
             length=canonical_req["frames"],
-            steps=canonical_req["steps"],
-            seed=canonical_req["seed"],
+            task=canonical_req["task"],
+            custom_sigmas=canonical_req.get("custom_sigmas"),
+            **common_kw,
         )
 
     def interpret_output(self, raw_output: Any, canonical_req: dict[str, Any]) -> dict[str, Any]:
@@ -91,3 +135,7 @@ class ComfyKitchenBackend(ExecutionBackend):
         if st is not None and hasattr(st, "close"):
             st.close()
         instance["streamer"] = None
+        runner = instance.get("runner")
+        if runner is not None and hasattr(runner, "close"):
+            runner.close()
+        instance["runner"] = None

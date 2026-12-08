@@ -46,9 +46,14 @@ class StageIsolatedPipeline:
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Stage 1: Run text encoder on GPU, cache embeddings to CPU, and vacate GPU."""
         if negative_prompt is None:
-            from lingbot_video.pipeline_lingbot_video import DEFAULT_NEGATIVE_PROMPT
+            negative_prompt = str(getattr(self.pipe, "default_negative_prompt", ""))
+            if not negative_prompt:
+                try:
+                    from lingbot_video.pipeline_lingbot_video import DEFAULT_NEGATIVE_PROMPT
 
-            negative_prompt = DEFAULT_NEGATIVE_PROMPT
+                    negative_prompt = DEFAULT_NEGATIVE_PROMPT
+                except ImportError:
+                    negative_prompt = ""
         self.pipe.text_encoder.to(self.device)
         prompt_embeds, prompt_mask = self.pipe.encode_prompt(prompt, device=self.device)
         neg_embeds, neg_mask = self.pipe.encode_prompt(negative_prompt, device=self.device)

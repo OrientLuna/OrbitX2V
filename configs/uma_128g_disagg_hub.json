@@ -1,7 +1,8 @@
 {
-  "name": "uma_spark_disagg_hub",
+  "route": "rpc_hub",
+  "name": "uma_128g_disagg_hub",
   "runtime_paradigm": "uma_resident",
-  "hardware_profile": "dgx_spark_unified",
+  "hardware_profile": "uma_unified_128g",
   "rpc_protocol": "orbit_x2v.parallel.disaggregated_rpc.StageRPCServer",
   "host": "0.0.0.0",
   "port": 18920,
@@ -23,5 +24,5 @@
     "std_video_vae": "vae/minimax_h3_video_vae_fp16.safetensors",
     "audio_vae": "vae/minimax_h3_audio_vae_fp32.safetensors"
   },
-  "notes": "DGX Spark 128G resident StageRPCServer hub serving Qwen3-VL 32B NVFP4 + Fast/Std Video VAE + Audio VAE."
+  "notes": "128 GiB UMA resident StageRPCServer hub serving Qwen3-VL 32B NVFP4 + Fast/Std Video VAE + Audio VAE."
 }

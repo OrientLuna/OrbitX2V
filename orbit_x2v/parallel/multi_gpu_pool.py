@@ -83,9 +83,12 @@ def _worker_loop(
     runner_kwargs: dict[str, Any],
     job_q: Any,
     res_q: Any,
+    visible_devices_env_var: str = "CUDA_VISIBLE_DEVICES",
 ) -> None:
-    os.environ["CUDA_VISIBLE_DEVICES"] = str(int(gpu_id))
-    os.environ.setdefault("HF_HUB_OFFLINE", "1")
+    if visible_devices_env_var:
+        os.environ[visible_devices_env_var] = str(int(gpu_id))
+    if runner_kwargs.get("offline", True):
+        os.environ.setdefault("HF_HUB_OFFLINE", "1")
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     pinned = _apply_cpu_affinity(cpu_cores)
 
@@ -140,6 +143,9 @@ class MultiGPUDenseWorkerPool:
             self._runner_kwargs["models_dir"] = str(models_dir)
 
         self._ctx = mp.get_context("spawn")
+        from ..backends.runtime import get_device_runtime
+
+        self._visible_env_var = get_device_runtime("auto").visible_devices_env_var or "CUDA_VISIBLE_DEVICES"
         self._job_q: Any = None
         self._res_q: Any = None
         self._procs: list[mp.Process] = []
@@ -153,7 +159,14 @@ class MultiGPUDenseWorkerPool:
         for gid in self.gpu_ids:
             p = self._ctx.Process(
                 target=_worker_loop,
-                args=(gid, self.cpu_affinity_map[gid], dict(self._runner_kwargs), self._job_q, self._res_q),
+                args=(
+                    gid,
+                    self.cpu_affinity_map[gid],
+                    dict(self._runner_kwargs),
+                    self._job_q,
+                    self._res_q,
+                    self._visible_env_var,
+                ),
                 daemon=False,
             )
             p.start()
@@ -196,8 +209,24 @@ class MultiGPUDenseWorkerPool:
         per_gpu_jobs: dict[int, int] = {g: 0 for g in self.gpu_ids}
         per_gpu_peak: dict[int, float] = {g: 0.0 for g in self.gpu_ids}
         total_frames = 0
-        for _ in range(len(job_list)):
-            kind, idx, job_id, gid, pinned, result, err = self._res_q.get()
+        received = 0
+        while received < len(job_list):
+            try:
+                msg = self._res_q.get(timeout=0.5)
+            except Exception as exc:
+                if exc.__class__.__name__ != "Empty":
+                    raise
+                dead = [p for p in self._procs if not p.is_alive() and p.exitcode not in (0, None)]
+                if dead:
+                    codes = [(p.pid, p.exitcode) for p in dead]
+                    self.close()
+                    raise RuntimeError(f"MultiGPUDenseWorkerPool worker died mid-batch: {codes}")
+                if self._procs and not any(p.is_alive() for p in self._procs):
+                    self.close()
+                    raise RuntimeError("All MultiGPUDenseWorkerPool workers exited before batch completed")
+                continue
+
+            kind, idx, job_id, gid, pinned, result, err = msg
             if kind != "done":
                 raise RuntimeError(f"Unexpected worker message: {kind}")
             outcomes[idx] = MultiGPUJobOutcome(
@@ -213,6 +242,7 @@ class MultiGPUDenseWorkerPool:
                 total_frames += int(result.get("frames", 0))
                 peak_mb = float(result.get("torch_peak_allocated_mb", 0.0))
                 per_gpu_peak[gid] = max(per_gpu_peak.get(gid, 0.0), peak_mb)
+            received += 1
 
         wall_s = max(1e-6, time.perf_counter() - t0)
         ok_count = sum(1 for o in outcomes if o.error is None)
@@ -227,11 +257,15 @@ class MultiGPUDenseWorkerPool:
         )
 
     def close(self) -> None:
-        if self._started:
-            for _ in self._procs:
-                self._job_q.put(None)
+        if self._started or self._procs:
             for p in self._procs:
-                p.join(timeout=30.0)
+                if p.is_alive() and self._job_q is not None:
+                    try:
+                        self._job_q.put(None)
+                    except Exception:
+                        pass
+            for p in self._procs:
+                p.join(timeout=10.0)
                 if p.is_alive():
                     p.terminate()
                     p.join(timeout=5.0)
