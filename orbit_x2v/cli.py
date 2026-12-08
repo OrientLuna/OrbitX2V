@@ -58,6 +58,21 @@ def _resolve_model_root(model_ref: str) -> Path:
         ) from exc
 
 
+def _preset_entry_point(cfg: dict[str, Any], preset_stem: str) -> str:
+    route = str(cfg.get("route", "")).strip().lower()
+    name = str(cfg.get("name", preset_stem)).strip().lower()
+    model_str = str(cfg.get("model", "")).strip().lower()
+    if cfg.get("adapter") == "wan22" or name.startswith("wan22_") or preset_stem.startswith("wan22_"):
+        return "orbit_x2v.adapters.Wan22DualExpertAdapter"
+    if route == "rpc_hub":
+        return "orbit_x2v.parallel.disaggregated_rpc.StageRPCServer"
+    if route == "magi2" or name.startswith("magi2_") or preset_stem.startswith("magi2_") or "magi-2" in model_str:
+        return "orbit-x2v magi2-plan / orbit_x2v.adapters.Magi2MoEAdapter"
+    if route == "dense" or name.startswith(("dense_", "minimini_", "uma_128g_h3", "uma_spark_h3")):
+        return "orbit-x2v dense"
+    return "orbit-x2v run"
+
+
 def _cmd_info(_args: argparse.Namespace) -> None:
     from . import __version__
 
@@ -65,7 +80,14 @@ def _cmd_info(_args: argparse.Namespace) -> None:
     all_presets = sorted(p.name for p in cfg_dir.glob("*.json")) if cfg_dir is not None else []
     experimental: list[str] = []
     presets: list[str] = []
+    preset_routes: dict[str, str] = {}
     for name in all_presets:
+        if cfg_dir is not None:
+            try:
+                cfg_obj = json.loads((cfg_dir / name).read_text(encoding="utf-8"))
+                preset_routes[name] = _preset_entry_point(cfg_obj, Path(name).stem)
+            except Exception:
+                preset_routes[name] = "unknown"
         if name.startswith("wan22_"):
             experimental.append(name)
         else:
@@ -76,6 +98,7 @@ def _cmd_info(_args: argparse.Namespace) -> None:
         "version": __version__,
         "presets": presets,
         "experimental_presets": experimental,
+        "preset_routes": preset_routes,
     }
     try:
         from .uma import detect_unified_memory, resolve_runtime_policy
@@ -132,6 +155,7 @@ def _scan_safetensors_dir(
     width: int | None,
     height: int | None,
     frames: int | None,
+    te_profile: str | None = None,
     max_depth: int = 3,
 ) -> list[dict[str, Any]]:
     from .plugins import detect_model_family, inspect_safetensors_signature, recommend_execution_plan
@@ -181,12 +205,14 @@ def _scan_safetensors_dir(
                 )
                 continue
             dw, dh, df = _default_dims_for_family(family)
-            spec = family.build_workload_spec(
-                sig,
-                width=int(width) if width is not None else dw,
-                height=int(height) if height is not None else dh,
-                num_frames=int(frames) if frames is not None else df,
-            )
+            spec_kw: dict[str, Any] = {
+                "width": int(width) if width is not None else dw,
+                "height": int(height) if height is not None else dh,
+                "num_frames": int(frames) if frames is not None else df,
+            }
+            if family.family_id == "minimax_h3_image" and te_profile:
+                spec_kw["te_profile"] = str(te_profile)
+            spec = family.build_workload_spec(sig, **spec_kw)
             ranked = recommend_execution_plan(hw, spec)
             scanned.append(
                 {
@@ -280,12 +306,15 @@ def _cmd_probe(args: argparse.Namespace) -> None:
             workloads = []
         else:
             dw, dh, df = _default_dims_for_family(family)
-            spec = family.build_workload_spec(
-                sig,
-                width=int(args.width) if args.width is not None else dw,
-                height=int(args.height) if args.height is not None else dh,
-                num_frames=int(args.frames) if args.frames is not None else df,
-            )
+            spec_kw: dict[str, Any] = {
+                "width": int(args.width) if args.width is not None else dw,
+                "height": int(args.height) if args.height is not None else dh,
+                "num_frames": int(args.frames) if args.frames is not None else df,
+            }
+            te_prof = getattr(args, "te_profile", None)
+            if family.family_id == "minimax_h3_image" and te_prof:
+                spec_kw["te_profile"] = str(te_prof)
+            spec = family.build_workload_spec(sig, **spec_kw)
             checkpoint_info = {
                 "path": str(model_p.resolve()),
                 "detected_family": family.family_id,
@@ -338,6 +367,7 @@ def _cmd_probe(args: argparse.Namespace) -> None:
             width=args.width,
             height=args.height,
             frames=args.frames,
+            te_profile=getattr(args, "te_profile", None),
         )
         out["scanned_checkpoints"] = scanned
 
@@ -447,6 +477,17 @@ def _cmd_dense(args: argparse.Namespace) -> None:
     from .dense.runner import DEFAULT_COMFYUI_ROOT, DEFAULT_MODELS_DIR, MiniMaxH3Runner
 
     cfg = _load_preset(args.preset)
+    route = str(cfg.get("route", "")).strip().lower()
+    preset_stem = Path(args.preset).stem.lower() if args.preset else ""
+    preset_name = str(cfg.get("name", preset_stem)).strip().lower()
+    if cfg.get("adapter") == "wan22" or preset_name.startswith("wan22_"):
+        raise ValueError("Wan2.2 presets use `orbit_x2v.adapters.Wan22DualExpertAdapter`, not `orbit-x2v dense`.")
+    if route == "rpc_hub":
+        raise ValueError("Disaggregated RPC hub presets use `orbit_x2v.parallel.disaggregated_rpc.StageRPCServer`, not `orbit-x2v dense`.")
+    if route == "magi2" or preset_name.startswith("magi2_") or "magi-2" in str(cfg.get("model", "")).lower():
+        raise ValueError("MAGI-2 presets use `orbit-x2v magi2-plan` or `orbit_x2v.adapters.Magi2MoEAdapter`, not `orbit-x2v dense`.")
+    if route == "moe" or preset_name.startswith(("lingbot_", "uma_128g_moe", "uma_spark_moe")):
+        raise ValueError("MoE presets must be launched with `orbit-x2v run --preset ...`, not `orbit-x2v dense`.")
     prompt_val = args.prompt
     if args.prompt_file:
         raw = json.loads(Path(args.prompt_file).read_text(encoding="utf-8"))
@@ -510,7 +551,7 @@ def _cmd_dense(args: argparse.Namespace) -> None:
     cfg_task = str(cfg.get("task", "")).strip().lower()
     if args.task and args.task != "auto":
         eff_task = str(args.task)
-    elif cfg_task == "image":
+    elif getattr(args, "is_ph3", False) or cfg_task == "image":
         eff_task = "image"
     elif ref_images or ref_audios:
         eff_task = "ref2va"
@@ -524,6 +565,15 @@ def _cmd_dense(args: argparse.Namespace) -> None:
         "creative": [0.909375, 0.8571428571428571, 0.6666666666666666, 0.0],
     }
     raw_regen = getattr(args, "regen_profile", None)
+    if eff_task == "image":
+        if ref_audios:
+            raise ValueError("Image mode (--task image / --is-ph3) does not accept --ref-audio.")
+        if raw_regen is not None and str(raw_regen).strip().lower() != "none":
+            raise ValueError("Image mode (--task image / --is-ph3) does not accept --regen-profile.")
+        if Path(args.output).suffix.lower() in {".mp4", ".mkv", ".mov", ".avi", ".webm"}:
+            raise ValueError(
+                f"Image mode writes an image file, got video suffix {Path(args.output).suffix!r} for --output {args.output!r}; pass e.g. output.png."
+            )
     if raw_regen is not None and str(raw_regen).strip().lower() == "none":
         regen_profile = None
     else:
@@ -625,18 +675,31 @@ def _cmd_dense(args: argparse.Namespace) -> None:
 
 def _cmd_run(args: argparse.Namespace) -> None:
     cfg = _load_preset(args.preset)
-    if cfg.get("adapter") == "wan22":
+    route = str(cfg.get("route", "")).strip().lower()
+    preset_stem = Path(args.preset).stem.lower() if args.preset else ""
+    preset_name = str(cfg.get("name", preset_stem)).strip().lower()
+    if cfg.get("adapter") == "wan22" or preset_name.startswith("wan22_"):
         raise NotImplementedError(
             "Wan2.2-A14B dual-expert handoff is currently exposed via the Python API "
             "(orbit_x2v.adapters.Wan22DualExpertAdapter) and is not yet wired to `orbit-x2v run`."
         )
-    preset_name = str(cfg.get("name", ""))
-    if cfg.get("route") == "dense" or preset_name.startswith(("dense_", "minimini_", "uma_128g_h3", "uma_spark_h3")):
-        raise ValueError("Dense MiniMax-H3 presets must be launched with `orbit-x2v dense --preset ...`.")
-    if cfg.get("route") == "magi2" or preset_name.startswith("magi2_") or cfg.get("paradigm") == "dual_pp":
+    if route == "rpc_hub":
         raise ValueError(
-            "MAGI-2-114B presets use `orbit-x2v magi2-plan` or the Python `orbit_x2v.adapters.Magi2MoEAdapter` API, not `orbit-x2v run`."
+            "Disaggregated RPC hub presets must be launched with `orbit_x2v.parallel.disaggregated_rpc.StageRPCServer`, not `orbit-x2v run`."
         )
+    if route == "dense" or preset_name.startswith(("dense_", "minimini_", "uma_128g_h3", "uma_spark_h3")):
+        raise ValueError("Dense MiniMax-H3 presets must be launched with `orbit-x2v dense --preset ...`.")
+    if (
+        route == "magi2"
+        or preset_name.startswith("magi2_")
+        or "magi-2" in str(cfg.get("model", "")).lower()
+        or cfg.get("paradigm") in ("single", "dual_pp")
+    ):
+        raise ValueError(
+            "MAGI-2-114B presets use `orbit-x2v magi2-plan --paradigm single|dual_pp` or the Python `orbit_x2v.adapters.Magi2MoEAdapter` API, not `orbit-x2v run`."
+        )
+    if route and route != "moe":
+        raise ValueError(f"Unsupported preset route {route!r} for `orbit-x2v run`.")
 
     import gc
 
@@ -867,10 +930,13 @@ def _cmd_magi2_plan(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
+    from . import __version__
+
     parser = argparse.ArgumentParser(
         prog="orbit-x2v",
         description="OrbitX2V Unified Engine CLI (Dense MiniMini-H3, LingBot-30B, MAGI-2-114B, and UMA)",
     )
+    parser.add_argument("-V", "--version", action="version", version=f"orbit-x2v {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_info = sub.add_parser("info", help="Show presets, UMA detection, and local GPU telemetry")
@@ -974,6 +1040,7 @@ def main() -> None:
     p_probe.add_argument("--height", type=int, default=None)
     p_probe.add_argument("--frames", type=int, default=None)
     p_probe.add_argument("--backend", default="auto", help="Preferred hardware backend plugin (auto, cuda, rocm, mps, cpu, or custom)")
+    p_probe.add_argument("--te-profile", default=None, help="Optional text encoder profile (e.g. qwen35_9b_te_pk for H3-Image)")
     p_probe.add_argument("--measure-bandwidth", action="store_true")
     p_probe.add_argument("--human", action="store_true", help="Print concise human-readable summary instead of JSON")
     p_probe.set_defaults(func=_cmd_probe)

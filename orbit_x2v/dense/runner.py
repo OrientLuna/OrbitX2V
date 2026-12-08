@@ -302,12 +302,15 @@ class MiniMaxH3Runner:
         if self._resident_cache:
             self._resident_cache.clear()
         if self._bootstrapped:
-            self._clear_vram(
-                discard_models=True,
-                owned_model_ids=self._owned_model_ids if self._owned_model_ids else None,
-                runtime=self.runtime,
-            )
-            self._owned_model_ids.clear()
+            if self._owned_model_ids:
+                self._clear_vram(
+                    discard_models=True,
+                    owned_model_ids=set(self._owned_model_ids),
+                    runtime=self.runtime,
+                )
+                self._owned_model_ids.clear()
+            else:
+                self.runtime.empty_cache()
 
     def __enter__(self) -> "MiniMaxH3Runner":
         return self
@@ -777,7 +780,7 @@ class MiniMaxH3Runner:
 
         _, blocks_raw = _find_block_container(dm)
         blocks = blocks_raw if blocks_raw is not None else []
-        if blocks and (eff_chunk_size > 0 or hasattr(blocks[0].mlp, "chunk_size")):
+        if blocks and (eff_chunk_size > 0 or any(hasattr(getattr(blocks[0], a, None), "chunk_size") for a in ("mlp", "ffn", "ff"))):
             install_sequence_chunked_mlp(model_patcher, chunk_size=eff_chunk_size)
         n_blocks = len(blocks)
         unet_size_gib = unet_p.stat().st_size / (1024.0**3) if unet_p.exists() else None
@@ -851,7 +854,7 @@ class MiniMaxH3Runner:
         s2_res_mb = self.runtime.max_memory_reserved(self.device) / (1024**2)
         del guider, noise, sampler, sigmas, positive, latent
         if not self.resident:
-            del dm, model_patcher
+            del guider, noise, sampler, sigmas, positive, latent, blocks, blocks_raw, orig_load, orig_size, dm, model_patcher
             self._clear_vram(
                 discard_models=True,
                 drop_cache_paths=[unet_p],
@@ -954,7 +957,7 @@ class MiniMaxH3Runner:
         import folder_paths
         import nodes
         from comfy_extras.nodes_custom_sampler import BasicGuider, BasicScheduler, KSamplerSelect, RandomNoise, SamplerCustomAdvanced
-        from comfy_extras.nodes_minimax_h3 import MiniMaxH3ImageConditioning, PH3ImageConditioning
+        from comfy_extras.nodes_minimax_h3 import MiniMaxH3ImageConditioning
         from ..uma import resolve_runtime_policy
         from .fast_attention import install_dense_sage_fp8
         from .step_cache import install_dense_step_cache
@@ -981,7 +984,12 @@ class MiniMaxH3Runner:
         try:
             clip = self._get_clip(clip_name, clip_path=clip_path)
             vae = self._get_std_video_vae(image_vae_name, video_vae_path=image_vae_path)
-            cond_node = PH3ImageConditioning if is_ph3 else MiniMaxH3ImageConditioning
+            if is_ph3:
+                from comfy_extras.nodes_minimax_h3 import PH3ImageConditioning
+
+                cond_node = PH3ImageConditioning
+            else:
+                cond_node = MiniMaxH3ImageConditioning
             positive, latent = cond_node.execute(clip, prompt, int(width), int(height), vae=vae, images=ref_imgs or None)
         finally:
             if not self.resident:
@@ -1011,7 +1019,7 @@ class MiniMaxH3Runner:
 
         _, blocks_raw = _find_block_container(dm)
         blocks = blocks_raw if blocks_raw is not None else []
-        if blocks and (eff_chunk_size > 0 or hasattr(blocks[0].mlp, "chunk_size")):
+        if blocks and (eff_chunk_size > 0 or any(hasattr(getattr(blocks[0], a, None), "chunk_size") for a in ("mlp", "ffn", "ff"))):
             install_sequence_chunked_mlp(model_patcher, chunk_size=eff_chunk_size)
         n_blocks = len(blocks)
         unet_size_gib = unet_p.stat().st_size / (1024.0**3) if unet_p.exists() else None
@@ -1061,7 +1069,7 @@ class MiniMaxH3Runner:
             if streamer is not None:
                 streamer.close()
         if not self.resident:
-            del dm, model_patcher
+            del guider, noise, sampler, sigmas, positive, latent, blocks, blocks_raw, orig_load, orig_size, dm, model_patcher
             self._clear_vram(
                 discard_models=True,
                 drop_cache_paths=[unet_p],

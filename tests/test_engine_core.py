@@ -200,7 +200,7 @@ def test_shared_weight_pool_and_stage_rpc_cpu() -> None:
 
 
 def test_version_presets_and_topology_cli() -> None:
-    assert orbit_x2v.__version__ == "0.4.2"
+    assert orbit_x2v.__version__ == "0.4.3"
     for name, budget, keep in (("wan22_a14b_16g.json", 16.0, 40), ("wan22_a14b_12g.json", 12.0, 16)):
         d = json.loads((REPO_ROOT / "configs" / name).read_text(encoding="utf-8"))
         assert d["adapter"] == "wan22" and d["vram_budget_gb"] == budget and d["keep_gpu_blocks"] == keep

@@ -1125,3 +1125,155 @@ def test_round5_uma_external_pressure_runner_close_and_stage_isolated_cli(monkey
         ("decode_latents", True, True),
         ("export_to_video", str(tmp_path / "out.mp4"), 5),
     ]
+
+
+def test_v043_prerelease_hardening_guards(monkeypatch, tmp_path: Path) -> None:
+    import orbit_x2v
+    from orbit_x2v.adapters.wan22 import Wan22DualExpertAdapter, Wan22DualExpertConfig
+    from orbit_x2v.cli import _cmd_dense, _cmd_run, _load_preset, _resolve_dense_vae_and_resident_opts
+    from orbit_x2v.dense.runner import MiniMaxH3Runner
+    from orbit_x2v.hardware import HardwareProfile, _resolve_attn_backend
+    from orbit_x2v.tiers import LayerExpertPayload, TieredExpertStore
+    from orbit_x2v.uma import install_uma_mem_info_patch, resolve_runtime_policy, uninstall_uma_mem_info_patch
+
+    assert orbit_x2v.__version__ == "0.4.3"
+
+    # 1. Double MiniMaxH3Runner.close() & empty-owner close() must NOT evict third-party ComfyUI models
+    unrelated_detached: list[bool] = []
+    unrelated_mp = types.SimpleNamespace(
+        is_dynamic=lambda: False,
+        cleanup=lambda: None,
+        detach=lambda unpatch_all=True: unrelated_detached.append(bool(unpatch_all)),
+    )
+    owned_mp = types.SimpleNamespace(is_dynamic=lambda: False, cleanup=lambda: None, detach=lambda **_kw: None)
+    fake_mm = types.ModuleType("comfy.model_management")
+    fake_mm.current_loaded_models = [
+        types.SimpleNamespace(model=owned_mp, model_finalizer=None, _patcher_finalizer=None),
+        types.SimpleNamespace(model=unrelated_mp, model_finalizer=None, _patcher_finalizer=None),
+    ]
+    fake_mm.unload_all_models = lambda: None
+    fake_mm.soft_empty_cache = lambda: None
+    fake_comfy = types.ModuleType("comfy")
+    fake_comfy.model_management = fake_mm
+    monkeypatch.setitem(sys.modules, "comfy", fake_comfy)
+    monkeypatch.setitem(sys.modules, "comfy.model_management", fake_mm)
+
+    r = object.__new__(MiniMaxH3Runner)
+    r._resident_cache = {}
+    r._bootstrapped = True
+    r._owned_model_ids = {id(owned_mp)}
+    r.runtime = types.SimpleNamespace(backend_name="cuda", empty_cache=lambda: None)
+    r.close()
+    r.close()  # second close must be a safe no-op for unrelated models
+    assert len(fake_mm.current_loaded_models) == 1
+    assert fake_mm.current_loaded_models[0].model is unrelated_mp
+    assert unrelated_detached == []
+
+    # 2. uma.py respects non-cgroup host_available_gib and never bypasses headroom_gib in _uma_mem_get_info
+    monkeypatch.setattr(
+        "orbit_x2v.uma.detect_unified_memory",
+        lambda *_a, **_kw: (
+            True,
+            {"is_uma": True, "device_index": 0, "gpu_total_gib": 121.6, "host_available_gib": 32.0, "reason": "GB10"},
+        ),
+    )
+    monkeypatch.setattr("orbit_x2v.hardware.read_cgroup_available_mb", lambda *_a, **_kw: None)
+    pol_press = resolve_runtime_policy(0)
+    assert pol_press.paradigm == "uma_staged_resident"
+    assert pol_press.offload is True
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _dev=None: (100 * (1024**3), 121 * (1024**3)))
+    monkeypatch.setattr("orbit_x2v.uma.effective_uma_free_bytes", lambda *_a, **_kw: 28 * (1024**3))
+    assert install_uma_mem_info_patch(0, headroom_gib=4.0) is True
+    free_b, _ = torch.cuda.mem_get_info(0)
+    assert free_b == 28 * (1024**3)
+    uninstall_uma_mem_info_patch()
+
+    # 3. CLI route guards & Image mode validation & Regen2K split VAE config
+    for bad_run_preset in ("configs/uma_128g_disagg_hub.json", "configs/magi2_single_24g_272p_lossless.json"):
+        with pytest.raises(ValueError):
+            _cmd_run(types.SimpleNamespace(preset=bad_run_preset, model_root=None))
+
+    with pytest.raises(ValueError):
+        _cmd_dense(types.SimpleNamespace(preset="configs/lingbot_fastcache_16g.json"))
+
+    with pytest.raises(ValueError, match="output\\.png"):
+        _cmd_dense(
+            types.SimpleNamespace(
+                preset=None,
+                unet="dummy.safetensors",
+                models_dir=None,
+                comfyui_root=None,
+                prompt="hi",
+                prompt_file=None,
+                video_vae=None,
+                fast_vae=None,
+                resident=False,
+                keep_gpu_blocks=None,
+                stage1_vram_budget_gb=None,
+                fast_disk=False,
+                ref_image=None,
+                ref_audio=None,
+                ref_image_size="match",
+                task="auto",
+                is_ph3=True,
+                regen_profile=None,
+                output="out.mp4",
+            )
+        )
+
+    regen_cfg = _load_preset("configs/minimini_h3_regen2k_svdq_16g.json")
+    enc_vae, dec_fast_vae, _ = _resolve_dense_vae_and_resident_opts(
+        regen_cfg, video_vae_arg=None, fast_vae_arg=None, resident_arg=False
+    )
+    assert enc_vae == "minimax_h3_video_vae_fp16.safetensors"
+    assert dec_fast_vae == "fast_h3_vae_noncausal_24l_bf16.safetensors"
+
+    # 4. TieredExpertStore.place_experts on CPU device never calls torch.cuda.synchronize("cpu")
+    from orbit_x2v.tiers import ExpertTensorSpec
+
+    sync_calls: list[object] = []
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda d=None: sync_calls.append(d))
+    specs = {
+        n: ExpertTensorSpec(
+            name=n,
+            num_experts=1,
+            out_dim=4,
+            in_dim=4,
+            group_size=4,
+            packed_bytes_per_expert=8,
+            scale_shape_per_expert=(4, 1),
+            zp_shape_per_expert=(4, 1),
+            result_dtype=torch.bfloat16,
+            scale_dtype=torch.float32,
+            quantized_weight_shape_per_expert=(4, 2),
+        )
+        for n in ("w1", "w2", "w3")
+    }
+    host_w = {n: torch.zeros((1, 8), dtype=torch.uint8) for n in ("w1", "w2", "w3")}
+    host_s = {n: torch.ones((1, 4, 1), dtype=torch.float32) for n in ("w1", "w2", "w3")}
+    host_zp = {n: torch.zeros((1, 4, 1), dtype=torch.float32) for n in ("w1", "w2", "w3")}
+    st = TieredExpertStore([LayerExpertPayload(layer_idx=0, num_experts=1, specs=specs, host_w=host_w, host_s=host_s, host_zp=host_zp)], device="cpu", pin_cold_memory=False)
+    st.place_experts(0)
+    assert sync_calls == []
+
+    # 5. ROCm never auto-selects NVIDIA-only sage_fp8
+    monkeypatch.setattr(torch.version, "hip", "6.2.0", raising=False)
+    rocm_hw = HardwareProfile("MI300X", 0, 196608.0, 262144.0, 200000.0, compute_capability=(9, 4), best_exact_attn_backend="native", best_fast_attn_backend="sage_fp8")
+    assert _resolve_attn_backend(rocm_hw, precision_mode="fast", attn_backend="auto") == "native"
+    assert _resolve_attn_backend(rocm_hw, precision_mode="fast", attn_backend="sage_fp8") == "native"
+
+    # 6. Wan22DualExpertAdapter forwards unet_size_gib to resolve_keep_gpu_blocks
+    seen_unet_gib: list[object] = []
+    fake_expert = torch.nn.Module()
+    fake_expert.blocks = torch.nn.ModuleList([torch.nn.Linear(4, 4)])
+    monkeypatch.setattr(
+        "orbit_x2v.adapters.wan22.resolve_keep_gpu_blocks",
+        lambda *_a, **kw: seen_unet_gib.append(kw.get("unet_size_gib")) or 1,
+    )
+    wan_adp = Wan22DualExpertAdapter(fake_expert, fake_expert, config=Wan22DualExpertConfig(vram_budget_gb=16.0), device="cpu")
+    wan_adp._activate("high")
+    assert len(seen_unet_gib) == 1 and seen_unet_gib[0] is not None and seen_unet_gib[0] > 0.0
+    wan_adp.close()

@@ -1,4 +1,6 @@
 {
+  "route": "magi2",
+  "name": "magi2_dual_pp2_48g_stepcache",
   "model": "sand-ai/MAGI-2-preview",
   "paradigm": "dual_pp",
   "split_layer": 22,

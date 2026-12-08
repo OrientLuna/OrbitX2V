@@ -1,12 +1,12 @@
-# OrbitX2V (`orbit-x2v`) · `v0.4.2`
+# OrbitX2V (`orbit-x2v`) · `v0.4.3`
 
 [English](README.md) | **简体中文**
 
 > 面向消费级显卡、桌面工作站、大容量统一内存设备以及同构/异构多卡部署的视频与音视频扩散推理引擎。
 
-- **插件化硬件探测与解析公式推荐引擎（`orbit-x2v probe`）**：通过跨生态 `AcceleratorProbePlugin`（内置 `cuda`、`rocm`、`mps`、`cpu` 并支持第三方加速器热插拔）自动识别 `single_discrete`、`single_uma`、`multi_homogeneous` 与 `multi_heterogeneous` 拓扑，结合显存、序列 Token 数与 `cgroup v2` 余量解析解算最优 `keep_gpu_blocks`、`mlp_chunk_size`、`pin_memory` 与 `StepCache` 安全上限；配合基于张量头结构与元数据（`O(Header)`）的 `ModelFamilyPlugin` / `LoRAMapperPlugin`，**零文件名硬编码、零 SHA256 绑定**。
-- **联合压缩与零解包量化**：结合引擎联合定制的 `MiniMini-H3`（`W3A8/W4A8 + SVDQuant`）权重与零解包 Triton `UINT4`/`NVFP4` 融合算子，免 C++ 编译开箱即用。
-- **零 Swap 流式卸载、`aimdo` 共存与非驻留阶段隔离**：后台固定双缓冲环与自注意力计算重叠预取，并在 `comfy_aimdo` DynamicVRAM 下自动关闭流式模型 `is_dynamic` 及时归还 VBAR 显存（`16 GB` 跑 `1080p` Regen2K 时 `VAEDecode` CUDA 峰值直降 `-5.25 GiB`，NVML 峰值降至 **`12.68 GiB`**），配合页缓存智能门控在 `16–20 GiB` 紧内存 `cgroup` 下零 swap 稳跑。
+- **插件化硬件探测与解析公式推荐引擎（`orbit-x2v probe`）**：通过跨生态 `AcceleratorProbePlugin`（内置 `cuda`、`rocm`、`mps`、`cpu` 探针及 `DeviceRuntime`/`HostMemoryManager`/`KernelDispatcher`/`CommBackend` 标准组件）自动识别 `single_discrete`、`single_uma`、`multi_homogeneous` 与 `multi_heterogeneous` 拓扑，UMA 按实时有效可用内存与 `cgroup v2` 余量共同钳制；配合 `O(Header)` `ModelFamilyPlugin` / `LoRAMapperPlugin` 实现**权重文件名零硬编码、零 SHA256 绑定**（注：ROCm/MPS/CPU 当前支持探测与规划，全量非 CUDA 推理内核计划于 `v0.5.0` 完成）。
+- **联合压缩、社区 H3 衍生兼容与机械硬盘保护**：覆盖引擎联合定制 `MiniMini-H3`（`W3A8/W4A8 + SVDQuant`）及零解包 Triton `UINT4`/`NVFP4` 算子，新增对社区衍生生态（`MiniMax-H3-Image`、`P-H3`、`H3-VAE-MT`、`Qwen3.5-9B TE-PK`、`INT8 ConvRot`、`16G-HiFi`、`Sulphur`）的结构探测与加载守卫；并新增 `detect_storage_kind()` 在机械硬盘（rotational）环境下自动降为顺序加载防止磁头抖动。
+- **零 Swap 流式卸载、`aimdo` 共存与严格三阶段隔离**：支持 `DenseStepCache` 与 `FixedSlotBlockStreamer` 叠加加速；`orbit-x2v run` 在紧内存（`20–32 GiB`）下严格三阶段释放（Stage-1 后立即销毁 `text_encoder` 并清 OS 页缓存，Stage-3 按需加载 VAE）；`MiniMaxH3Runner.close()` 直接丢弃自持模型避免 UMA 上约 60s 的回拷开销。
 - **全场景多卡协同与完整 LoRA 兼容**：零拷贝 `SageFP8`（`S_bucket` 分桶调优）+ `StepCache` + `Fast 24L VAE` 在 `16 GB sm_120` 达成 **`1.61×` 端到端（Stage-2 `1.70×`）**、在 `128 GB SM_121` 统一内存实现 `576p` **`1.84×`**（预设直跑 `357.32 s` / ComfyUI DynamicVRAM **`276.95 s`**）与无分块 `1080p`/`2K` **`1.10×`**、双 `48 GB` 达 **`89.64 videos/hr`（`4.36×`）**；支持非零号 GPU（`cuda:1..N`）全链路设备上下文绑定及 **`312/312`** 零重打包动态 LoRA（含 4 步 `Turbo-Fusion` `82.0 s` 采样）。
 
 ---
@@ -17,7 +17,7 @@ OrbitX2V 通过 `ModelFamilyPlugin` 按权重结构签名与元数据自动识�
 
 | 架构家族 | 代表权重与兼容范围 | 支持任务 | 使用方式 |
 | :--- | :--- | :--- | :--- |
-| **`MiniMax-H3` 系列** *(稠密音视频)* | **引擎联合定制权重**（HuggingFace + 魔搭 ModelScope 双托管）：**`MiniMini-H3-FL2VA`**（[HF](https://huggingface.co/OrientLuna/MiniMini-H3-FL2VA) / [魔搭](https://modelscope.cn/models/OrientLuna/MiniMini-H3-FL2VA)）、**`MiniMini-H3-Ref2VA`**（[HF](https://huggingface.co/OrientLuna/MiniMini-H3-Ref2VA) / [魔搭](https://modelscope.cn/models/OrientLuna/MiniMini-H3-Ref2VA)）、**`MiniMini-H3-Regen2K`**（[HF](https://huggingface.co/OrientLuna/MiniMini-H3-Regen2K) / [魔搭](https://modelscope.cn/models/OrientLuna/MiniMini-H3-Regen2K)）<br>**兼容原生与同构权重**：官方 `MiniMax-H3`（`FL2VA` / `Ref2VA` INT8）、`Open-H3-Regenerate-2K`、`Turbo-Fusion` 4 步 LoRA 及同架构微调衍生版本 | 文生 / 图生 / 首尾帧生成、多图/音视频全参考、1080p/2K 二阶段精修（均含 32 kHz 立体声） | `orbit-x2v dense` · [`ComfyUI-OrbitX2V`](https://github.com/OrientLuna/ComfyUI-OrbitX2V)（`OrbitX2VLoadH3UNET`） |
+| **`MiniMax-H3` 系列** *(稠密音视频与图像)* | **引擎联合定制权重**（HF + 魔搭）：**`MiniMini-H3-FL2VA`**、**`MiniMini-H3-Ref2VA`**、**`MiniMini-H3-Regen2K`**（已在 CUDA `8–48G` 与 `128G UMA` 实机出片验证）<br>**官方与社区衍生生态**：官方 `MiniMax-H3`（`FL2VA` / `Ref2VA` INT8，实机已验）、`MiniMax-H3-Image` / `P-H3`（`--task image --is-ph3`）、`H3-VAE-MT`（`--video-vae-path`）、`Qwen3.5-9B TE-PK`（`--clip-path`）、`Open-H3-Regenerate-2K`、`Turbo-Fusion` LoRA（实机已验）；社区 `INT8 ConvRot` / `16G-HiFi`（`adaln_curve_grid`） / `Sulphur` 非对称 W4A8 *(已完成头文件结构探测与加载守卫校验；完整出片依赖 ComfyUI 对应量化算子)* | 文生 / 图生 / 首尾帧、多图/音视频参考、图像与 P-H3 生成（`--task image`）、1080p/2K 精修（`--regen-profile`）与 32 kHz 立体声 | `orbit-x2v dense` · [`ComfyUI-OrbitX2V`](https://github.com/OrientLuna/ComfyUI-OrbitX2V)（`OrbitX2VLoadH3UNET`） |
 | **`LingBot-Video-MoE` 系列** *(稀疏视频 MoE)* | `WaveCut/LingBot-Video-MoE-30B-A3B-SDNQ-uint4-static` 及同架构社区微调 / 合并 LoRA 权重 | 文生视频与连续多镜头（3-Shot）生成（`832×480`，支持长达 `219` 帧） | `orbit-x2v run` · [`ComfyUI-OrbitX2V`](https://github.com/OrientLuna/ComfyUI-OrbitX2V)（`OrbitX2VLingBotLoader`） |
 | **`MAGI-2` 系列** *(音视频 MoE)* | `MAGI-2-preview`（`NVFP4`）及同架构音视频 MoE 权重 | 单卡 / 双卡 `540p` 音画同步生成（`125` 帧 + 44.1 kHz 音频） | `Magi2MoEAdapter`、`orbit-x2v magi2-plan` · [`ComfyUI-OrbitX2V`](https://github.com/OrientLuna/ComfyUI-OrbitX2V)（`OrbitX2VMagi2Planner`） |
 | **`Wan2.2` / `GenericDiT`** *(实验性与第三方)* | 高/低噪声双专家权重（`configs/wan22_a14b_*.json`）及通用 `GenericDiTFamilyPlugin` / `GenericNativeLoRAMapper` 兜底 | 时间步边界双专家切换与任意第三方 DiT 探测规划 | Python API（`Wan22DualExpertAdapter`）与 `orbit-x2v probe` |
@@ -40,16 +40,16 @@ OrbitX2V 通过 `ModelFamilyPlugin` 按权重结构签名与元数据自动识�
 ## 快速上手
 
 ```bash
-# 安装核心包（Ref2VA 的 8 项 codebook `w3a8_int8` 需搭配支持 `w3a8_int8` 的 ComfyUI 与 `comfy-kitchen>=0.2.42`）
+# 安装核心包（Ref2VA 的 `w3a8_int8` 需搭配支持 `w3a8_int8` 的 ComfyUI 与 `comfy-kitchen>=0.2.42`）
 pip install -e ".[dense]"
-# 如需完整 LingBot MoE Triton 算子栈：
-# pip install -e ".[lingbot]"
+# 如需运行 LingBot MoE，还需补充安装 sdnq 运行时：
+# pip install -e ".[lingbot]" && pip install git+https://github.com/Disty0/sdnq.git
 
 # 1. 插件化探测本机硬件拓扑（单卡/同构多卡/异构多卡/UMA）并输出 OOM 安全执行推荐
 orbit-x2v probe --human
-# 扫描任意目录的 .safetensors 权重头部，自动识别模型族与量化子变体并给出推荐方案：
+# 扫描任意目录的 .safetensors 权重头部（H3-Image 配小文本编码器可加 --te-profile qwen35_9b_te_pk）：
 orbit-x2v probe --scan-dir /path/to/models/minimax-h3 --human
-# 一键运行通用 CPU 全量单测（保留外部 PYTHONPATH overlay）：
+# 运行自检测试（源码目录跑完整 pytest 套件，已安装 wheel 包跑内置 5 项 `_selftest`）：
 orbit-x2v probe --backend cpu --run-tests --human
 
 # 2. 运行 MiniMini-H3 / 同构 MiniMax-H3 稠密权重（>=32G 显卡可加 --resident --sage-fp8 --step-cache-thresh 0.08 加速）
@@ -61,13 +61,17 @@ orbit-x2v dense \
   --prompt "Steady medium cinematic shot inside a dimly lit blacksmith forge." \
   --output outputs/fl2va_out.mp4
 
+# H3-Image / P-H3 生图 + 外挂 TE-PK / VAE 路径（需指定图像输出后缀如 .png）：
+# orbit-x2v dense --unet h3_image.safetensors --task image --is-ph3 --clip-path qwen35_9b_te_pk.safetensors --video-vae-path minimax_h3_image_vae_fp16.safetensors --ref-image ref.png --prompt "..." --output outputs/h3_image.png
+# 指定 H3-VAE-MT 与 Regen2K 调度档位（--regen-profile balanced|text_preserve|creative|none）：
+# orbit-x2v dense --preset configs/minimini_h3_regen2k_svdq_16g.json --regen-profile balanced --video-vae-path h3_vae_mt.safetensors --prompt "..." --output outputs/regen2k_out.mp4
 # 原生多图/音频参考 Ref2VA 命令行（可重复传入 --ref-image 映射 <Picture 1..N> 与 --ref-audio 映射 <Audio 1..N>）：
 # orbit-x2v dense --preset configs/minimini_h3_ref2va_svdq_16g.json --models-dir /path/to/models/minimax-h3 --comfyui-root /path/to/ComfyUI --ref-image char.png --ref-image scene.png --prompt "<Picture 1> enters <Picture 2>..." --output outputs/ref2va_out.mp4
 
-# 3. 运行 LingBot-Video-MoE
+# 3. 运行 LingBot-Video-MoE（CLI 采用三阶段严格释放；ComfyUI 节点为复用管线会在 CPU 暂留 VAE/编码器）
 orbit-x2v run --preset configs/lingbot_fastcache_16g.json --prompt-file prompt.json --output outputs/lingbot_out.mp4
 
-# 4. 硬件概览、CPU 容量规划与集群拓扑推荐
+# 4. 预设与入口映射概览（旧 `uma_spark_*` 已更名为 `uma_128g_*` 并保留 CLI 兼容别名）
 orbit-x2v info
 orbit-x2v magi2-plan --paradigm single --vram-budget-gb 44 --activation-reserve-gb 12.0
 orbit-x2v topology --profile unified_128g_uma --workload h3_576p

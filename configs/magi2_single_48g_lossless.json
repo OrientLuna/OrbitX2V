@@ -1,4 +1,6 @@
 {
+  "route": "magi2",
+  "name": "magi2_single_48g_lossless",
   "model": "sand-ai/MAGI-2-preview",
   "paradigm": "single",
   "resolution": "896x512",

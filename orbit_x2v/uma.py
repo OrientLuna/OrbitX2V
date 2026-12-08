@@ -196,7 +196,11 @@ def resolve_runtime_policy(
         except Exception:
             cg_gib = None
         eff_pool_gib = min(pool_gib, cg_gib) if (pool_gib > 0.0 and cg_gib is not None) else (cg_gib if cg_gib is not None else pool_gib)
-        if (cg_gib is not None and eff_pool_gib < 64.0) or (eff_pool_gib > 0.0 and eff_pool_gib < 64.0):
+        raw_host_avail = info.get("host_available_gib")
+        if raw_host_avail is not None:
+            host_avail_gib = max(0.0, float(raw_host_avail))
+            eff_pool_gib = min(eff_pool_gib, host_avail_gib) if eff_pool_gib > 0.0 else host_avail_gib
+        if (cg_gib is not None and eff_pool_gib < 64.0) or (raw_host_avail is not None and eff_pool_gib < 64.0) or (eff_pool_gib > 0.0 and eff_pool_gib < 64.0):
             return UMARuntimePolicy(
                 paradigm="uma_staged_resident",
                 is_unified_memory=True,
@@ -298,14 +302,7 @@ def install_uma_mem_info_patch(device: torch.device | int = 0, *, headroom_gib: 
         if q_idx not in _UMA_PATCHED_DEVICES:
             return int(free_raw), int(total)
         avail_uma = effective_uma_free_bytes(q_idx, headroom_gib=_UMA_PATCHED_DEVICES[q_idx])
-        cg_capped = False
-        try:
-            from .hardware import read_cgroup_available_mb
-
-            cg_capped = read_cgroup_available_mb() is not None
-        except Exception:
-            cg_capped = False
-        eff_free = min(int(total), int(avail_uma)) if cg_capped else min(int(total), max(int(free_raw), int(avail_uma)))
+        eff_free = min(int(total), int(avail_uma))
         return int(eff_free), int(total)
 
     _uma_mem_get_info._orbit_uma_patched = True  # type: ignore[attr-defined]

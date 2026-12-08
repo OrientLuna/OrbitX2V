@@ -48,8 +48,15 @@ def _supports_sage_fp8(device: torch.device, dtype: torch.dtype, head_dim: int) 
 def install_dense_sage_fp8(model_patcher: Any, *, min_seq_len: int = 512) -> DenseSageFP8Handle:
     """Install zero-copy Triton SageAttention-FP8 on `dm.blocks` without altering ComfyUI sources."""
     import comfy.model_management
-    import comfy.quant_ops
     from ..fusion_kernels import triton_sage_fp8_full_attn
+
+    ck_ops = None
+    try:
+        import comfy.quant_ops
+
+        ck_ops = getattr(comfy.quant_ops, "ck", None)
+    except Exception:
+        ck_ops = None
 
     dm = model_patcher.model.diffusion_model if hasattr(model_patcher, "model") else model_patcher
     blocks = getattr(dm, "blocks", None)
@@ -63,6 +70,8 @@ def install_dense_sage_fp8(model_patcher: Any, *, min_seq_len: int = 512) -> Den
         attn_mod = getattr(blk, "attn", None)
         if attn_mod is None or hasattr(attn_mod, "_orbit_sage_orig_forward"):
             continue
+        if not all(hasattr(attn_mod, attr) for attr in ("qkv_proj", "q_norm", "k_norm", "out_proj", "heads", "head_dim")):
+            continue
         orig_forward = attn_mod.forward
 
         def _make_forward(mod: Any, orig_fn: Any):
@@ -73,6 +82,7 @@ def install_dense_sage_fp8(model_patcher: Any, *, min_seq_len: int = 512) -> Den
                     getattr(self_attn, "to_gate_compress", None) is not None
                     or s < min_s
                     or comfy.model_management.in_training
+                    or (rope_freqs is not None and (ck_ops is None or not hasattr(ck_ops, "rms_rope_split_half_")))
                     or not _supports_sage_fp8(x.device, x.dtype, int(self_attn.head_dim))
                 ):
                     return orig_fn(x, rope_freqs=rope_freqs, transformer_options=transformer_options)
@@ -95,7 +105,7 @@ def install_dense_sage_fp8(model_patcher: Any, *, min_seq_len: int = 512) -> Den
                         qw = comfy.model_management.cast_to(self_attn.q_norm.weight, device=x.device)
                         kw = comfy.model_management.cast_to(self_attn.k_norm.weight, device=x.device)
                         rot = int(rope_freqs.shape[-3]) * 2
-                        comfy.quant_ops.ck.rms_rope_split_half_(
+                        ck_ops.rms_rope_split_half_(
                             q_bshd, k_bshd, rope_freqs, qw, kw, epsilon=self_attn.q_norm.eps, rot_dim=rot
                         )
                     else:

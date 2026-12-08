@@ -164,7 +164,14 @@ class Wan22DualExpertAdapter:
         _, blocks = _find_block_container(mod)
         n_blocks = len(blocks) if blocks is not None else 0
         if n_blocks > 0:
-            keep = resolve_keep_gpu_blocks(self.config.vram_budget_gb, n_blocks, self.config.keep_gpu_blocks)
+            model_bytes = sum(t.numel() * t.element_size() for t in (*mod.parameters(), *mod.buffers()))
+            unet_size_gib = float(model_bytes) / (1024.0**3)
+            keep = resolve_keep_gpu_blocks(
+                self.config.vram_budget_gb,
+                n_blocks,
+                self.config.keep_gpu_blocks,
+                unet_size_gib=(unet_size_gib if unet_size_gib > 0.0 else None),
+            )
         else:
             keep = 0
 

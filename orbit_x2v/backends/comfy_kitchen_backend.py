@@ -48,6 +48,9 @@ class ComfyKitchenBackend(ExecutionBackend):
             "step_cache_thresh": float(asset_spec.get("step_cache_thresh", 0.0)),
             "comfyui_root": asset_spec.get("comfyui_root"),
             "models_dir": asset_spec.get("models_dir"),
+            "clip_path": asset_spec.get("clip_path"),
+            "video_vae_path": asset_spec.get("video_vae_path"),
+            "image_vae_path": asset_spec.get("image_vae_path"),
             "resident": bool(asset_spec.get("resident", False)),
             "device": asset_spec.get("device", 0),
         }
@@ -103,8 +106,9 @@ class ComfyKitchenBackend(ExecutionBackend):
 
     def execute(self, instance: dict[str, Any], profile: dict[str, Any], canonical_req: dict[str, Any]) -> Any:
         runner = instance["runner"]
-        common_kw = {
-            "unet_path": instance["assets"]["unet_path"],
+        assets = instance["assets"]
+        common_kw: dict[str, Any] = {
+            "unet_path": assets["unet_path"],
             "prompt": canonical_req["prompt"],
             "width": canonical_req["width"],
             "height": canonical_req["height"],
@@ -116,16 +120,22 @@ class ComfyKitchenBackend(ExecutionBackend):
             "sage_fp8_attention": bool(profile.get("sage_fp8_attention", False)),
             "step_cache_thresh": float(profile.get("step_cache_thresh", 0.0)),
         }
+        if assets.get("clip_path"):
+            common_kw["clip_path"] = assets["clip_path"]
         if canonical_req["task"] == "image":
             ref_imgs = canonical_req.get("ref_images") or (
                 [canonical_req["image"]] if canonical_req.get("image") else None
             )
+            if assets.get("image_vae_path") or assets.get("video_vae_path"):
+                common_kw["image_vae_path"] = assets.get("image_vae_path") or assets.get("video_vae_path")
             return runner.generate_image(
                 output_png=canonical_req["output_mp4"],
                 ref_images=ref_imgs,
                 is_ph3=bool(canonical_req.get("is_ph3", False)),
                 **common_kw,
             )
+        if assets.get("video_vae_path"):
+            common_kw["video_vae_path"] = assets["video_vae_path"]
         return runner.generate(
             first_frame=canonical_req["image"],
             output_mp4=canonical_req["output_mp4"],

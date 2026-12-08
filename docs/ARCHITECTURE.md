@@ -1,4 +1,4 @@
-# OrbitX2V Architecture & Repository Guide (`v0.4.2+`)
+# OrbitX2V Architecture & Repository Guide (`v0.4.3`)
 
 **English** | [简体中文](ARCHITECTURE_zh.md)
 
@@ -10,8 +10,8 @@
 
 | Repository / Release Unit | Role | Version |
 | :--- | :--- | :---: |
-| **`OrientLuna/OrbitX2V`** (`orbit-x2v` on PyPI) | Core inference engine, plugin framework (`orbit_x2v/plugins/`), hardware/UMA policy, CLI (`orbit-x2v`), presets (`configs/`), and CPU/GPU test suites | `v0.4.2` |
-| **`OrientLuna/ComfyUI-OrbitX2V`** | Standalone ComfyUI custom nodes (`OrbitX2VLingBotLoader`, `OrbitX2VLingBotSampler`, `OrbitX2VLoadH3UNET`, `OrbitX2VMagi2Planner`, `OrbitX2VHardwareProbe`) and ready-to-drag `example_workflows/` | `v0.4.2` |
+| **`OrientLuna/OrbitX2V`** (`orbit-x2v` on PyPI) | Core inference engine, plugin framework (`orbit_x2v/plugins/`), hardware/UMA policy, CLI (`orbit-x2v`), presets (`configs/`), and CPU/GPU test suites | `v0.4.3` |
+| **`OrientLuna/ComfyUI-OrbitX2V`** | Standalone ComfyUI custom nodes (`OrbitX2VLingBotLoader`, `OrbitX2VLingBotSampler`, `OrbitX2VLoadH3UNET`, `OrbitX2VMagi2Planner`, `OrbitX2VHardwareProbe`) and ready-to-drag `example_workflows/` | `v0.4.3` |
 | **`MiniMini-H3-FL2VA`**, **`MiniMini-H3-Ref2VA`**, **`MiniMini-H3-Regen2K`** | Co-designed `8.8–9.29 GiB` mixed W3A8/W4A8 + SVDQuant dense H3 checkpoints dual-hosted on **HuggingFace** (`OrientLuna/MiniMini-H3-*`) and **ModelScope** (`OrientLuna/MiniMini-H3-*`) | `v1.0` |
 
 > Legacy duplicate node folders previously bundled inside `OrbitX2V` (`comfyui_node/` and `comfyui_orbitx2v/`) have been removed; `OrientLuna/ComfyUI-OrbitX2V` is the single source of truth for ComfyUI integration, and legacy `scripts/verify_16g.py` has been superseded by `orbit-x2v probe`.
@@ -23,8 +23,9 @@
 ```text
 orbit-x2v/
 ├── orbit_x2v/
-│   ├── __init__.py               # PEP 562 lazy exports (__version__ = "0.4.2"); safe without torch
-│   ├── uma.py                    # UMA detection & UMARuntimePolicy (discrete_offload vs uma_resident)
+│   ├── __init__.py               # PEP 562 lazy exports (__version__ = "0.4.3"); safe without torch
+│   ├── _selftest.py              # Packaged 5-check CPU self-test suite (python -O safe)
+│   ├── uma.py                    # UMA detection & UMARuntimePolicy (effective-pool & cgroup clamped)
 │   ├── hardware.py               # GPU/cgroup/attention/DMA probing + UMA-aware auto_tune_plan()
 │   ├── cli.py                    # `orbit-x2v` CLI: info, probe, dense, run, magi2-plan, topology
 │   ├── fusion_kernels.py         # Triton RMSNorm+AdaLN, RMSNorm+RoPE, SageFP8 (S_bucket)
@@ -44,20 +45,22 @@ orbit-x2v/
 │   │   ├── magi2.py              # MAGI-2-preview-114B NVFP4 single & Dual-GPU PP=2 adapter
 │   │   └── wan22.py              # Wan2.2-A14B dual-expert boundary adapter (experimental)
 │   ├── dense/
-│   │   ├── loader.py             # Structural ModelFamilyPlugin loader + fail-fast LoRA/w3a8 checks + aimdo guard
+│   │   ├── loader.py             # Structural ModelFamilyPlugin loader + rotational HDD guard + LoRA/w3a8/ConvRot checks + aimdo guard
 │   │   ├── parallel_loader.py    # Thread-pooled mmap safetensors loader (~9.0 GiB/s) + header parser
 │   │   ├── fast_attention.py     # Zero-copy Dense SageFP8 runtime hook (secondary-GPU context-safe)
-│   │   ├── step_cache.py         # DenseStepCache hook (anti-aliasing gate clone)
+│   │   ├── step_cache.py         # DenseStepCache hook (anti-aliasing gate clone + FixedSlotBlockStreamer stacking)
 │   │   ├── streaming.py          # SequenceChunkedMLP, MmapHostPinnedRegion, FixedSlotBlockStreamer
-│   │   └── runner.py             # Headless 3-stage MiniMaxH3Runner (Stage1->Stage2->Stage3 + DynamicVBAR cleanup)
+│   │   └── runner.py             # Headless 3-stage MiniMaxH3Runner (Video + Image/P-H3 + owned-model discard)
 │   ├── parallel/
 │   │   ├── shared_weight_pool.py # Intra-GPU multi-CUDA-stream concurrent pool (context-safe)
 │   │   ├── multi_gpu_pool.py     # Persistent DP multi-GPU worker pool with CPU affinity pinning
 │   │   ├── disaggregated_rpc.py  # HTTP + safetensors wire StageRPCServer / proxy-bypass StageRPCClient
 │   │   └── ulysses.py            # Ulysses Sequence Parallelism All-to-All & overhead estimator
 │   └── backends/
+│       ├── __init__.py           # PEP 562 lazy exports for runtime abstractions + backend registry
 │       ├── base.py               # 7-stage ExecutionBackend contract & recommend_topology_from_snapshot()
-│       └── comfy_kitchen_backend.py # PyTorch / Comfy-Kitchen concrete ExecutionBackend
+│       ├── comfy_kitchen_backend.py # PyTorch / Comfy-Kitchen concrete ExecutionBackend
+│       └── runtime.py            # DeviceRuntime (CUDA/ROCm/MPS/CPU), HostMemoryManager, KernelDispatcher, CommBackend
 ├── configs/                      # Named presets packaged via share/orbit-x2v/configs
 ├── docs/                         # HARDWARE_MATRIX.md, ARCHITECTURE.md, FRAMEWORK_COMPARISON.md, ...
 └── tests/                        # CPU-offline, plugins, UMA, streaming, loader, engine core, and fusion test suites
@@ -69,11 +72,10 @@ orbit-x2v/
 
 ### Core Execution Paradigms
 1. **`discrete_offload`** *(Consumer `8–16 GB` GPUs & `24–48 GB` PCIe Workstations)*:
-   - **Sparse MoE**: Tier-1 GPU hot-expert cache + 4 KiB-aligned `ExactPinnedPool` Tier-2 host ring + deferred `dma_done` sync behind attention + Triton zero-unpack INT4/NVFP4 kernels.
-   - **Dense DiT**: `FixedSlotBlockStreamer` 2-slot fixed-address pinned host→device ring buffer (`rel_l2 = 0.0`) + `SequenceChunkedMLP` + `aimdo` `ModelMMAP` / DynamicVBAR-safe cleanup.
+   - **Sparse MoE**: Tier-1 GPU hot-expert cache + 4 KiB-aligned `ExactPinnedPool` Tier-2 host ring + deferred `dma_done` sync behind attention + Triton zero-unpack INT4/NVFP4 kernels. Under tight RAM, `orbit-x2v run` strictly isolates Stage-1 `text_encoder` (dropping OS page cache cleanly before Stage 2), Stage-2 MoE adapter, and lazily loaded Stage-3 `AutoencoderKLWan`.
+   - **Dense DiT**: `FixedSlotBlockStreamer` 2-slot fixed-address pinned host→device ring buffer (`rel_l2 = 0.0`, stackable with `DenseStepCache` by executing block 0 and tail blocks via the streamer) + `SequenceChunkedMLP` + rotational HDD sequential loading guard (`detect_storage_kind()`) + `aimdo` `ModelMMAP` / DynamicVBAR-safe cleanup.
 2. **`uma_resident`** *(`128 GB+` Unified Memory Systems)*:
-   - Detected automatically by `detect_unified_memory()` / `resolve_runtime_policy()` (`is_integrated=True`, platform signatures, or mirrored GPU/RAM pool `>= 64 GiB`).
-   - Disables block offload, MoE expert swap (`ring_layers = 0`, `pinned_ram_slots = 0`), draft offload, `pin_memory` double-copy overhead, `SequenceChunkedMLP`, and `Tiled VAE`, while keeping OS page cache warm on high-RAM hosts (`_should_drop_page_cache()`).
+   - Detected automatically by `detect_unified_memory()` / `resolve_runtime_policy()` (`is_integrated=True`, SoC/APU fallback hints, cgroup ceiling, and live `host_available_gib`), dropping back to `uma_staged_resident` / `uma_staged_moe` under external memory pressure. Note: probe & runtime abstractions support `cuda`/`rocm`/`mps`/`cpu`, while full non-CUDA generation kernels are scheduled for `v0.5.0`.
 3. **`hybrid_disaggregated` & Heterogeneous Multi-GPU**:
    - Pair a high-memory UMA node running `StageRPCServer` with discrete GPU compute workers, or schedule asymmetric multi-GPU rigs via `HeterogeneousMultiGpuStrategy` (**Stage-Split** assigning Stage-2 DiT to the stronger GPU and Stage-1/3 to auxiliary GPUs, or **Weighted Pipeline Parallel** proportional to `min(VRAM headroom, relative compute)`).
 

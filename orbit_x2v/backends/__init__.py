@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Type
+import importlib
+from typing import Any, Type
 
 from .base import (
     BackendCapabilities,
@@ -17,23 +18,37 @@ from .base import (
     resolve_runtime_policy,
 )
 from .comfy_kitchen_backend import ComfyKitchenBackend
-from .runtime import (
-    CommBackend,
-    CpuDeviceRuntime,
-    CudaDeviceRuntime,
-    CudaHostMemoryManager,
-    DeviceRuntime,
-    HostMemoryManager,
-    KernelDispatcher,
-    MpsDeviceRuntime,
-    PageableHostMemoryManager,
-    RocmDeviceRuntime,
-    get_device_runtime,
-    get_host_memory_manager,
-    list_device_runtimes,
-    register_device_runtime,
-    register_host_memory_manager,
+
+_RUNTIME_EXPORTS: tuple[str, ...] = (
+    "CommBackend",
+    "CpuDeviceRuntime",
+    "CudaDeviceRuntime",
+    "CudaHostMemoryManager",
+    "DeviceRuntime",
+    "HostMemoryManager",
+    "KernelDispatcher",
+    "MpsDeviceRuntime",
+    "PageableHostMemoryManager",
+    "RocmDeviceRuntime",
+    "get_device_runtime",
+    "get_host_memory_manager",
+    "list_device_runtimes",
+    "register_device_runtime",
+    "register_host_memory_manager",
 )
+
+
+def __getattr__(name: str) -> Any:
+    if name in _RUNTIME_EXPORTS:
+        mod = importlib.import_module(".runtime", __name__)
+        val = getattr(mod, name)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted([*globals().keys(), *_RUNTIME_EXPORTS])
 
 _BACKENDS: dict[str, Type[ExecutionBackend]] = {}
 

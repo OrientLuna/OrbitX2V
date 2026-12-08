@@ -2,6 +2,25 @@
 
 All notable changes to **OrbitX2V (`orbit-x2v`)** are documented in this file.
 
+## [0.4.3] - 2026-12-08
+
+### Added
+- **Community MiniMax-H3 Derivative Ecosystem & Image / P-H3 Support (`model_registry.py`, `dense/loader.py`, `dense/runner.py`, `cli.py`, `backends/comfy_kitchen_backend.py`)**:
+  - Structural detection and loader guards for **`MiniMax-H3-Image`** / **`P-H3-Image`** (`--task image`, `--is-ph3`), **`H3-VAE-MT`** (`--video-vae-path`), **`Qwen3.5-9B TE-PK`** (`--clip-path`, `orbit-x2v probe --te-profile qwen35_9b_te_pk`), **`INT8 ConvRot`** (`int8_convrot`), **`16G-HiFi` mixed BF16/ConvRot** (`adaln_curve_grid` check), and **`Sulphur` asymmetric W4A8**.
+  - Added `--regen-profile {balanced,text_preserve,creative,none}` to `orbit-x2v dense` and task/suffix fail-fast validation for Image outputs.
+- **Rotational Storage Protection (`dense/loader.py`, `dense/runner.py`)**:
+  - Added `detect_storage_kind()` automatically constraining Linux rotational HDD or unknown storage paths to `parallel_workers=1` sequential mmap loading to prevent disk head thrashing.
+- **Standardized Non-CUDA Backend Contracts (`orbit_x2v/backends/runtime.py`, `orbit_x2v/_selftest.py`)**:
+  - Added `DeviceRuntime` (`cuda`, `rocm`, `mps`, `cpu`), `HostMemoryManager`, `KernelDispatcher`, `CommBackend` (`nccl`/`rccl`/`hccl`/`cncl`/`mccl`/`gloo`), and package-embedded `_selftest.py` (safe under `python -O`). Note: end-to-end MoE/ComfyUI kernel wiring across non-CUDA accelerators remains scoped for `v0.5.0`.
+
+### Fixed & Hardened
+- **Tight-RAM Three-Stage `orbit-x2v run` Isolation (`cli.py`, `scheduler.py`)**: Releases `text_encoder` + OS page cache directly after Stage 1 (`keep_text_encoder_on_cpu=False, free_text_encoder=True`), places Tier-1 hot experts directly on GPU (`defer_gpu_alloc=False`), closes the MoE adapter before Stage 3, and lazily loads `AutoencoderKLWan` for decoding (~`6.4 GiB` RSS on Spark UMA, zero OOM under `20 GiB` cgroup).
+- **UMA Effective-Pool & Cgroup Budget Alignment (`uma.py`, `hardware.py`, `plugins/recommender.py`)**: Enforces effective available host RAM + `cgroup v2/v1` ceilings across both `UmaResidentStrategy`, `resolve_runtime_policy()`, `auto_tune_plan()`, and `_uma_mem_get_info()`.
+- **Safe Runner & DynamicPatcher Lifecycles (`dense/runner.py`, `adapters/lingbot.py`, `tiers.py`, `dense/fast_attention.py`, `adapters/wan22.py`)**:
+  - `MiniMaxH3Runner.close()` now strictly discards runner-owned models (`discard_models=True`, avoiding ~60s UMA `.to("cpu")` spills and never passing `owned_model_ids=None`).
+  - Syncs `tier_plan.attn_backend` after deferred `probe_attention_backends`, gates `sage_fp8` off ROCm, guards `TieredExpertStore.place_experts` on CPU devices, guards `DenseSageFP8` against missing H3 attributes/`ck`, and passes `unet_size_gib` in `Wan22DualExpertAdapter`.
+- **Presets & CLI Guards (`configs/`, `cli.py`)**: Updated `configs/minimini_h3_regen2k_svdq_16g.json` to separate `encode_video_vae_name` from `fast_video_vae_path`; added `route` / `name` to `magi2_*.json`, `preset_routes` in `orbit-x2v info`, `--version` / `-V`, and strict `route` validation in `dense` / `run`.
+
 ## [0.4.2] - 2026-12-07
 
 ### Added

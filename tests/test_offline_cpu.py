@@ -234,7 +234,8 @@ def test_cli_and_compile() -> None:
     )
     info = json.loads(res_info.stdout)
     assert info["package"] == "orbit-x2v"
-    assert info["version"] == "0.4.2"
+    assert info["version"] == "0.4.3"
+    assert "preset_routes" in info and info["preset_routes"]["uma_128g_disagg_hub.json"].endswith("StageRPCServer")
     assert "uma_detection" in info and "resolved_policy" in info
     assert "magi2_single_48g_stepcache.json" in info["presets"]
     assert "minimini_h3_fl2va_svdq_16g.json" in info["presets"]

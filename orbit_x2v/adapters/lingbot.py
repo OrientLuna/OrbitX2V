@@ -999,12 +999,13 @@ class LingBotMoEAdapter:
                             q = apply_rotary_fn(self_attn.norm_q(q), rotary_emb)
                             k = apply_rotary_fn(self_attn.norm_k(k), rotary_emb)
 
+                        from ..backends.runtime import KernelDispatcher
+
                         be_name = adapter.resolved_attn_backend
                         if (
                             be_name == "sage_fp8"
                             and attention_mask is None
-                            and q.is_cuda
-                            and HAS_TRITON
+                            and KernelDispatcher.supports_sage_fp8(q.device)
                             and q.dtype == torch.bfloat16
                             and (self_attn.head_dim & (self_attn.head_dim - 1)) == 0
                         ):

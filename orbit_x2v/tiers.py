@@ -402,7 +402,7 @@ class TieredExpertStore:
             total_resident += int(res_ids.numel())
             total_cold += int(cold_ids.numel())
 
-        if torch.cuda.is_available():
+        if self.device.type == "cuda" and torch.cuda.is_available():
             torch.cuda.synchronize(self.device)
         self.tier1_allocated_bytes = total_gpu_bytes
         self.tier2_pinned_bytes = total_pinned_bytes

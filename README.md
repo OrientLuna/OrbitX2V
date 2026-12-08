@@ -1,12 +1,12 @@
-# OrbitX2V (`orbit-x2v`) · `v0.4.2`
+# OrbitX2V (`orbit-x2v`) · `v0.4.3`
 
 **English** | [简体中文](README_zh.md)
 
 > Video and audio-video diffusion inference engine built for consumer GPUs, desktop workstations, high-memory unified systems, and homogeneous / heterogeneous multi-GPU deployments.
 
-- **Plugin-Based Hardware Probing & Analytical Pre-Flight Recommender (`orbit-x2v probe`)**: Vendor-agnostic `AcceleratorProbePlugin` (`cuda`, `rocm`, `mps`, `cpu`, plus extensible third-party backends) classifies `single_discrete`, `single_uma`, `multi_homogeneous`, and `multi_heterogeneous` topologies, solves OOM-safe `keep_gpu_blocks`, `mlp_chunk_size`, `pin_memory`, and `StepCache` VRAM headroom analytically, and scans checkpoint directories via `O(header)` structural `ModelFamilyPlugin` / `LoRAMapperPlugin` inspection with **zero filename or SHA256 hardcoding**.
-- **Co-Designed Compression & Zero-Unpack Quantization**: Combines engine co-designed `MiniMini-H3` (`W3A8/W4A8 + SVDQuant`) weights with zero-unpack Triton `UINT4`/`NVFP4` kernels and fused operators—no C++/CUDA build required.
-- **Zero-Swap Streaming, `aimdo` Coexistence & Non-Resident Stage Isolation**: Prefetches cold blocks/experts via 4 KiB pinned rings and guards page-cache eviction & dynamic VBAR unpatch cleanly across ComfyUI `comfy_aimdo` DynamicVRAM (`-5.25 GiB` `VAEDecode` CUDA peak, **`12.68 GiB`** `1080p` NVML peak on `16 GB` GPUs) and strict `16–20 GiB` cgroup host memory envelopes.
+- **Plugin-Based Hardware Probing & Analytical Pre-Flight Recommender (`orbit-x2v probe`)**: Vendor-agnostic `AcceleratorProbePlugin` (`cuda`, `rocm`, `mps`, `cpu` probes + `DeviceRuntime`/`HostMemoryManager`/`KernelDispatcher`/`CommBackend` contracts) classifies `single_discrete`, `single_uma`, `multi_homogeneous`, and `multi_heterogeneous` topologies, clamps UMA feasibility by live effective memory & cgroup headroom, and scans checkpoint directories via `O(header)` structural `ModelFamilyPlugin` / `LoRAMapperPlugin` inspection with **zero checkpoint filename or SHA256 hardcoding** (note: probe/planning support ROCm/MPS/CPU, while end-to-end non-CUDA generation kernels are targeted for `v0.5.0`).
+- **Co-Designed Compression, Community Ecosystem & HDD Protection**: Combines engine co-designed `MiniMini-H3` (`W3A8/W4A8 + SVDQuant`) weights and zero-unpack Triton `UINT4`/`NVFP4` kernels with structural support & loader guards for community H3 derivatives (`MiniMax-H3-Image`, `P-H3`, `H3-VAE-MT`, `Qwen3.5-9B TE-PK`, `INT8 ConvRot`, `16G-HiFi`, `Sulphur`), plus automatic rotational HDD detection (`detect_storage_kind()`) constraining non-NVMe spinning disks to sequential loading.
+- **Zero-Swap Streaming, `aimdo` Coexistence & Strict Three-Stage Isolation**: Prefetches cold blocks/experts via 4 KiB pinned rings (stacking `DenseStepCache` with `FixedSlotBlockStreamer`), enforces strict 3-stage isolation in `orbit-x2v run` (releasing `text_encoder` + OS page cache before Stage 2 and lazily loading VAE in Stage 3 for tight `20–32 GiB` host RAM), and safely discards runner-owned ComfyUI models without slow UMA `.to("cpu")` spills.
 - **Multi-GPU & Unified-Memory Throughput Stack + Full LoRA Support**: Zero-copy `SageFP8` (`S_bucket` autotune) + `StepCache` + `Fast 24L VAE` deliver **`1.61×` E2E (`1.70×` Stage-2)** on `16 GB sm_120`, **`1.84×` E2E** at `576p` (`357.32 s` preset / **`276.95 s`** ComfyUI DynamicVRAM) and untiled `1080p`/`2K` under `128 GB` `SM_121` UMA, **`89.64 videos/hr` (`4.36×`)** on dual `48 GB` workstation GPUs, thread-safe secondary-GPU `cuda:1..N` context binding for Stage-Split / Weighted-PP heterogeneous clusters, and **`312/312`** zero-repack runtime LoRA support on `SVDQuantBypassLinear` (including `82.0 s` 4-step `Turbo-Fusion` sampling).
 
 ---
@@ -17,7 +17,7 @@ OrbitX2V inspects tensor structure and metadata dynamically (`ModelFamilyPlugin`
 
 | Architecture Family | Representative Checkpoints & Compatibility | Supported Tasks | Entry Point |
 | :--- | :--- | :--- | :--- |
-| **`MiniMax-H3` Family** *(Dense Audio-Video)* | **Co-designed derivatives** (HF + ModelScope): **`MiniMini-H3-FL2VA`** ([HF](https://huggingface.co/OrientLuna/MiniMini-H3-FL2VA) / [MS](https://modelscope.cn/models/OrientLuna/MiniMini-H3-FL2VA)), **`MiniMini-H3-Ref2VA`** ([HF](https://huggingface.co/OrientLuna/MiniMini-H3-Ref2VA) / [MS](https://modelscope.cn/models/OrientLuna/MiniMini-H3-Ref2VA)), **`MiniMini-H3-Regen2K`** ([HF](https://huggingface.co/OrientLuna/MiniMini-H3-Regen2K) / [MS](https://modelscope.cn/models/OrientLuna/MiniMini-H3-Regen2K))<br>**Compatible upstream & same-arch weights**: official `MiniMax-H3` (`FL2VA` / `Ref2VA` INT8), `Open-H3-Regenerate-2K`, `Turbo-Fusion` 4-step LoRAs, and same-architecture fine-tunes | T2V / I2V / First-Last-Frame, Multi-Image & Audio Reference, 1080p/2K Stage-2 Refinement (+ 32 kHz stereo audio) | `orbit-x2v dense` · [`ComfyUI-OrbitX2V`](https://github.com/OrientLuna/ComfyUI-OrbitX2V) (`OrbitX2VLoadH3UNET`) |
+| **`MiniMax-H3` Family** *(Dense Audio-Video & Image)* | **Co-designed derivatives** (HF + ModelScope): **`MiniMini-H3-FL2VA`**, **`MiniMini-H3-Ref2VA`**, **`MiniMini-H3-Regen2K`** (E2E verified on CUDA `8–48 GB` & `128 GB` UMA)<br>**Official & Community Ecosystem**: official `MiniMax-H3` (`FL2VA` / `Ref2VA` INT8, E2E verified), `MiniMax-H3-Image` / `P-H3` (`--task image --is-ph3`), `H3-VAE-MT` (`--video-vae-path`), `Qwen3.5-9B TE-PK` (`--clip-path`), `Open-H3-Regenerate-2K`, `Turbo-Fusion` LoRAs (E2E verified); community `INT8 ConvRot` / `16G-HiFi` (`adaln_curve_grid`) / `Sulphur` asymmetric W4A8 *(header detection + loader guards validated; end-to-end generation requires matching ComfyUI operators)* | T2V / I2V / First-Last-Frame, Multi-Image & Audio Reference, Image / P-H3 PNG generation (`--task image`), 1080p/2K Stage-2 Refinement (`--regen-profile`), 32 kHz stereo audio | `orbit-x2v dense` · [`ComfyUI-OrbitX2V`](https://github.com/OrientLuna/ComfyUI-OrbitX2V) (`OrbitX2VLoadH3UNET`) |
 | **`LingBot-Video-MoE` Family** *(Sparse Video MoE)* | `WaveCut/LingBot-Video-MoE-30B-A3B-SDNQ-uint4-static` and same-architecture MoE fine-tunes / merged LoRAs | Text-to-Video & continuous multi-shot generation (`832×480`, up to `219f`) | `orbit-x2v run` · [`ComfyUI-OrbitX2V`](https://github.com/OrientLuna/ComfyUI-OrbitX2V) (`OrbitX2VLingBotLoader`) |
 | **`MAGI-2` Family** *(Audio-Video MoE)* | `MAGI-2-preview` (`NVFP4`) and same-architecture audio-video MoE checkpoints | Single-GPU and dual-GPU `540p` synchronized audio-video generation (`125f`) | `Magi2MoEAdapter`, `orbit-x2v magi2-plan` · [`ComfyUI-OrbitX2V`](https://github.com/OrientLuna/ComfyUI-OrbitX2V) (`OrbitX2VMagi2Planner`) |
 | **`Wan2.2` / `GenericDiT`** *(Experimental & Third-Party)* | Dual High/Low-Noise Expert checkpoints (`configs/wan22_a14b_*.json`) & fallback `GenericDiTFamilyPlugin` / `GenericNativeLoRAMapper` | Timestep-boundary single-expert switching & structural hardware/VRAM fit probing | Python API (`Wan22DualExpertAdapter`) & `orbit-x2v probe` |
@@ -42,17 +42,17 @@ For exact measurements, per-GPU VRAM/RAM budgets, and plugin internals, see [`do
 ```bash
 # Install core engine (+ optional dense or lingbot dependencies; Ref2VA `w3a8_int8` requires `comfy-kitchen>=0.2.42` + ComfyUI supporting `w3a8_int8`)
 pip install -e ".[dense]"
-# Or with full LingBot Triton stack:
-# pip install -e ".[lingbot]"
+# Or with full LingBot Triton stack + required SDNQ runtime:
+# pip install -e ".[lingbot]" && pip install git+https://github.com/Disty0/sdnq.git
 
 # 1. Probe hardware plugins, topology (single/homogeneous/heterogeneous/UMA), and OOM-safe recommendations
 orbit-x2v probe --human
-# Scan a directory of arbitrarily named .safetensors weights & inspect structural family/plan per file:
+# Scan a directory of arbitrarily named .safetensors weights (pass --te-profile qwen35_9b_te_pk for H3-Image compact TE):
 orbit-x2v probe --scan-dir /path/to/models/minimax-h3 --human
-# Run full CPU unit self-tests (preserving existing PYTHONPATH overlays):
+# Run verification checks (`pytest` from a source checkout, or packaged 5-check `_selftest` when installed via wheel):
 orbit-x2v probe --backend cpu --run-tests --human
 
-# 2. Run Dense MiniMini-H3 / MiniMax-H3 checkpoints (FL2VA / Ref2VA; add --resident --sage-fp8 --step-cache-thresh 0.08 on >=32G GPUs)
+# 2. Run Dense MiniMini-H3 / MiniMax-H3 checkpoints (FL2VA / Ref2VA / Regen2K / Image)
 orbit-x2v dense \
   --preset configs/minimini_h3_fl2va_svdq_16g.json \
   --models-dir /path/to/models/minimax-h3 \
@@ -61,13 +61,17 @@ orbit-x2v dense \
   --prompt "Steady medium cinematic shot inside a dimly lit blacksmith forge." \
   --output outputs/fl2va_out.mp4
 
+# Image / P-H3 generation + custom TE-PK / H3-VAE-MT paths (image suffix required, e.g. .png):
+# orbit-x2v dense --unet h3_image.safetensors --task image --is-ph3 --clip-path qwen35_9b_te_pk.safetensors --video-vae-path minimax_h3_image_vae_fp16.safetensors --ref-image ref.png --prompt "..." --output outputs/h3_image.png
+# Custom H3-VAE-MT & Regen2K sigma schedule (--regen-profile balanced|text_preserve|creative|none):
+# orbit-x2v dense --preset configs/minimini_h3_regen2k_svdq_16g.json --regen-profile balanced --video-vae-path h3_vae_mt.safetensors --prompt "..." --output outputs/regen2k_out.mp4
 # Native Ref2VA CLI (maps repeatable --ref-image to <Picture 1..N> and --ref-audio to <Audio 1..N>):
 # orbit-x2v dense --preset configs/minimini_h3_ref2va_svdq_16g.json --models-dir /path/to/models/minimax-h3 --comfyui-root /path/to/ComfyUI --ref-image char.png --ref-image scene.png --prompt "<Picture 1> enters <Picture 2>..." --output outputs/ref2va_out.mp4
 
-# 3. Run LingBot-Video-MoE
+# 3. Run LingBot-Video-MoE (strict 3-stage host-RAM isolation in CLI; ComfyUI node retains VAE/encoder for fast re-runs)
 orbit-x2v run --preset configs/lingbot_fastcache_16g.json --prompt-file prompt.json --output outputs/lingbot_out.mp4
 
-# 4. Legacy info / CPU capacity & cluster topology planners
+# 4. List presets + entry-point routes, or run CPU capacity & cluster topology planners (`uma_spark_*` renamed to `uma_128g_*` with CLI alias retained)
 orbit-x2v info
 orbit-x2v magi2-plan --paradigm single --vram-budget-gb 44 --activation-reserve-gb 12.0
 orbit-x2v topology --profile unified_128g_uma --workload h3_576p

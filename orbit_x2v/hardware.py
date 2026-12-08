@@ -330,6 +330,7 @@ def _resolve_attn_backend(
             f"attn_backend must be one of auto|native|flash|cudnn|sage_fp8, got {attn_backend!r}"
         )
     cc = tuple(hw.compute_capability)
+    is_nvidia_cuda = getattr(torch.version, "hip", None) is None
     if precision_mode == "exact":
         if attn_backend in ("auto", "sage_fp8"):
             return hw.best_exact_attn_backend
@@ -337,12 +338,12 @@ def _resolve_attn_backend(
 
     # fast mode
     if attn_backend == "auto":
-        if hw.best_fast_attn_backend == "sage_fp8" and (cc == (0, 0) or cc >= (8, 9)):
+        if is_nvidia_cuda and hw.best_fast_attn_backend == "sage_fp8" and (cc == (0, 0) or cc >= (8, 9)):
             return "sage_fp8"
-        if cc >= (8, 9) and hw.best_fast_attn_backend == "native":
+        if is_nvidia_cuda and cc >= (8, 9) and hw.best_fast_attn_backend == "native":
             return "sage_fp8"
         return hw.best_exact_attn_backend
-    if attn_backend == "sage_fp8" and cc != (0, 0) and cc < (8, 9):
+    if attn_backend == "sage_fp8" and ((not is_nvidia_cuda) or (cc != (0, 0) and cc < (8, 9))):
         return hw.best_exact_attn_backend
     return attn_backend
 
