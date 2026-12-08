@@ -1380,6 +1380,13 @@ def test_dense_cli_image_and_route_guards(tmp_path: Path, monkeypatch) -> None:
             recorded_img_calls.append(kw)
             return {"output_png": kw["output_png"]}
 
+        def generate(self, **kw):
+            import dataclasses
+
+            recorded_img_calls.append(kw)
+            _Res = dataclasses.make_dataclass("_Res", [("output_mp4", str)])
+            return _Res(output_mp4=str(kw["output_mp4"]))
+
         def close(self):
             pass
 
@@ -1445,6 +1452,42 @@ def test_dense_cli_image_and_route_guards(tmp_path: Path, monkeypatch) -> None:
     _cmd_dense(types.SimpleNamespace(**dict(img_ns, preset=str(vae_name_only), video_vae=None)))
     assert recorded_img_calls[-1]["image_vae_name"] == "preset_ph3_vae.safetensors"
     assert recorded_img_calls[-1]["image_vae_path"] is None
+
+    # Video branch must apply the same CLI-over-preset single-source precedence while keeping fast_video_vae_path separate
+    vid_preset = tmp_path / "vid_precedence.json"
+    vid_preset.write_text(
+        json.dumps(
+            {
+                "name": "minimini_vid",
+                "route": "dense",
+                "task": "fl2va",
+                "unet_path": "vid.safetensors",
+                "clip_path": "/preset/old_te.safetensors",
+                "video_vae_path": "/preset/old_vae.safetensors",
+                "fast_video_vae_path": "/preset/fast_vae.safetensors",
+            }
+        ),
+        encoding="utf-8",
+    )
+    vid_ns = dict(
+        img_ns,
+        preset=str(vid_preset),
+        task="fl2va",
+        clip_name="cli_new_te.safetensors",
+        video_vae="cli_new_vae.safetensors",
+        first_frame=None,
+        last_frame=None,
+        audio_vae=None,
+        length=None,
+        ffmpeg_preset=None,
+        output="out.mp4",
+    )
+    _cmd_dense(types.SimpleNamespace(**vid_ns))
+    assert recorded_img_calls[-1]["clip_name"] == "cli_new_te.safetensors"
+    assert recorded_img_calls[-1]["clip_path"] is None
+    assert recorded_img_calls[-1]["video_vae_name"] == "cli_new_vae.safetensors"
+    assert recorded_img_calls[-1]["video_vae_path"] is None
+    assert recorded_img_calls[-1]["fast_video_vae_path"] == "/preset/fast_vae.safetensors"
 
 
 def test_dense_runner_non_resident_stage2_cleanup_no_nameerror(tmp_path: Path, monkeypatch) -> None:

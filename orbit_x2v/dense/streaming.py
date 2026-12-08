@@ -39,6 +39,37 @@ def _find_block_container(dm: torch.nn.Module) -> tuple[str | None, Any]:
     return None, None
 
 
+def _run_chunked_mlp_forward(orig_forward: Any, chunk_size: int, x: torch.Tensor) -> torch.Tensor:
+    with _cuda_device_ctx(x.device):
+        if chunk_size <= 0:
+            return orig_forward(x)
+        if x.ndim == 2:
+            n = x.shape[0]
+            if n <= chunk_size:
+                return orig_forward(x)
+            first = orig_forward(x[:chunk_size])
+            out = torch.empty((n, first.shape[-1]), dtype=first.dtype, device=first.device)
+            out[: first.shape[0]].copy_(first)
+            del first
+            for s in range(chunk_size, n, chunk_size):
+                e = min(s + chunk_size, n)
+                out[s:e].copy_(orig_forward(x[s:e]))
+            return out
+        if x.ndim == 3:
+            n = x.shape[1]
+            if n <= chunk_size:
+                return orig_forward(x)
+            first = orig_forward(x[:, :chunk_size])
+            out = torch.empty((x.shape[0], n, first.shape[-1]), dtype=first.dtype, device=first.device)
+            out[:, : first.shape[1]].copy_(first)
+            del first
+            for s in range(chunk_size, n, chunk_size):
+                e = min(s + chunk_size, n)
+                out[:, s:e].copy_(orig_forward(x[:, s:e]))
+            return out
+        return orig_forward(x)
+
+
 class SequenceChunkedMLP(torch.nn.Module):
     """Exact sequence-chunked wrapper around SwiGLU MLP to bound high-res activation memory."""
 
@@ -54,38 +85,11 @@ class SequenceChunkedMLP(torch.nn.Module):
             return getattr(self.mlp, name)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        with _cuda_device_ctx(x.device):
-            if self.chunk_size <= 0:
-                return self.mlp(x)
-            if x.ndim == 2:
-                n = x.shape[0]
-                if n <= self.chunk_size:
-                    return self.mlp(x)
-                first = self.mlp(x[: self.chunk_size])
-                out = torch.empty((n, first.shape[-1]), dtype=first.dtype, device=first.device)
-                out[: first.shape[0]].copy_(first)
-                del first
-                for s in range(self.chunk_size, n, self.chunk_size):
-                    e = min(s + self.chunk_size, n)
-                    out[s:e].copy_(self.mlp(x[s:e]))
-                return out
-            if x.ndim == 3:
-                n = x.shape[1]
-                if n <= self.chunk_size:
-                    return self.mlp(x)
-                first = self.mlp(x[:, : self.chunk_size])
-                out = torch.empty((x.shape[0], n, first.shape[-1]), dtype=first.dtype, device=first.device)
-                out[:, : first.shape[1]].copy_(first)
-                del first
-                for s in range(self.chunk_size, n, self.chunk_size):
-                    e = min(s + self.chunk_size, n)
-                    out[:, s:e].copy_(self.mlp(x[:, s:e]))
-                return out
-            return self.mlp(x)
+        return _run_chunked_mlp_forward(self.mlp, int(self.chunk_size), x)
 
 
 def install_sequence_chunked_mlp(model_patcher: Any, chunk_size: int = 16384) -> int:
-    """Wrap every block MLP/FFN/FF submodule in SequenceChunkedMLP (idempotent)."""
+    """Wrap every block MLP/FFN/FF forward in-place for sequence chunking without altering state_dict keys."""
     dm = model_patcher.model.diffusion_model if hasattr(model_patcher, "model") else model_patcher
     _, blocks = _find_block_container(dm)
     if blocks is None:
@@ -96,10 +100,17 @@ def install_sequence_chunked_mlp(model_patcher: Any, chunk_size: int = 16384) ->
             mod = getattr(blk, attr, None)
             if mod is None:
                 continue
-            if isinstance(mod, SequenceChunkedMLP):
+            if isinstance(mod, SequenceChunkedMLP) or hasattr(mod, "_orbit_orig_mlp_forward"):
                 mod.chunk_size = int(chunk_size)
             else:
-                setattr(blk, attr, SequenceChunkedMLP(mod, chunk_size=chunk_size))
+                orig_forward = mod.forward
+                mod._orbit_orig_mlp_forward = orig_forward
+                mod.chunk_size = int(chunk_size)
+
+                def _chunked_forward(x: torch.Tensor, _m: torch.nn.Module = mod, _orig: Any = orig_forward) -> torch.Tensor:
+                    return _run_chunked_mlp_forward(_orig, int(getattr(_m, "chunk_size", 0)), x)
+
+                mod.forward = _chunked_forward
                 count += 1
             break
     return count

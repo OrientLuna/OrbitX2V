@@ -62,6 +62,7 @@ def test_sequence_chunked_mlp_exact_cpu() -> None:
     assert install_sequence_chunked_mlp(dm, chunk_size=16) == 3
     assert install_sequence_chunked_mlp(dm, chunk_size=8) == 0
     assert dm.blocks[0].mlp.chunk_size == 8
+    assert set(dm.blocks[0].mlp.state_dict().keys()) == {"fc1.weight", "fc2.weight"}
 
 
 def test_mmap_host_pinned_region_cpu_slicing() -> None:
@@ -406,7 +407,13 @@ def test_runtime_abstractions_comfy_backend_and_edge_cases(monkeypatch, tmp_path
     assert install_sequence_chunked_mlp(gdm, chunk_size=3) == 2
     x3d = torch.randn(2, 7, 8)
     y3d = gdm.transformer_blocks[0].ffn(x3d)
-    assert torch.allclose(y3d, gdm.transformer_blocks[0].ffn.mlp(x3d), atol=1e-6)
+    assert torch.allclose(y3d, gdm.transformer_blocks[0].ffn._orbit_orig_mlp_forward(x3d), atol=1e-6)
+    assert set(gdm.state_dict().keys()) == {
+        "transformer_blocks.0.ffn.weight",
+        "transformer_blocks.0.ffn.bias",
+        "transformer_blocks.1.ffn.weight",
+        "transformer_blocks.1.ffn.bias",
+    }
 
     # 3. FixedSlotBlockStreamer supports generic transformer_blocks + packs _lora_adapters + patches_replace
     lin = SVDQuantBypassLinear(torch.nn.Linear(8, 8, bias=False))

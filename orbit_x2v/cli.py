@@ -471,6 +471,26 @@ def _cmd_topology(args: argparse.Namespace) -> None:
     print(json.dumps({"topology": asdict(topo), "sp_comm_estimate": sp_est}, indent=2))
 
 
+def _resolve_single_asset_source(
+    cli_path: str | None,
+    cli_name: str | None,
+    preset_path: str | None,
+    preset_name: str | None,
+    *,
+    default_name: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Resolve a single winning asset source: CLI path > CLI name > preset path > preset name > default."""
+    if cli_path:
+        return str(cli_path), None
+    if cli_name:
+        return None, str(cli_name)
+    if preset_path:
+        return str(preset_path), None
+    if preset_name:
+        return None, str(preset_name)
+    return None, default_name
+
+
 def _resolve_dense_vae_and_resident_opts(
     cfg: dict[str, Any],
     *,
@@ -599,27 +619,26 @@ def _cmd_dense(args: argparse.Namespace) -> None:
     }
     raw_regen = getattr(args, "regen_profile", None)
     _IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
-    if getattr(args, "video_vae_path", None):
-        eff_image_vae_path, eff_image_vae_name = getattr(args, "video_vae_path"), None
-    elif args.video_vae:
-        eff_image_vae_path, eff_image_vae_name = None, str(args.video_vae)
-    elif cfg.get("image_vae_path") or cfg.get("video_vae_path"):
-        eff_image_vae_path, eff_image_vae_name = (cfg.get("image_vae_path") or cfg.get("video_vae_path")), None
-    elif cfg.get("image_vae_name") or cfg.get("video_vae_name"):
-        eff_image_vae_path, eff_image_vae_name = None, str(cfg.get("image_vae_name") or cfg.get("video_vae_name"))
-    else:
-        eff_image_vae_path, eff_image_vae_name = None, None
-
-    if getattr(args, "clip_path", None):
-        eff_clip_path, eff_clip_name = getattr(args, "clip_path"), None
-    elif getattr(args, "clip_name", None):
-        eff_clip_path, eff_clip_name = None, str(getattr(args, "clip_name"))
-    elif cfg.get("clip_path"):
-        eff_clip_path, eff_clip_name = cfg.get("clip_path"), None
-    elif cfg.get("clip_name"):
-        eff_clip_path, eff_clip_name = None, str(cfg.get("clip_name"))
-    else:
-        eff_clip_path, eff_clip_name = None, None
+    eff_image_vae_path, eff_image_vae_name = _resolve_single_asset_source(
+        getattr(args, "video_vae_path", None),
+        args.video_vae,
+        cfg.get("image_vae_path") or cfg.get("video_vae_path"),
+        cfg.get("image_vae_name") or cfg.get("video_vae_name"),
+    )
+    encode_vae_cfg = cfg.get("encode_video_vae_name")
+    preset_video_vae_name = encode_vae_cfg or cfg.get("video_vae_name")
+    eff_video_vae_path, eff_video_vae_name = _resolve_single_asset_source(
+        getattr(args, "video_vae_path", None),
+        args.video_vae,
+        cfg.get("video_vae_path"),
+        preset_video_vae_name,
+    )
+    eff_clip_path, eff_clip_name = _resolve_single_asset_source(
+        getattr(args, "clip_path", None),
+        getattr(args, "clip_name", None),
+        cfg.get("clip_path"),
+        cfg.get("clip_name"),
+    )
 
     if eff_task == "image":
         if ref_audios:
@@ -711,10 +730,10 @@ def _cmd_dense(args: argparse.Namespace) -> None:
             sampler_name=str(args.sampler or cfg.get("sampler", "euler")),
             scheduler_name=str(args.scheduler or cfg.get("scheduler", "simple")),
             seed=int(args.seed if args.seed is not None else cfg.get("seed", 9202)),
-            clip_name=str(args.clip_name or cfg.get("clip_name", "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors")),
-            clip_path=getattr(args, "clip_path", None) or cfg.get("clip_path"),
-            video_vae_name=resolved_video_vae_name,
-            video_vae_path=getattr(args, "video_vae_path", None) or cfg.get("video_vae_path"),
+            clip_name=str(eff_clip_name or "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"),
+            clip_path=eff_clip_path,
+            video_vae_name=str(eff_video_vae_name or resolved_video_vae_name),
+            video_vae_path=eff_video_vae_path,
             audio_vae_name=str(args.audio_vae or cfg.get("audio_vae_name", "minimax_h3_audio_vae_fp32.safetensors")),
             fast_video_vae_path=fast_vae_path,
             pruned_loader=bool(not args.no_pruned_loader and cfg.get("pruned_loader", True)),
