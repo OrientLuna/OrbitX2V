@@ -1304,16 +1304,29 @@ def test_uma_zero_cgroup_headroom_not_overwritten_by_host_avail(monkeypatch) -> 
 
 
 def test_dense_cli_image_and_route_guards(tmp_path: Path) -> None:
-    """Round-2 CLI guards: unknown explicit route, --is-ph3 + video task conflict, and image suffix allowlist."""
-    from orbit_x2v.cli import _cmd_dense, _preset_entry_point
+    """Round-2/3/4 CLI guards: unified explicit route precedence, --is-ph3 + video task conflict, P-H3 VAE check, and image suffix allowlist."""
+    from orbit_x2v.cli import _cmd_dense, _cmd_run, _preset_entry_point, _resolve_preset_route
 
     assert _preset_entry_point({"route": "experimental_x"}, "foo") == "unknown (experimental_x)"
     assert _preset_entry_point({"route": "experimental_x"}, "minimini_custom") == "unknown (experimental_x)"
+    assert _resolve_preset_route({"route": "moe", "name": "minimini_custom"}, "minimini_custom") == "moe"
+    assert _preset_entry_point({"route": "moe", "name": "minimini_custom"}, "minimini_custom") == "orbit-x2v run"
+    assert _preset_entry_point({"route": "dense", "name": "lingbot_custom"}, "lingbot_custom") == "orbit-x2v dense"
 
     bad_preset = tmp_path / "bad_route.json"
     bad_preset.write_text(json.dumps({"name": "custom_x", "route": "experimental_x"}), encoding="utf-8")
     with pytest.raises(ValueError, match="Unsupported preset route"):
         _cmd_dense(types.SimpleNamespace(preset=str(bad_preset)))
+
+    moe_override = tmp_path / "moe_override.json"
+    moe_override.write_text(json.dumps({"name": "minimini_custom", "route": "moe"}), encoding="utf-8")
+    with pytest.raises(ValueError, match="orbit-x2v run"):
+        _cmd_dense(types.SimpleNamespace(preset=str(moe_override)))
+
+    dense_override = tmp_path / "dense_override.json"
+    dense_override.write_text(json.dumps({"name": "lingbot_custom", "route": "dense"}), encoding="utf-8")
+    with pytest.raises(ValueError, match="orbit-x2v dense"):
+        _cmd_run(types.SimpleNamespace(preset=str(dense_override)))
 
     ph3_preset = tmp_path / "ph3_img.json"
     ph3_preset.write_text(json.dumps({"name": "minimini_ph3", "route": "dense", "is_ph3": True}), encoding="utf-8")
@@ -1349,6 +1362,10 @@ def test_dense_cli_image_and_route_guards(tmp_path: Path) -> None:
         with pytest.raises(ValueError, match="unsupported suffix"):
             _cmd_dense(types.SimpleNamespace(**ns))
 
+    # P-H3 image mode must require an explicit P-H3 VAE rather than defaulting to minimax_h3_image_vae
+    with pytest.raises(ValueError, match="P-H3 image VAE"):
+        _cmd_dense(types.SimpleNamespace(**dict(base_ns, task="image", is_ph3=True, output="out.png")))
+
 
 def test_dense_runner_non_resident_stage2_cleanup_no_nameerror(tmp_path: Path, monkeypatch) -> None:
     """Non-resident generate() and generate_image() must clean up without NameError and release Stage-2 streamer/dm before Stage 3."""
@@ -1380,14 +1397,42 @@ def test_dense_runner_non_resident_stage2_cleanup_no_nameerror(tmp_path: Path, m
         def execute(cls, *a, **kw):
             return ("pos", "lat")
 
+    scheduler_models: list[tuple[int, bool]] = []
+    guider_models: list[tuple[int, bool]] = []
+    sigma_shift_calls: list[tuple[int, float, float]] = []
+
+    class _RecordingScheduler:
+        @classmethod
+        def execute(cls, model, *a, **kw):
+            scheduler_models.append((id(model), bool(getattr(model, "ph3_shifted", False))))
+            return ("sigmas", None)
+
+    class _RecordingGuider:
+        @classmethod
+        def execute(cls, model, *a, **kw):
+            guider_models.append((id(model), bool(getattr(model, "ph3_shifted", False))))
+            return ("guider", None)
+
+    class _SigmaShift:
+        @classmethod
+        def execute(cls, model, shift_video, shift_audio):
+            sigma_shift_calls.append((id(model), float(shift_video), float(shift_audio)))
+            cloned = types.SimpleNamespace(
+                model=model.model,
+                load=model.load,
+                model_size=model.model_size,
+                ph3_shifted=True,
+            )
+            return (cloned,)
+
     class _SamplerCustom:
         @classmethod
         def execute(cls, *a, **kw):
             return ({"samples": torch.zeros((1, 4, 1, 1, 1))}, None)
 
     nodes_sampler_mod = types.ModuleType("comfy_extras.nodes_custom_sampler")
-    nodes_sampler_mod.BasicGuider = _ExecNode
-    nodes_sampler_mod.BasicScheduler = _ExecNode
+    nodes_sampler_mod.BasicGuider = _RecordingGuider
+    nodes_sampler_mod.BasicScheduler = _RecordingScheduler
     nodes_sampler_mod.KSamplerSelect = _ExecNode
     nodes_sampler_mod.RandomNoise = _ExecNode
     nodes_sampler_mod.SamplerCustomAdvanced = _SamplerCustom
@@ -1397,6 +1442,7 @@ def test_dense_runner_non_resident_stage2_cleanup_no_nameerror(tmp_path: Path, m
     nodes_h3_mod.MiniMaxH3ReferenceToVideo = _ExecNode
     nodes_h3_mod.MiniMaxH3ImageConditioning = _ExecNode
     nodes_h3_mod.PH3ImageConditioning = _ExecNode
+    nodes_h3_mod.MiniMaxH3SigmaShift = _SigmaShift
 
     monkeypatch.setitem(sys.modules, "folder_paths", folder_paths_mod)
     monkeypatch.setitem(sys.modules, "nodes", nodes_mod)
@@ -1490,4 +1536,23 @@ def test_dense_runner_non_resident_stage2_cleanup_no_nameerror(tmp_path: Path, m
         runtime_paradigm="discrete_offload",
     )
     assert Path(res_img["output_png"]).exists()
-    assert stage2_dm_dead_checks == [True, True]
+    assert sigma_shift_calls == []
+    assert scheduler_models[-1][1] is False
+    assert guider_models[-1][1] is False
+
+    res_ph3 = runner.generate_image(
+        unet_path=fake_unet,
+        prompt="test ph3 img",
+        output_png=tmp_path / "out_ph3.png",
+        steps=2,
+        is_ph3=True,
+        keep_gpu_blocks=0,
+        step_cache_thresh=0.05,
+        runtime_paradigm="discrete_offload",
+    )
+    assert Path(res_ph3["output_png"]).exists()
+    assert len(sigma_shift_calls) == 1 and sigma_shift_calls[0][1:] == (1.0, 1.0)
+    assert scheduler_models[-1][1] is True
+    assert guider_models[-1][1] is True
+    assert scheduler_models[-1][0] == guider_models[-1][0]
+    assert stage2_dm_dead_checks == [True, True, True]

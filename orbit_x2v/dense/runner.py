@@ -1041,35 +1041,40 @@ class MiniMaxH3Runner:
             length=1,
             chunked_mlp=(eff_chunk_size > 0),
         )
+        sampling_mp = model_patcher
+        if is_ph3:
+            from comfy_extras.nodes_minimax_h3 import MiniMaxH3SigmaShift
+
+            sampling_mp = self._track_owned(MiniMaxH3SigmaShift.execute(model_patcher, 1.0, 1.0)[0])
         streamer = None
         sage_handle = None
         cache_handle = None
-        orig_load, orig_size = model_patcher.load, model_patcher.model_size
+        orig_load, orig_size = sampling_mp.load, sampling_mp.model_size
         try:
             if policy.offload and resolved_keep < n_blocks:
                 streamer = FixedSlotBlockStreamer(dm, keep_gpu_blocks=resolved_keep, device=self.device)
-                model_patcher.load = lambda *a, **kw: None
-                model_patcher.model_size = lambda: 0
+                sampling_mp.load = lambda *a, **kw: None
+                sampling_mp.model_size = lambda: 0
             if sage_fp8_attention:
-                sage_handle = install_dense_sage_fp8(model_patcher)
+                sage_handle = install_dense_sage_fp8(sampling_mp)
             if float(step_cache_thresh) > 0.0:
-                cache_handle = install_dense_step_cache(model_patcher, thresh=float(step_cache_thresh), total_steps=int(steps))
-            sigmas = BasicScheduler.execute(model_patcher, scheduler_name, int(steps), 1.0)[0]
+                cache_handle = install_dense_step_cache(sampling_mp, thresh=float(step_cache_thresh), total_steps=int(steps))
+            sigmas = BasicScheduler.execute(sampling_mp, scheduler_name, int(steps), 1.0)[0]
             sampler = KSamplerSelect.execute(sampler_name)[0]
             noise = RandomNoise.execute(int(seed))[0]
-            guider = BasicGuider.execute(model_patcher, positive)[0]
+            guider = BasicGuider.execute(sampling_mp, positive)[0]
             out_latent, _ = SamplerCustomAdvanced.execute(noise, guider, sampler, sigmas, latent)
         finally:
             if cache_handle is not None:
                 cache_handle.uninstall()
             if sage_handle is not None:
                 sage_handle.uninstall()
-            model_patcher.load = orig_load
-            model_patcher.model_size = orig_size
+            sampling_mp.load = orig_load
+            sampling_mp.model_size = orig_size
             if streamer is not None:
                 streamer.close()
         if not self.resident:
-            del guider, noise, sampler, sigmas, positive, latent, blocks, blocks_raw, orig_load, orig_size, streamer, sage_handle, cache_handle, dm, model_patcher
+            del guider, noise, sampler, sigmas, positive, latent, blocks, blocks_raw, orig_load, orig_size, streamer, sage_handle, cache_handle, dm, sampling_mp, model_patcher
             self._clear_vram(
                 discard_models=True,
                 drop_cache_paths=[unet_p],

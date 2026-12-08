@@ -58,21 +58,47 @@ def _resolve_model_root(model_ref: str) -> Path:
         ) from exc
 
 
-def _preset_entry_point(cfg: dict[str, Any], preset_stem: str) -> str:
+def _resolve_preset_route(cfg: dict[str, Any], preset_stem: str) -> str:
+    """Resolve canonical CLI/API route with explicit `route` taking strict precedence over name heuristics."""
     route = str(cfg.get("route", "")).strip().lower()
-    if route and route not in ("dense", "moe", "magi2", "rpc_hub"):
-        return f"unknown ({route})"
+    if route:
+        return route
     name = str(cfg.get("name", preset_stem)).strip().lower()
     model_str = str(cfg.get("model", "")).strip().lower()
     if cfg.get("adapter") == "wan22" or name.startswith("wan22_") or preset_stem.startswith("wan22_"):
+        return "wan22"
+    if (
+        name.startswith("magi2_")
+        or preset_stem.startswith("magi2_")
+        or "magi-2" in model_str
+        or cfg.get("paradigm") in ("single", "dual_pp")
+    ):
+        return "magi2"
+    if (
+        name.startswith(("dense_", "minimini_", "uma_128g_h3", "uma_spark_h3"))
+        or "unet_path" in cfg
+        or bool(cfg.get("is_ph3"))
+        or str(cfg.get("task", "")).strip().lower() in ("fl2va", "ref2va", "image")
+    ):
+        return "dense"
+    if name.startswith(("lingbot_", "uma_128g_moe", "uma_spark_moe")) or "model_root" in cfg:
+        return "moe"
+    return ""
+
+
+def _preset_entry_point(cfg: dict[str, Any], preset_stem: str) -> str:
+    route = _resolve_preset_route(cfg, preset_stem)
+    if route == "wan22":
         return "orbit_x2v.adapters.Wan22DualExpertAdapter"
     if route == "rpc_hub":
         return "orbit_x2v.parallel.disaggregated_rpc.StageRPCServer"
-    if route == "magi2" or name.startswith("magi2_") or preset_stem.startswith("magi2_") or "magi-2" in model_str:
+    if route == "magi2":
         return "orbit-x2v magi2-plan / orbit_x2v.adapters.Magi2MoEAdapter"
-    if route == "dense" or name.startswith(("dense_", "minimini_", "uma_128g_h3", "uma_spark_h3")):
+    if route == "dense":
         return "orbit-x2v dense"
-    return "orbit-x2v run"
+    if route in ("moe", ""):
+        return "orbit-x2v run"
+    return f"unknown ({route})"
 
 
 def _cmd_info(_args: argparse.Namespace) -> None:
@@ -479,19 +505,19 @@ def _cmd_dense(args: argparse.Namespace) -> None:
     from .dense.runner import DEFAULT_COMFYUI_ROOT, DEFAULT_MODELS_DIR, MiniMaxH3Runner
 
     cfg = _load_preset(args.preset)
-    route = str(cfg.get("route", "")).strip().lower()
     preset_stem = Path(args.preset).stem.lower() if args.preset else ""
-    preset_name = str(cfg.get("name", preset_stem)).strip().lower()
-    if cfg.get("adapter") == "wan22" or preset_name.startswith("wan22_"):
-        raise ValueError("Wan2.2 presets use `orbit_x2v.adapters.Wan22DualExpertAdapter`, not `orbit-x2v dense`.")
-    if route == "rpc_hub":
-        raise ValueError("Disaggregated RPC hub presets use `orbit_x2v.parallel.disaggregated_rpc.StageRPCServer`, not `orbit-x2v dense`.")
-    if route == "magi2" or preset_name.startswith("magi2_") or "magi-2" in str(cfg.get("model", "")).lower():
-        raise ValueError("MAGI-2 presets use `orbit-x2v magi2-plan` or `orbit_x2v.adapters.Magi2MoEAdapter`, not `orbit-x2v dense`.")
-    if route == "moe" or preset_name.startswith(("lingbot_", "uma_128g_moe", "uma_spark_moe")):
-        raise ValueError("MoE presets must be launched with `orbit-x2v run --preset ...`, not `orbit-x2v dense`.")
-    if route and route != "dense":
-        raise ValueError(f"Unsupported preset route {route!r} for `orbit-x2v dense`.")
+    if args.preset:
+        resolved_route = _resolve_preset_route(cfg, preset_stem)
+        if resolved_route == "wan22":
+            raise ValueError("Wan2.2 presets use `orbit_x2v.adapters.Wan22DualExpertAdapter`, not `orbit-x2v dense`.")
+        if resolved_route == "rpc_hub":
+            raise ValueError("Disaggregated RPC hub presets use `orbit_x2v.parallel.disaggregated_rpc.StageRPCServer`, not `orbit-x2v dense`.")
+        if resolved_route == "magi2":
+            raise ValueError("MAGI-2 presets use `orbit-x2v magi2-plan` or `orbit_x2v.adapters.Magi2MoEAdapter`, not `orbit-x2v dense`.")
+        if resolved_route == "moe":
+            raise ValueError("MoE presets must be launched with `orbit-x2v run --preset ...`, not `orbit-x2v dense`.")
+        if resolved_route and resolved_route != "dense":
+            raise ValueError(f"Unsupported preset route {resolved_route!r} for `orbit-x2v dense`.")
     prompt_val = args.prompt
     if args.prompt_file:
         raw = json.loads(Path(args.prompt_file).read_text(encoding="utf-8"))
@@ -573,6 +599,8 @@ def _cmd_dense(args: argparse.Namespace) -> None:
     }
     raw_regen = getattr(args, "regen_profile", None)
     _IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
+    eff_image_vae_path = getattr(args, "video_vae_path", None) or cfg.get("image_vae_path") or cfg.get("video_vae_path")
+    eff_image_vae_name = resolved_video_vae_name if args.video_vae else cfg.get("image_vae_name")
     if eff_task == "image":
         if ref_audios:
             raise ValueError("Image mode (--task image / --is-ph3) does not accept --ref-audio.")
@@ -581,6 +609,10 @@ def _cmd_dense(args: argparse.Namespace) -> None:
         if Path(args.output).suffix.lower() not in _IMAGE_SUFFIXES:
             raise ValueError(
                 f"Image mode writes an image file, got unsupported suffix {Path(args.output).suffix!r} for --output {args.output!r}; pass one of {sorted(_IMAGE_SUFFIXES)} (e.g. output.png)."
+            )
+        if is_ph3_flag and not eff_image_vae_path and not eff_image_vae_name:
+            raise ValueError(
+                "P-H3 image mode (--is-ph3) requires a P-H3 image VAE via --video-vae-path or --video-vae (cannot default to minimax_h3_image_vae_fp16.safetensors)."
             )
     if eff_task == "image" or (raw_regen is not None and str(raw_regen).strip().lower() == "none"):
         regen_profile = None
@@ -620,8 +652,8 @@ def _cmd_dense(args: argparse.Namespace) -> None:
                 seed=int(args.seed if args.seed is not None else cfg.get("seed", 9202)),
                 clip_name=str(args.clip_name or cfg.get("clip_name", "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors")),
                 clip_path=getattr(args, "clip_path", None) or cfg.get("clip_path"),
-                image_vae_name=resolved_video_vae_name if args.video_vae else str(cfg.get("image_vae_name", "minimax_h3_image_vae_fp16.safetensors")),
-                image_vae_path=getattr(args, "video_vae_path", None) or cfg.get("image_vae_path") or cfg.get("video_vae_path"),
+                image_vae_name=str(eff_image_vae_name or ("" if is_ph3_flag else "minimax_h3_image_vae_fp16.safetensors")),
+                image_vae_path=eff_image_vae_path,
                 is_ph3=is_ph3_flag,
                 pruned_loader=bool(not args.no_pruned_loader and cfg.get("pruned_loader", True)),
                 keep_gpu_blocks=keep_gpu_blocks,
@@ -683,31 +715,26 @@ def _cmd_dense(args: argparse.Namespace) -> None:
 
 def _cmd_run(args: argparse.Namespace) -> None:
     cfg = _load_preset(args.preset)
-    route = str(cfg.get("route", "")).strip().lower()
     preset_stem = Path(args.preset).stem.lower() if args.preset else ""
-    preset_name = str(cfg.get("name", preset_stem)).strip().lower()
-    if cfg.get("adapter") == "wan22" or preset_name.startswith("wan22_"):
-        raise NotImplementedError(
-            "Wan2.2-A14B dual-expert handoff is currently exposed via the Python API "
-            "(orbit_x2v.adapters.Wan22DualExpertAdapter) and is not yet wired to `orbit-x2v run`."
-        )
-    if route == "rpc_hub":
-        raise ValueError(
-            "Disaggregated RPC hub presets must be launched with `orbit_x2v.parallel.disaggregated_rpc.StageRPCServer`, not `orbit-x2v run`."
-        )
-    if route == "dense" or preset_name.startswith(("dense_", "minimini_", "uma_128g_h3", "uma_spark_h3")):
-        raise ValueError("Dense MiniMax-H3 presets must be launched with `orbit-x2v dense --preset ...`.")
-    if (
-        route == "magi2"
-        or preset_name.startswith("magi2_")
-        or "magi-2" in str(cfg.get("model", "")).lower()
-        or cfg.get("paradigm") in ("single", "dual_pp")
-    ):
-        raise ValueError(
-            "MAGI-2-114B presets use `orbit-x2v magi2-plan --paradigm single|dual_pp` or the Python `orbit_x2v.adapters.Magi2MoEAdapter` API, not `orbit-x2v run`."
-        )
-    if route and route != "moe":
-        raise ValueError(f"Unsupported preset route {route!r} for `orbit-x2v run`.")
+    if args.preset:
+        resolved_route = _resolve_preset_route(cfg, preset_stem)
+        if resolved_route == "wan22":
+            raise NotImplementedError(
+                "Wan2.2-A14B dual-expert handoff is currently exposed via the Python API "
+                "(orbit_x2v.adapters.Wan22DualExpertAdapter) and is not yet wired to `orbit-x2v run`."
+            )
+        if resolved_route == "rpc_hub":
+            raise ValueError(
+                "Disaggregated RPC hub presets must be launched with `orbit_x2v.parallel.disaggregated_rpc.StageRPCServer`, not `orbit-x2v run`."
+            )
+        if resolved_route == "dense":
+            raise ValueError("Dense MiniMax-H3 presets must be launched with `orbit-x2v dense --preset ...`.")
+        if resolved_route == "magi2":
+            raise ValueError(
+                "MAGI-2-114B presets use `orbit-x2v magi2-plan --paradigm single|dual_pp` or the Python `orbit_x2v.adapters.Magi2MoEAdapter` API, not `orbit-x2v run`."
+            )
+        if resolved_route and resolved_route != "moe":
+            raise ValueError(f"Unsupported preset route {resolved_route!r} for `orbit-x2v run`.")
 
     import gc
 
