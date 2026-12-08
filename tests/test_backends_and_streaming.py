@@ -1272,15 +1272,35 @@ def test_step_cache_standalone_hooks_bounded_lru_and_prefetch_pruning(monkeypatc
         assert pinned_modules == [dm.blocks[0]]
         assert len(cleaned_modules) == 1 and cleaned_modules[0][0] is dm.blocks[0]
 
-        # P1 #2: Standalone patch_hooks/apply_hooks without streamer invalidates cache immediately
-        mp.apply_hooks(5.0)
+        # P1 #2: Standalone patch_hooks/apply_hooks AND pre-existing sibling changing cached weight of same hook identity (force_apply=True)
+        sibling = _StandaloneHookMP(dm)
+        sibling.patch_hooks(5.0)
         y2 = dm._run_blocks(x.clone(), None, None, layout, {})
         assert torch.allclose(y2, torch.full((2, 2), 10.0))
         assert cache.stats.steps_cached == 1
 
-        mp.apply_hooks(None)
+        # Same sibling & same hook_backup len (1), force-applied to 8.0 -> tail tensor version catches it -> 16.0!
+        sibling.apply_hooks(8.0, force_apply=True)
+        y2b = dm._run_blocks(x.clone(), None, None, layout, {})
+        assert torch.allclose(y2b, torch.full((2, 2), 16.0))
+
+        sibling.apply_hooks(None)
         y3 = dm._run_blocks(x.clone(), None, None, layout, {})
         assert torch.allclose(y3, torch.full((2, 2), 6.0))
+
+        # P2 #1: Null prefetch_queue on cache hit still calls prefetch_queue_pop(None, ..., malloc_scope="block")
+        null_pops: list[tuple[Any, Any]] = []
+        monkeypatch.setattr(comfy_prefetch, "make_prefetch_queue", lambda *_a, **_kw: None)
+        monkeypatch.setattr(
+            comfy_prefetch,
+            "prefetch_queue_pop",
+            lambda q, _dev, mod, *_a, **_kw: null_pops.append((q, mod)),
+        )
+        # Warm 1 step under new sig, then hit
+        dm._run_blocks(x.clone(), None, None, layout, {"uuids": "null-q"})
+        null_pops.clear()
+        dm._run_blocks(x.clone(), None, None, layout, {"uuids": "null-q"})
+        assert null_pops == [(None, dm.blocks[0]), (None, None)]
 
         # P2 #3: 10 interrupted trajectories with distinct UUIDs stay bounded (<= _max_branch_states=4)
         for idx in range(10):
@@ -1295,6 +1315,44 @@ def test_step_cache_standalone_hooks_bounded_lru_and_prefetch_pruning(monkeypatc
         assert len(cache._tls.states) == 1
     finally:
         cache.uninstall()
+
+
+def test_lingbot_adapter_closed_state_guard() -> None:
+    """Round-14 P1 #5 regression: closed LingBotMoEAdapter invalidates _gpu_tiers_ready and rejects prepare_gpu_tiers()."""
+    import types
+    from orbit_x2v.adapters.lingbot import LingBotMoEAdapter
+    from orbit_x2v.hardware import HardwareProfile
+
+    class _DummyStore:
+        device = torch.device("cpu")
+
+        def __init__(self) -> None:
+            self.closed = False
+
+        def release_full_host_copies(self) -> None:
+            pass
+
+        def close(self) -> None:
+            self.closed = True
+
+    adapter = LingBotMoEAdapter.__new__(LingBotMoEAdapter)
+    adapter.transformer = torch.nn.Linear(2, 2)
+    adapter.store = _DummyStore()
+    adapter.plan = types.SimpleNamespace(gpu_cache_slots=0, ring_layers=0, dequant_chunk_experts=1)
+    adapter.hw = HardwareProfile(gpu_name="CPU", gpu_index=0, gpu_total_mb=1024.0, host_total_mb=4096.0, host_available_mb=2048.0)
+    adapter.device = torch.device("cpu")
+    adapter.engine = None
+    adapter._gpu_tiers_ready = True
+    adapter._closed = False
+    adapter.close()
+    assert adapter._closed is True
+    assert adapter._gpu_tiers_ready is False
+    assert adapter.store.closed is True
+    try:
+        adapter.prepare_gpu_tiers()
+        raise AssertionError("expected RuntimeError on closed adapter")
+    except RuntimeError as exc:
+        assert "closed" in str(exc).lower()
 
 
 if __name__ == "__main__":

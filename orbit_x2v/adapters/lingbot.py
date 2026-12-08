@@ -92,6 +92,7 @@ class LingBotMoEAdapter:
         self._skipped_final_hidden: Optional[torch.Tensor] = None
         self._gpu_tiers_ready = False
         self._installed = False
+        self._closed = False
         self._install_hooks()
         if not defer_gpu_alloc:
             self.prepare_gpu_tiers()
@@ -698,6 +699,8 @@ class LingBotMoEAdapter:
 
     def prepare_gpu_tiers(self) -> None:
         """Populate GPU Tier-1 Cache + Tier-2 PinnedArena + Streaming Ring (after Stage-1 encode)."""
+        if getattr(self, "_closed", False):
+            raise RuntimeError("LingBotMoEAdapter is closed; reload from checkpoint before running inference.")
         if self._gpu_tiers_ready:
             return
         if getattr(self, "_deferred_streaming_store", False):
@@ -1208,6 +1211,9 @@ class LingBotMoEAdapter:
             _release_cuda_cache()
 
     def close(self) -> None:
+        self._closed = True
+        self._gpu_tiers_ready = False
+        self.engine = None
         self.deactivate_gpu(release_backbone=True, release_ring=True)
         self.store.close()
         _release_cuda_cache()
