@@ -789,3 +789,49 @@ def test_round3_rocm_fp8_probe_recommender_and_cli_probe(monkeypatch, tmp_path) 
     assert entries[0]["asset_role"] == "non_dit_auxiliary"
     assert entries[0]["best_plan"] is None
 
+
+def test_round4_mi350_rocm_vendor_gate_and_lingbot_defer_gpu(monkeypatch) -> None:
+    import inspect
+    import types
+    import torch
+    from orbit_x2v.adapters.lingbot import LingBotMoEAdapter
+    from orbit_x2v.plugins.hardware_probe import RocmProbePlugin
+
+    # 1. MI350 (9,5) reports OCP float8_e4m3fn, and ROCm never gets recommended sage_fp8_attention=True
+    mi350 = types.SimpleNamespace(
+        name="AMD Instinct MI350X", major=9, minor=5, multi_processor_count=304, total_memory=288 * (1024**3), integrated=False
+    )
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _idx: mi350)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _idx: (mi350.total_memory, mi350.total_memory))
+    snap = RocmProbePlugin().probe(measure_bandwidth=False)
+    assert snap.devices[0].fp8_supported is True and snap.devices[0].fp8_dtype == "float8_e4m3fn"
+
+    recs_rocm = recommend_execution_plan(snap, get_builtin_workload_spec("minimax_h3_svdq_576p"))
+    assert recs_rocm and all(r.recommended_config.get("sage_fp8_attention", False) is False for r in recs_rocm)
+
+    # 2. LingBotMoEAdapter._from_pretrained_streaming accepts defer_gpu_alloc & prepare_gpu_tiers promotes deferred store
+    sig_params = inspect.signature(LingBotMoEAdapter._from_pretrained_streaming).parameters
+    assert "defer_gpu_alloc" in sig_params
+    fake_layer = types.SimpleNamespace(
+        gpu_w={"w1": torch.zeros((1, 4), dtype=torch.uint8)},
+        gpu_s={"w1": torch.ones((1, 1), dtype=torch.float32)},
+        gpu_zp={"w1": torch.zeros((1, 1), dtype=torch.float32)},
+        gpu_pos_dev=torch.zeros((2,), dtype=torch.int32),
+        cold_pos_dev=torch.zeros((2,), dtype=torch.int32),
+    )
+    fake_adapter = object.__new__(LingBotMoEAdapter)
+    fake_adapter._gpu_tiers_ready = False
+    fake_adapter._deferred_streaming_store = True
+    fake_adapter.kernel_mode = "fused_w4a16"
+    fake_adapter.plan = types.SimpleNamespace(ring_layers=1, dequant_chunk_experts=16)
+    fake_adapter.store = types.SimpleNamespace(device=torch.device("cpu"), layers=[fake_layer], tier1_allocated_bytes=0)
+    monkeypatch.setattr(
+        "orbit_x2v.adapters.lingbot.LayerStreamingEngine",
+        lambda store, **_kw: types.SimpleNamespace(store=store),
+    )
+    fake_adapter.prepare_gpu_tiers()
+    assert fake_adapter._gpu_tiers_ready is True
+    assert fake_adapter._deferred_streaming_store is False
+    assert fake_adapter.store.tier1_allocated_bytes > 0

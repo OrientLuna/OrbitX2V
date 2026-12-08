@@ -137,6 +137,7 @@ class LingBotMoEAdapter:
                 expected_num_tokens=expected_num_tokens,
                 priority_scores=priority_scores,
                 measure_pcie=measure_pcie,
+                defer_gpu_alloc=defer_gpu_alloc,
                 step_cache_thresh=step_cache_thresh,
                 step_cache_warmup=step_cache_warmup,
                 step_cache_tail=step_cache_tail,
@@ -193,6 +194,7 @@ class LingBotMoEAdapter:
         expected_num_tokens: int = 12000,
         priority_scores: Optional[torch.Tensor] = None,
         measure_pcie: bool = False,
+        defer_gpu_alloc: bool = False,
         step_cache_thresh: float = 0.0,
         step_cache_warmup: int = 4,
         step_cache_tail: int = 3,
@@ -360,6 +362,7 @@ class LingBotMoEAdapter:
         pinned_pool = ExactPinnedPool()
         total_gpu_bytes = 0
         total_pinned_bytes = 0
+        res_target_dev = torch.device("cpu") if defer_gpu_alloc else dev
         try:
             for li, _moe in moe_blocks:
                 entry = expert_manifest["entries"][li]
@@ -422,17 +425,18 @@ class LingBotMoEAdapter:
                     )
 
                     if res_ids.numel() > 0:
-                        gw = w_v[res_ids].to(dev, non_blocking=False).contiguous()
-                        gs = s_v[res_ids].to(dev, non_blocking=False).contiguous()
-                        gzp = zp_v[res_ids].to(dev, non_blocking=False).contiguous()
+                        gw = w_v[res_ids].to(res_target_dev, non_blocking=False).contiguous()
+                        gs = s_v[res_ids].to(res_target_dev, non_blocking=False).contiguous()
+                        gzp = zp_v[res_ids].to(res_target_dev, non_blocking=False).contiguous()
                         payload.gpu_w[name] = gw
                         payload.gpu_s[name] = gs
                         payload.gpu_zp[name] = gzp
-                        total_gpu_bytes += gw.nbytes + gs.nbytes + gzp.nbytes
+                        if not defer_gpu_alloc:
+                            total_gpu_bytes += gw.nbytes + gs.nbytes + gzp.nbytes
                     else:
-                        payload.gpu_w[name] = torch.empty((0, specs[name].packed_bytes_per_expert), dtype=torch.uint8, device=dev)
-                        payload.gpu_s[name] = torch.empty((0, *specs[name].scale_shape_per_expert), dtype=scale_dtype, device=dev)
-                        payload.gpu_zp[name] = torch.empty((0, *specs[name].zp_shape_per_expert), dtype=scale_dtype, device=dev)
+                        payload.gpu_w[name] = torch.empty((0, specs[name].packed_bytes_per_expert), dtype=torch.uint8, device=res_target_dev)
+                        payload.gpu_s[name] = torch.empty((0, *specs[name].scale_shape_per_expert), dtype=scale_dtype, device=res_target_dev)
+                        payload.gpu_zp[name] = torch.empty((0, *specs[name].zp_shape_per_expert), dtype=scale_dtype, device=res_target_dev)
 
                     if cold_ids.numel() > 0:
                         cold_chunks.append((name, w_v[cold_ids].contiguous(), s_v[cold_ids].contiguous(), zp_v[cold_ids].contiguous()))
@@ -466,12 +470,13 @@ class LingBotMoEAdapter:
 
                     eff_pin = (not is_uma_host) and (HostMemoryManager.effective_host_available_bytes() >= offset * 2 + 2 * (1024**3))
                     if plan.use_exact_page_pinning:
+                        reg_before = pinned_pool.registered_bytes()
                         flat_host = pinned_pool.alloc(offset, pin=eff_pin)
-                        did_pin = bool(eff_pin and flat_host.numel() > 0)
+                        did_pin = bool(pinned_pool.registered_bytes() > reg_before)
                     else:
                         use_torch_pin = bool(eff_pin and torch.cuda.is_available() and dev.type == "cuda")
                         flat_host = torch.empty((offset,), dtype=torch.uint8, pin_memory=use_torch_pin)
-                        did_pin = use_torch_pin
+                        did_pin = bool(use_torch_pin and flat_host.is_pinned())
                     for name, cw, cs, czp in cold_chunks:
                         wo, wl, ws, wd, so, sl, ss, sd, zo, zl, zs, zd = layout[name]
                         flat_host[wo : wo + wl].copy_(cw.reshape(-1).view(torch.uint8))
@@ -491,8 +496,8 @@ class LingBotMoEAdapter:
                     payload.cold_flat_layout = {}
 
                 del cold_chunks
-                payload.gpu_pos_dev = payload.gpu_pos.to(dev)
-                payload.cold_pos_dev = payload.cold_pos.to(dev)
+                payload.gpu_pos_dev = payload.gpu_pos.to(res_target_dev)
+                payload.cold_pos_dev = payload.cold_pos.to(res_target_dev)
                 payload.is_resident_list = [bool(x) for x in resident_mask[li].tolist()]
                 layers.append(payload)
 
@@ -512,7 +517,7 @@ class LingBotMoEAdapter:
         finally:
             open_shards.clear()
 
-        if torch.cuda.is_available() and dev.type == "cuda":
+        if not defer_gpu_alloc and torch.cuda.is_available() and dev.type == "cuda":
             torch.cuda.synchronize(dev)
         store = TieredExpertStore(
             layers,
@@ -544,14 +549,20 @@ class LingBotMoEAdapter:
             precision_mode=precision_mode,
             device=dev,
         )
-        adapter.engine = LayerStreamingEngine(
-            store,
-            ring_layers=plan.ring_layers,
-            dequant_chunk_experts=plan.dequant_chunk_experts,
-            kernel_mode=kernel_mode,
-        )
-        adapter._gpu_tiers_ready = True
-        _release_cuda_cache()
+        if defer_gpu_alloc:
+            adapter.engine = None
+            adapter._gpu_tiers_ready = False
+            adapter._deferred_streaming_store = True
+        else:
+            adapter.engine = LayerStreamingEngine(
+                store,
+                ring_layers=plan.ring_layers,
+                dequant_chunk_experts=plan.dequant_chunk_experts,
+                kernel_mode=kernel_mode,
+            )
+            adapter._gpu_tiers_ready = True
+            adapter._deferred_streaming_store = False
+            _release_cuda_cache()
         return adapter
 
     @classmethod
@@ -686,6 +697,32 @@ class LingBotMoEAdapter:
     def prepare_gpu_tiers(self) -> None:
         """Populate GPU Tier-1 Cache + Tier-2 PinnedArena + Streaming Ring (after Stage-1 encode)."""
         if self._gpu_tiers_ready:
+            return
+        if getattr(self, "_deferred_streaming_store", False):
+            total_gpu_bytes = 0
+            dev = self.store.device
+            for layer in self.store.layers:
+                for name in list(layer.gpu_w.keys()):
+                    layer.gpu_w[name] = layer.gpu_w[name].to(dev, non_blocking=False).contiguous()
+                    layer.gpu_s[name] = layer.gpu_s[name].to(dev, non_blocking=False).contiguous()
+                    layer.gpu_zp[name] = layer.gpu_zp[name].to(dev, non_blocking=False).contiguous()
+                    total_gpu_bytes += (
+                        layer.gpu_w[name].nbytes + layer.gpu_s[name].nbytes + layer.gpu_zp[name].nbytes
+                    )
+                if layer.gpu_pos_dev is not None:
+                    layer.gpu_pos_dev = layer.gpu_pos_dev.to(dev)
+                if layer.cold_pos_dev is not None:
+                    layer.cold_pos_dev = layer.cold_pos_dev.to(dev)
+            self.store.tier1_allocated_bytes = total_gpu_bytes
+            self.engine = LayerStreamingEngine(
+                self.store,
+                ring_layers=self.plan.ring_layers,
+                dequant_chunk_experts=self.plan.dequant_chunk_experts,
+                kernel_mode=self.kernel_mode,
+            )
+            self._gpu_tiers_ready = True
+            self._deferred_streaming_store = False
+            _release_cuda_cache()
             return
         effective_priority = (
             self._priority_scores

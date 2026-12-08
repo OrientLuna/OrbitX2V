@@ -480,7 +480,8 @@ class FixedSlotBlockStreamer:
         src = self.host_packed[blk_idx]
         dst = self.slot_arenas[slot][:nb]
         if self.has_streams:
-            assert self.copy_stream is not None
+            if self.copy_stream is None:
+                raise RuntimeError("copy_stream is not initialized")
             self.copy_stream.wait_event(self.ev_compute_done[slot])
             with self.runtime.stream_context(self.copy_stream):
                 dst.copy_(src, non_blocking=True)

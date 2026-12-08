@@ -708,6 +708,131 @@ def test_round3_runtime_sdpa_scalar_and_stepcache_streamer_stack(monkeypatch, tm
     assert pool_cpu._visible_env_var == ""
 
 
+def test_round4_fusion_kernels_bidirectional_uninstall_and_rpc_limits(monkeypatch) -> None:
+    import ast
+    import inspect
+    import struct
+    import types
+    import urllib.error
+    import urllib.request
+    import pytest as _pytest
+
+    import orbit_x2v.fusion_kernels as fk
+    from orbit_x2v.dense.step_cache import DenseStepCache
+    from orbit_x2v.dense.streaming import FixedSlotBlockStreamer
+    from orbit_x2v.parallel.disaggregated_rpc import StageRPCClient, StageRPCServer, unpack_tensor_bundle
+
+    # 1. fusion_kernels triton_rmsnorm_rope_inplace & triton_residual_gate_rmsnorm_ without NameError
+    launch_records: list[tuple] = []
+
+    class _DummyKernel:
+        def __init__(self, tag: str) -> None:
+            self.tag = tag
+
+        def __getitem__(self, grid):
+            def _call(*args, **kwargs):
+                launch_records.append((self.tag, grid, args, kwargs))
+
+            return _call
+
+    monkeypatch.setattr(fk, "_require_triton", lambda: None)
+    monkeypatch.setattr(fk, "_rmsnorm_rope_inplace_kernel", _DummyKernel("rope"))
+    monkeypatch.setattr(fk, "_residual_gate_rmsnorm_kernel", _DummyKernel("resgate"))
+
+    x_nc = torch.randn(1, 2, 2, 8).transpose(1, 2)
+    with _pytest.raises(ValueError, match="contiguous"):
+        fk.triton_rmsnorm_rope_inplace(x_nc, torch.ones(8), torch.zeros(1, 2, 4, 2))
+    with _pytest.raises(ValueError, match="contiguous"):
+        fk.triton_residual_gate_rmsnorm_(x_nc, torch.ones(1, 2, 2, 8), torch.ones(8), torch.ones(1))
+
+    x_ok = torch.randn(1, 2, 2, 8).contiguous()
+    out_rope = fk.triton_rmsnorm_rope_inplace(x_ok, torch.ones(8), torch.zeros(1, 2, 4, 2))
+    assert out_rope is x_ok
+    assert any(rec[0] == "rope" and rec[1] == (2, 2) and rec[3]["HALF_D"] == 4 for rec in launch_records)
+    x_empty = torch.empty((1, 0, 2, 8), dtype=torch.float32).contiguous()
+    assert fk.triton_rmsnorm_rope_inplace(x_empty, torch.ones(8), torch.empty((1, 0, 4, 2))) is x_empty
+
+    # Check fusion_kernels.py syntax & compile cleanliness across all functions
+    fk_src = Path(fk.__file__).read_text(encoding="utf-8")
+    compile(fk_src, fk.__file__, "exec")
+    tree = ast.parse(fk_src)
+    assert any(isinstance(n, ast.FunctionDef) and n.name == "triton_rmsnorm_rope_inplace" for n in tree.body)
+
+    # 2. Bidirectional teardown: StepCache installed -> Streamer attached -> StepCache uninstall FIRST -> Streamer close SECOND
+    fake_comfy = types.ModuleType("comfy")
+    fake_ldm = types.ModuleType("comfy.ldm")
+    fake_mm_pkg = types.ModuleType("comfy.ldm.minimax")
+    fake_mm = types.ModuleType("comfy.ldm.minimax.model")
+    fake_mm.rope_rotation_table = lambda rf, dt: rf
+    fake_comfy.ldm = fake_ldm
+    fake_ldm.minimax = fake_mm_pkg
+    fake_mm_pkg.model = fake_mm
+    monkeypatch.setitem(sys.modules, "comfy", fake_comfy)
+    monkeypatch.setitem(sys.modules, "comfy.ldm", fake_ldm)
+    monkeypatch.setitem(sys.modules, "comfy.ldm.minimax", fake_mm_pkg)
+    monkeypatch.setitem(sys.modules, "comfy.ldm.minimax.model", fake_mm)
+
+    class _BidirDM(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.blocks = torch.nn.ModuleList([torch.nn.Linear(4, 4)])
+
+        def rope_freqs(self, pos_ids, device):
+            return pos_ids
+
+        def _run_blocks(self, h, t_emb, mod_segments, layout, transformer_options):
+            return h
+
+    bdm = _BidirDM()
+    orig_bound = bdm._run_blocks
+    sc2 = DenseStepCache(bdm, thresh=0.5, total_steps=4).install()
+    st2 = FixedSlotBlockStreamer(bdm, keep_gpu_blocks=0, device="cpu", pin_host=False, pack_workers=1)
+    sc2.uninstall()
+    assert bdm._run_blocks == st2._run_blocks_streamed
+    assert not hasattr(bdm, "_orbit_step_cache_orig_run_blocks")
+    st2.close()
+    assert bdm._run_blocks == orig_bound
+
+    # 3. RPC small max_payload_bytes, non-dict JSON header -> 400, handler ValueError -> 500, semaphore wraps rfile.read
+    non_dict = b"[]"
+    bad_blob = struct.pack("<Q", len(non_dict)) + non_dict
+    with _pytest.raises(ValueError, match="expected JSON object"):
+        unpack_tensor_bundle(bad_blob)
+
+    srv_src = inspect.getsource(StageRPCServer.__init__)
+    assert srv_src.index("with parent._inflight_sem:") < srv_src.index("self.rfile.read(content_len)")
+
+    def _raise_val(_t, _m):
+        raise ValueError("handler_validation_error")
+
+    with StageRPCServer({"fail_val": _raise_val}, host="127.0.0.1", port=0, max_payload_bytes=32, max_inflight=2) as srv:
+        assert srv.max_payload_bytes == 32
+        cli = StageRPCClient(srv.base_url, bypass_proxy=True)
+        # Header non-dict -> 400
+        req400 = urllib.request.Request(
+            f"{srv.base_url}/stage/fail_val",
+            data=bad_blob,
+            headers={"Content-Type": "application/octet-stream", "Content-Length": str(len(bad_blob))},
+            method="POST",
+        )
+        with _pytest.raises(urllib.error.HTTPError) as e400:
+            cli._opener.open(req400, timeout=5.0)
+        assert e400.value.code == 400
+
+        # Valid empty safetensors bundle -> handler ValueError -> 500
+        empty_hdr = b"{}"
+        ok_blob = struct.pack("<Q", len(empty_hdr)) + empty_hdr
+        req500 = urllib.request.Request(
+            f"{srv.base_url}/stage/fail_val",
+            data=ok_blob,
+            headers={"Content-Type": "application/octet-stream", "Content-Length": str(len(ok_blob))},
+            method="POST",
+        )
+        with _pytest.raises(urllib.error.HTTPError) as e500:
+            cli._opener.open(req500, timeout=5.0)
+        assert e500.value.code == 500
+
+
 if __name__ == "__main__":
     test_sequence_chunked_mlp_exact_cpu()
     test_mmap_host_pinned_region_cpu_slicing()

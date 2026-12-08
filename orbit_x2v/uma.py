@@ -139,7 +139,7 @@ def resolve_runtime_policy(
     """Resolve ``uma_resident``, ``uma_staged_resident``, or ``discrete_offload`` runtime policy."""
     if override_paradigm is not None:
         key = override_paradigm.strip().lower()
-        if key not in ("discrete_offload", "uma_resident", "uma_staged_resident"):
+        if key not in ("discrete_offload", "uma_resident", "uma_staged_resident", "uma_staged_moe"):
             raise ValueError(f"Unknown runtime paradigm: {override_paradigm!r}")
         if key == "uma_resident":
             return UMARuntimePolicy(
@@ -155,9 +155,9 @@ def resolve_runtime_policy(
                 memory_pool_headroom_gib=float(uma_headroom_gib),
                 reason="Explicit uma_resident override",
             )
-        if key == "uma_staged_resident":
+        if key in ("uma_staged_resident", "uma_staged_moe"):
             return UMARuntimePolicy(
-                paradigm="uma_staged_resident",
+                paradigm=key,
                 is_unified_memory=True,
                 offload=True,
                 keep_gpu_blocks="auto",
@@ -167,7 +167,7 @@ def resolve_runtime_policy(
                 sequence_chunked_mlp=True,
                 tiled_vae=True,
                 memory_pool_headroom_gib=float(uma_headroom_gib),
-                reason="Explicit uma_staged_resident override",
+                reason=f"Explicit {key} override",
             )
         return UMARuntimePolicy(
             paradigm="discrete_offload",
@@ -196,7 +196,7 @@ def resolve_runtime_policy(
         except Exception:
             cg_gib = None
         eff_pool_gib = min(pool_gib, cg_gib) if (pool_gib > 0.0 and cg_gib is not None) else (cg_gib if cg_gib is not None else pool_gib)
-        if eff_pool_gib > 0.0 and eff_pool_gib < 64.0:
+        if (cg_gib is not None and eff_pool_gib < 64.0) or (eff_pool_gib > 0.0 and eff_pool_gib < 64.0):
             return UMARuntimePolicy(
                 paradigm="uma_staged_resident",
                 is_unified_memory=True,

@@ -278,6 +278,40 @@ def test_round3_cgroup_clamping_and_constrained_uma_tuning() -> None:
     assert plan.gpu_cache_slots + plan.pinned_ram_slots + plan.disk_cold_slots == plan.total_experts
 
 
+def test_round4_zero_cgroup_staged_moe_and_unified_pool_budget() -> None:
+    from unittest import mock
+
+    # 1. 0 MiB cgroup available on 128G UMA must downgrade to uma_staged_resident, never uma_resident
+    with (
+        mock.patch(
+            "orbit_x2v.uma.detect_unified_memory",
+            return_value=(True, {"is_uma": True, "gpu_total_gib": 121.0, "reason": "GB10"}),
+        ),
+        mock.patch("orbit_x2v.hardware.read_cgroup_available_mb", return_value=0.0),
+    ):
+        pol = resolve_runtime_policy(0)
+        assert pol.paradigm == "uma_staged_resident"
+        assert pol.offload is True
+
+    # 2. explicit uma_staged_moe override resolves cleanly
+    moe_pol = resolve_runtime_policy(0, override_paradigm="uma_staged_moe")
+    assert moe_pol.paradigm == "uma_staged_moe" and moe_pol.offload is True
+
+    # 3. UMA auto_tune_plan shares unified pool between hot and cold slots under cgroup cap
+    cg_mb = 20480.0
+    plan = auto_tune_plan(
+        HardwareProfile("UMA", 0, 128000.0, 128000.0, 100000.0, host_cgroup_available_mb=cg_mb),
+        vram_budget_gb=48.0,
+        backbone_mb=8500.0,
+        expert_size_mb=5.8,
+        num_layers=48,
+        experts_per_layer=128,
+        uma_resident=True,
+    )
+    hot_plus_cold_mb = 8500.0 + (plan.gpu_cache_slots + plan.pinned_ram_slots) * 5.8
+    assert hot_plus_cold_mb <= cg_mb
+
+
 if __name__ == "__main__":
     test_classify_uma_vs_discrete()
     test_live_spark_policy_and_overrides()

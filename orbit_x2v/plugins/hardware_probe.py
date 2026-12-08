@@ -339,9 +339,9 @@ class RocmProbePlugin(AcceleratorProbePlugin):
 
             is_uma = bool(getattr(props, "integrated", getattr(props, "is_integrated", False)))
             perf = round(max(0.25, cu_count / 64.0), 3)
-            # CDNA3/3+ (gfx94x/95x -> e4m3fnuz) and RDNA4+ (gfx12xx -> e4m3fn) have native FP8; RDNA3 (gfx11xx) does not.
+            # CDNA3 (gfx94x -> e4m3fnuz), CDNA3+/MI350 (gfx95x) & RDNA4+ (gfx12xx) use OCP e4m3fn; RDNA3 (gfx11xx) lacks FP8.
             fp8_ok = arch in ((9, 4), (9, 5)) or arch >= (12, 0)
-            fp8_dtype = ("float8_e4m3fn" if arch >= (12, 0) else "float8_e4m3fnuz") if fp8_ok else None
+            fp8_dtype = ("float8_e4m3fnuz" if arch == (9, 4) else "float8_e4m3fn") if fp8_ok else None
             devices.append(
                 AcceleratorDevice(
                     vendor="amd",

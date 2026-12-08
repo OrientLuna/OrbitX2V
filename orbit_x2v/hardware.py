@@ -384,11 +384,20 @@ def auto_tune_plan(
     else:
         is_uma = bool(uma_resident)
 
+    effective_host_avail_mb = hw.host_available_mb
+    if hw.host_cgroup_available_mb is not None:
+        effective_host_avail_mb = min(effective_host_avail_mb, hw.host_cgroup_available_mb)
+
     requested_mb = float(vram_budget_gb) * 1024.0
     effective_budget_mb = min(
         max(0.0, requested_mb - cuda_context_reserve_mb),
         hw.gpu_total_mb * 0.94,
     )
+    if is_uma and hw.host_cgroup_available_mb is not None:
+        effective_budget_mb = min(
+            effective_budget_mb,
+            max(0.0, effective_host_avail_mb - cuda_context_reserve_mb),
+        )
 
     act_ws_mb = estimate_activation_workspace_mb(
         num_tokens=num_tokens,
@@ -416,17 +425,18 @@ def auto_tune_plan(
         )
         gpu_cache_slots = min(total_experts, int(tier1_budget_mb // expert_size_mb))
 
-    effective_host_avail_mb = hw.host_available_mb
-    if hw.host_cgroup_available_mb is not None:
-        effective_host_avail_mb = min(effective_host_avail_mb, hw.host_cgroup_available_mb)
-
     if is_uma and gpu_cache_slots >= total_experts:
         remaining_experts = 0
         pinned_ram_slots = 0
         disk_cold_slots = 0
     else:
         remaining_experts = max(0, total_experts - gpu_cache_slots)
-        usable_host_mb = max(0.0, effective_host_avail_mb - pinned_ram_reserve_mb)
+        if is_uma:
+            # Hot and cold experts share the same unified physical RAM pool.
+            used_uma_mb = backbone_mb + act_ws_mb + ring_staging_mb + (gpu_cache_slots * expert_size_mb)
+            usable_host_mb = max(0.0, effective_host_avail_mb - used_uma_mb - pinned_ram_reserve_mb)
+        else:
+            usable_host_mb = max(0.0, effective_host_avail_mb - pinned_ram_reserve_mb)
         max_pinned_slots = int(usable_host_mb // expert_size_mb)
         pinned_ram_slots = min(remaining_experts, max_pinned_slots)
         disk_cold_slots = max(0, remaining_experts - pinned_ram_slots)

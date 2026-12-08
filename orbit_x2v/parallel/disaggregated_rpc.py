@@ -33,8 +33,15 @@ def unpack_tensor_bundle(blob: bytes) -> tuple[dict[str, torch.Tensor], dict[str
     hdr_len = struct.unpack("<Q", blob[:8])[0]
     if hdr_len == 0 or hdr_len > len(blob) - 8:
         raise ValueError(f"Corrupt safetensors header length ({hdr_len} bytes for {len(blob)}-byte payload)")
-    header = json.loads(blob[8 : 8 + hdr_len].decode("utf-8"))
+    try:
+        header = json.loads(blob[8 : 8 + hdr_len].decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Corrupt safetensors JSON header: {exc}") from exc
+    if not isinstance(header, dict):
+        raise ValueError("Corrupt safetensors header: expected JSON object")
     raw_meta = header.get("__metadata__", {}) or {}
+    if not isinstance(raw_meta, dict):
+        raise ValueError("Corrupt safetensors header: __metadata__ must be an object")
     metadata = {str(k): str(v) for k, v in raw_meta.items()}
     has_tensors = any(k != "__metadata__" for k in header)
     tensors = st_load_bytes(blob) if has_tensors else {}
@@ -57,7 +64,7 @@ class StageRPCServer:
         max_inflight: int = 4,
     ) -> None:
         self.handlers = dict(handlers)
-        self.max_payload_bytes = max(1024, int(max_payload_bytes))
+        self.max_payload_bytes = max(1, int(max_payload_bytes))
         self.max_inflight = max(1, int(max_inflight))
         self._inflight_sem = threading.Semaphore(self.max_inflight)
         parent = self
@@ -112,14 +119,18 @@ class StageRPCServer:
                         },
                     )
                     return
-                req_bytes = self.rfile.read(content_len)
-                if len(req_bytes) != content_len:
-                    self._send_json(400, {"ok": False, "error": "truncated_request_body"})
-                    return
-                try:
-                    with parent._inflight_sem:
+                with parent._inflight_sem:
+                    req_bytes = self.rfile.read(content_len)
+                    if len(req_bytes) != content_len:
+                        self._send_json(400, {"ok": False, "error": "truncated_request_body"})
+                        return
+                    try:
                         t0 = time.perf_counter()
                         tensors, meta = unpack_tensor_bundle(req_bytes)
+                    except ValueError as exc:
+                        self._send_json(400, {"ok": False, "error": str(exc)})
+                        return
+                    try:
                         result = fn(tensors, meta)
                         if isinstance(result, tuple):
                             out_tensors, out_meta = result
@@ -127,12 +138,9 @@ class StageRPCServer:
                             out_tensors, out_meta = result, None
                         resp_bytes = pack_tensor_bundle(out_tensors, out_meta)
                         dt_ms = (time.perf_counter() - t0) * 1000.0
-                except ValueError as exc:
-                    self._send_json(400, {"ok": False, "error": str(exc)})
-                    return
-                except Exception as exc:
-                    self._send_json(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
-                    return
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+                        return
 
                 self.send_response(200)
                 self.send_header("Content-Type", "application/octet-stream")

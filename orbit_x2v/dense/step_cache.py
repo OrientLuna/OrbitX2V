@@ -293,9 +293,10 @@ class DenseStepCache:
 
     def uninstall(self) -> None:
         if self._installed:
+            restore_fn = getattr(self.dm, "_orbit_step_cache_orig_run_blocks", self._orig_run_blocks)
             if hasattr(self.dm, "_orbit_step_cache_orig_run_blocks"):
                 delattr(self.dm, "_orbit_step_cache_orig_run_blocks")
-            self.dm._run_blocks = self._orig_run_blocks
+            self.dm._run_blocks = restore_fn
             self.reset()
             self._installed = False
 

@@ -370,8 +370,9 @@ class TieredExpertStore:
 
                 eff_pin = bool(self.pin_cold_memory and HostMemoryManager.effective_host_available_bytes() >= offset * 2 + 2 * (1024**3))
                 if self.use_exact_page_pinning:
+                    reg_before = self._pinned_pool.registered_bytes()
                     flat_host = self._pinned_pool.alloc(offset, pin=eff_pin)
-                    did_pin = bool(eff_pin and flat_host.numel() > 0)
+                    did_pin = bool(self._pinned_pool.registered_bytes() > reg_before)
                 else:
                     use_torch_pin = bool(eff_pin and torch.cuda.is_available() and self.device.type == "cuda")
                     flat_host = torch.empty((offset,), dtype=torch.uint8, pin_memory=use_torch_pin)

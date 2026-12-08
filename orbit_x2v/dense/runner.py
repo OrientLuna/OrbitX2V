@@ -302,7 +302,7 @@ class MiniMaxH3Runner:
         if self._resident_cache:
             self._resident_cache.clear()
         if self._bootstrapped:
-            self._clear_vram(owned_model_ids=self._owned_model_ids if self._owned_model_ids else None)
+            self._clear_vram(owned_model_ids=self._owned_model_ids if self._owned_model_ids else None, runtime=self.runtime)
             self._owned_model_ids.clear()
 
     def __enter__(self) -> "MiniMaxH3Runner":
@@ -342,20 +342,17 @@ class MiniMaxH3Runner:
         if root_str not in sys.path:
             sys.path.insert(0, root_str)
 
-        policy = (
-            resolve_runtime_policy(self.device_index)
-            if self.runtime.is_available() and self.runtime.backend_name in ("cuda", "rocm")
-            else None
-        )
+        is_acc = self.runtime.is_available() and self.runtime.backend_name in ("cuda", "rocm")
+        policy = resolve_runtime_policy(self.device_index) if is_acc else None
         paradigm = policy.paradigm if policy is not None else None
         if policy is not None and policy.paradigm in ("uma_resident", "uma_staged_resident"):
             install_uma_mem_info_patch(self.device_index, headroom_gib=policy.memory_pool_headroom_gib)
 
-        total_gb = (
-            torch.cuda.get_device_properties(self.device_index).total_memory / (1024.0**3)
-            if torch.cuda.is_available()
-            else 0.0
-        )
+        if is_acc:
+            _, total_b = self.runtime.mem_get_info(self.device)
+            total_gb = float(total_b) / (1024.0**3)
+        else:
+            total_gb = 0.0
         self._total_vram_gb = float(total_gb)
         enable_fast_disk = self._should_enable_fast_disk(total_gb, runtime_paradigm=paradigm)
         use_highvram = bool(self.resident and paradigm == "uma_resident")
@@ -396,6 +393,7 @@ class MiniMaxH3Runner:
         discard_models: bool = False,
         drop_cache_paths: Sequence[str | Path] = (),
         owned_model_ids: set[int] | None = None,
+        runtime: Any | None = None,
     ) -> None:
         import comfy.model_management
         from ..pinned_memory import fadvise_dontneed
@@ -457,11 +455,14 @@ class MiniMaxH3Runner:
             for p in drop_cache_paths:
                 if p and _should_drop_page_cache(p):
                     fadvise_dontneed(p)
-        from ..backends.runtime import get_device_runtime
+        if runtime is None:
+            from ..backends.runtime import get_device_runtime
+
+            runtime = get_device_runtime("auto")
 
         gc.collect()
         _malloc_trim_linux()
-        get_device_runtime("auto").empty_cache()
+        runtime.empty_cache()
 
     @staticmethod
     def _load_fast_video_vae(fast_vae_path: Path):
@@ -572,7 +573,7 @@ class MiniMaxH3Runner:
                 parallel_workers=int(parallel_workers),
             )
         else:
-            mp = comfy.sd.load_diffusion_model(str(unet_path))
+            mp = comfy.sd.load_diffusion_model(str(unet_path), model_options={"load_device": self.device})
         self._track_owned(mp)
         if self.resident:
             self._resident_cache[key] = mp
@@ -640,7 +641,11 @@ class MiniMaxH3Runner:
                 "or reference audio (--ref-audio <path>). / Ref2VA 模式至少需要提供一个参考图 (--ref-image) 或参考音频 (--ref-audio)。"
             )
 
-        policy = resolve_runtime_policy(self.device_index, override_paradigm=runtime_paradigm)
+        is_acc = self.runtime.is_available() and self.runtime.backend_name in ("cuda", "rocm")
+        if runtime_paradigm is not None or is_acc:
+            policy = resolve_runtime_policy(self.device_index, override_paradigm=runtime_paradigm)
+        else:
+            policy = resolve_runtime_policy(0, override_paradigm="discrete_offload")
         if policy.paradigm == "uma_resident" and not policy.sequence_chunked_mlp and mlp_chunk_size is None:
             eff_chunk_size = 0
         elif self.vram_budget_gb >= 32.0 and mlp_chunk_size is None:
@@ -670,7 +675,7 @@ class MiniMaxH3Runner:
         # Stage 1: Qwen3-VL text/vision encode + keyframe/ref VAE encode (reserve extra VRAM on physical 16G GPUs)
         t1 = time.perf_counter()
         if not self.resident:
-            self._clear_vram()
+            self._clear_vram(runtime=self.runtime)
             s1_reserve = resolve_stage_reserve_vram_gb(
                 self._total_vram_gb,
                 self.vram_budget_gb,
@@ -742,6 +747,7 @@ class MiniMaxH3Runner:
                 discard_models=True,
                 drop_cache_paths=s1_drop,
                 owned_model_ids=self._owned_model_ids if self._owned_model_ids else None,
+                runtime=self.runtime,
             )
         s1_time = time.perf_counter() - t1
 
@@ -840,6 +846,7 @@ class MiniMaxH3Runner:
                 discard_models=True,
                 drop_cache_paths=[unet_p],
                 owned_model_ids=self._owned_model_ids if self._owned_model_ids else None,
+                runtime=self.runtime,
             )
         s2_time = time.perf_counter() - t2
 
@@ -857,6 +864,7 @@ class MiniMaxH3Runner:
                 discard_models=True,
                 drop_cache_paths=[dec_file] if dec_file is not None else (),
                 owned_model_ids=self._owned_model_ids if self._owned_model_ids else None,
+                runtime=self.runtime,
             )
 
         audio_vae = self._get_audio_vae(audio_vae_name)
@@ -872,6 +880,7 @@ class MiniMaxH3Runner:
                 discard_models=True,
                 drop_cache_paths=[audio_vae_file] if audio_vae_file is not None else (),
                 owned_model_ids=self._owned_model_ids if self._owned_model_ids else None,
+                runtime=self.runtime,
             )
 
         out_path = Path(output_mp4)
@@ -941,7 +950,11 @@ class MiniMaxH3Runner:
         from .step_cache import install_dense_step_cache
         from .streaming import FixedSlotBlockStreamer, install_sequence_chunked_mlp
 
-        policy = resolve_runtime_policy(self.device_index, override_paradigm=runtime_paradigm)
+        is_acc = self.runtime.is_available() and self.runtime.backend_name in ("cuda", "rocm")
+        if runtime_paradigm is not None or is_acc:
+            policy = resolve_runtime_policy(self.device_index, override_paradigm=runtime_paradigm)
+        else:
+            policy = resolve_runtime_policy(0, override_paradigm="discrete_offload")
         eff_chunk_size = 0 if (policy.paradigm == "uma_resident" or self.vram_budget_gb >= 32.0) and mlp_chunk_size is None else (16384 if mlp_chunk_size is None else int(mlp_chunk_size))
         self.runtime.reset_peak_memory_stats(self.device)
         t_all0 = time.perf_counter()
@@ -953,7 +966,7 @@ class MiniMaxH3Runner:
         # Stage 1: Text + optional reference image encode
         t1 = time.perf_counter()
         if not self.resident:
-            self._clear_vram()
+            self._clear_vram(runtime=self.runtime)
             _apply_comfy_reserve_vram_gb(resolve_stage_reserve_vram_gb(self._total_vram_gb, self.vram_budget_gb, stage=1, stage1_vram_budget_gb=self.stage1_vram_budget_gb, runtime_paradigm=policy.paradigm))
         try:
             clip = self._get_clip(clip_name, clip_path=clip_path)
@@ -970,6 +983,7 @@ class MiniMaxH3Runner:
                 discard_models=True,
                 drop_cache_paths=drop,
                 owned_model_ids=self._owned_model_ids if self._owned_model_ids else None,
+                runtime=self.runtime,
             )
         s1_time = time.perf_counter() - t1
 
@@ -1042,6 +1056,7 @@ class MiniMaxH3Runner:
                 discard_models=True,
                 drop_cache_paths=[unet_p],
                 owned_model_ids=self._owned_model_ids if self._owned_model_ids else None,
+                runtime=self.runtime,
             )
         s2_time = time.perf_counter() - t2
 
@@ -1059,6 +1074,7 @@ class MiniMaxH3Runner:
                 discard_models=True,
                 drop_cache_paths=[vae_file] if vae_file else (),
                 owned_model_ids=self._owned_model_ids if self._owned_model_ids else None,
+                runtime=self.runtime,
             )
         s3_time = time.perf_counter() - t3
         return {

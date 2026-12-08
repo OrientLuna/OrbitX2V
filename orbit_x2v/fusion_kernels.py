@@ -369,6 +369,8 @@ def triton_rmsnorm_rope_inplace(
     _require_triton()
     b, s, h, d = (int(v) for v in x.shape)
     _check_pow2(d, "head_dim")
+    half_d = d // 2
+    n_tok = b * s
     if n_tok == 0:
         return x
     if not x.is_contiguous():
