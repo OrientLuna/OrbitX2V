@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import socket
 import struct
 import threading
 import time
@@ -65,15 +66,21 @@ class StageRPCServer:
         port: int = 0,
         max_payload_bytes: int = 2 * (1024**3),
         max_inflight: int = 4,
+        request_timeout_s: float = 30.0,
     ) -> None:
         self.handlers = dict(handlers)
         self.max_payload_bytes = max(1, int(max_payload_bytes))
         self.max_inflight = max(1, int(max_inflight))
+        self.request_timeout_s = max(0.05, float(request_timeout_s))
         self._inflight_sem = threading.Semaphore(self.max_inflight)
         parent = self
 
         class _Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+
+            def setup(self) -> None:
+                super().setup()
+                self.connection.settimeout(parent.request_timeout_s)
 
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
                 return
@@ -125,17 +132,24 @@ class StageRPCServer:
                         },
                     )
                     return
-                with parent._inflight_sem:
+                try:
                     req_bytes = self.rfile.read(content_len)
-                    if len(req_bytes) != content_len:
-                        self._send_json(400, {"ok": False, "error": "truncated_request_body"})
-                        return
-                    try:
-                        t0 = time.perf_counter()
-                        tensors, meta = unpack_tensor_bundle(req_bytes)
-                    except ValueError as exc:
-                        self._send_json(400, {"ok": False, "error": str(exc)})
-                        return
+                except (TimeoutError, socket.timeout):
+                    self._send_json(408, {"ok": False, "error": "request_timeout"})
+                    return
+                except OSError:
+                    self.close_connection = True
+                    return
+                if len(req_bytes) != content_len:
+                    self._send_json(400, {"ok": False, "error": "truncated_request_body"})
+                    return
+                try:
+                    tensors, meta = unpack_tensor_bundle(req_bytes)
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+                with parent._inflight_sem:
+                    t0 = time.perf_counter()
                     try:
                         result = fn(tensors, meta)
                         if isinstance(result, tuple):

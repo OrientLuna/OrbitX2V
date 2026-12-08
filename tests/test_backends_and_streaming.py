@@ -829,14 +829,14 @@ def test_round4_fusion_kernels_bidirectional_uninstall_and_rpc_limits(monkeypatc
     st2.close()
     assert bdm._run_blocks == orig_bound
 
-    # 3. RPC small max_payload_bytes, non-dict JSON header -> 400, handler ValueError -> 500, semaphore wraps rfile.read
+    # 3. RPC small max_payload_bytes, non-dict JSON header -> 400, handler ValueError -> 500, rfile.read precedes semaphore
     non_dict = b"[]"
     bad_blob = struct.pack("<Q", len(non_dict)) + non_dict
     with _pytest.raises(ValueError, match="expected JSON object"):
         unpack_tensor_bundle(bad_blob)
 
     srv_src = inspect.getsource(StageRPCServer.__init__)
-    assert srv_src.index("with parent._inflight_sem:") < srv_src.index("self.rfile.read(content_len)")
+    assert srv_src.index("self.rfile.read(content_len)") < srv_src.index("with parent._inflight_sem:")
 
     def _raise_val(_t, _m):
         raise ValueError("handler_validation_error")
@@ -1415,8 +1415,60 @@ def test_step_cache_inference_mode_tensors_no_version_error(monkeypatch) -> None
             assert torch.allclose(y0, torch.full((2, 2), 6.0))
             assert torch.allclose(y1, torch.full((2, 2), 6.0))
             assert cache.stats.steps_cached == 1
+
+            # Round-16 P1 #3: Direct in-place mutation of inference weights outside hook paths invalidates cache
+            dm.blocks[1].weight.fill_(5.0)
+            y2 = dm._run_blocks(x.clone(), None, None, layout, {})
+            assert torch.allclose(y2, torch.full((2, 2), 10.0))
+            assert cache.stats.steps_cached == 1
         finally:
             cache.uninstall()
+
+
+def test_stage_rpc_stalled_upload_does_not_block_healthy_request() -> None:
+    """Round-16 P2 #3 regression: stalled RPC body upload times out without holding _inflight_sem."""
+    import socket
+    import time
+    from orbit_x2v.parallel.disaggregated_rpc import StageRPCClient, StageRPCServer
+
+    def _echo(tensors, _meta):
+        return {"y": tensors["x"] + 1.0}, {"ok": "1"}
+
+    srv = StageRPCServer({"echo": _echo}, max_inflight=1, request_timeout_s=0.35)
+    try:
+        # Connect raw TCP socket, send Content-Length=4096 headers and stall (send 0 body bytes)
+        stalled = socket.create_connection((srv.host, srv.port), timeout=2.0)
+        stalled.sendall(
+            b"POST /stage/echo HTTP/1.1\r\n"
+            b"Host: localhost\r\n"
+            b"Content-Length: 4096\r\n"
+            b"Content-Type: application/octet-stream\r\n\r\n"
+        )
+        time.sleep(0.05)
+
+        # Healthy request MUST complete quickly despite max_inflight=1 and stalled upload
+        client = StageRPCClient(srv.base_url, timeout_s=1.0)
+        t0 = time.perf_counter()
+        out_tensors, out_meta = client.call_stage("echo", {"x": torch.tensor([2.0])})
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 0.25
+        assert torch.allclose(out_tensors["y"], torch.tensor([3.0]))
+        assert out_meta["metadata"] == {"ok": "1"}
+
+        # Stalled socket receives 408 or closes cleanly once server request_timeout_s expires
+        resp = b""
+        while True:
+            try:
+                chunk = stalled.recv(1024)
+            except OSError:
+                break
+            if not chunk:
+                break
+            resp += chunk
+        stalled.close()
+        assert (b"408" in resp) or (resp == b"")
+    finally:
+        srv.close()
 
 
 if __name__ == "__main__":

@@ -12,6 +12,27 @@ from typing import Any
 import torch
 
 
+def _inference_sample_sum(t: torch.Tensor) -> torch.Tensor:
+    """Weighted strided sample checksum for inference tensors without per-tensor host sync."""
+    with torch.no_grad():
+        flat = t.reshape(-1)
+        n = int(flat.numel())
+        if n == 0:
+            return torch.zeros((), dtype=torch.float64, device=t.device)
+        parts: list[torch.Tensor] = []
+        if n <= 1024:
+            sample = flat.to(dtype=torch.float64)
+        else:
+            step = max(1, n // 1024)
+            head = flat[:16].to(dtype=torch.float64)
+            mid = flat[::step][:1024].to(dtype=torch.float64)
+            tail = flat[-16:].to(dtype=torch.float64)
+            sample = torch.cat([head, mid, tail], dim=0)
+        weights = torch.arange(1, int(sample.numel()) + 1, device=t.device, dtype=torch.float64)
+        parts.append((sample * weights).sum())
+        return parts[0]
+
+
 def _safe_version(t: Any) -> int:
     if t is None:
         return 0
@@ -127,6 +148,20 @@ class DenseStepCache:
         else:
             blocks_to_check = blocks_all[1:]
         tail_versions: list[tuple[int, int, int, int, int, int]] = []
+        inf_acc: dict[str, torch.Tensor] = {}
+        inf_idx = 0
+
+        def _record_tensor_obj(t_obj: Any) -> None:
+            nonlocal inf_idx
+            if not isinstance(t_obj, torch.Tensor):
+                return
+            is_inf = getattr(t_obj, "is_inference", None)
+            if callable(is_inf) and is_inf():
+                inf_idx += 1
+                contrib = _inference_sample_sum(t_obj) * float(inf_idx)
+                dk = str(t_obj.device)
+                inf_acc[dk] = contrib if dk not in inf_acc else (inf_acc[dk] + contrib)
+
         for blk in blocks_to_check:
             params_fn = getattr(blk, "parameters", None)
             if callable(params_fn):
@@ -143,6 +178,8 @@ class DenseStepCache:
                             _safe_version(s),
                         )
                     )
+                    _record_tensor_obj(q if isinstance(q, torch.Tensor) else p)
+                    _record_tensor_obj(s)
             bufs_fn = getattr(blk, "buffers", None)
             if callable(bufs_fn):
                 for b in bufs_fn():
@@ -158,10 +195,14 @@ class DenseStepCache:
                             _safe_version(s),
                         )
                     )
+                    _record_tensor_obj(q if isinstance(q, torch.Tensor) else b)
+                    _record_tensor_obj(s)
+        inf_sig = tuple((dk, float(inf_acc[dk].item())) for dk in sorted(inf_acc.keys())) if inf_acc else ()
         return (
             int(getattr(dm_self, "_orbit_weight_epoch", 0)),
             getattr(m_obj, "current_weight_patches_uuid", None) if m_obj is not None else None,
             tuple(tail_versions),
+            inf_sig,
         )
 
     def _state(self, branch_key: Any = "__default__") -> dict[str, Any]:
