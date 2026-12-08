@@ -680,7 +680,10 @@ class MiniMaxH3Runner:
         unet_p = Path(unet_path)
         if not unet_p.is_absolute():
             unet_p = Path(folder_paths.get_full_path_or_raise("diffusion_models", str(unet_path)))
-        model_patcher = self._get_unet(unet_p, pruned_loader=pruned_loader, parallel_workers=parallel_workers)
+        from .loader import _is_rotational_storage
+
+        eff_parallel_workers = 1 if _is_rotational_storage(unet_p) else int(parallel_workers)
+        model_patcher = self._get_unet(unet_p, pruned_loader=pruned_loader, parallel_workers=eff_parallel_workers)
 
         dm = model_patcher.model.diffusion_model
         blocks = getattr(dm, "blocks", [])
@@ -876,14 +879,24 @@ class MiniMaxH3Runner:
         unet_p = Path(unet_path)
         if not unet_p.is_absolute():
             unet_p = Path(folder_paths.get_full_path_or_raise("diffusion_models", str(unet_path)))
-        model_patcher = self._get_unet(unet_p, pruned_loader=pruned_loader, parallel_workers=parallel_workers)
+        from .loader import _is_rotational_storage
+
+        eff_parallel_workers = 1 if _is_rotational_storage(unet_p) else int(parallel_workers)
+        model_patcher = self._get_unet(unet_p, pruned_loader=pruned_loader, parallel_workers=eff_parallel_workers)
         dm = model_patcher.model.diffusion_model
         blocks = getattr(dm, "blocks", [])
         if blocks and (eff_chunk_size > 0 or hasattr(blocks[0].mlp, "chunk_size")):
             install_sequence_chunked_mlp(model_patcher, chunk_size=eff_chunk_size)
         n_blocks = len(blocks)
         unet_size_gib = unet_p.stat().st_size / (1024.0**3) if unet_p.exists() else None
-        resolved_keep = resolve_keep_gpu_blocks(self.vram_budget_gb, n_blocks, keep_gpu_blocks, runtime_paradigm=policy.paradigm, unet_size_gib=unet_size_gib, width=width, height=height, length=1)
+        eff_budget_gb = self.vram_budget_gb
+        if not self.resident and torch.cuda.is_available():
+            try:
+                free_b, _ = torch.cuda.mem_get_info(0)
+                eff_budget_gb = min(eff_budget_gb, float(free_b) / (1024.0**3) + 0.5)
+            except Exception:
+                pass
+        resolved_keep = resolve_keep_gpu_blocks(eff_budget_gb, n_blocks, keep_gpu_blocks, runtime_paradigm=policy.paradigm, unet_size_gib=unet_size_gib, width=width, height=height, length=1)
         streamer = FixedSlotBlockStreamer(dm, keep_gpu_blocks=resolved_keep) if (policy.offload and resolved_keep < n_blocks) else None
         orig_load, orig_size = model_patcher.load, model_patcher.model_size
         if streamer is not None:

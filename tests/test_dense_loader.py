@@ -500,6 +500,20 @@ def test_validate_h3_checkpoint_runtime_guards_adaln_and_convrot(monkeypatch) ->
     )
 
 
+def test_rotational_storage_disables_parallel_loader(monkeypatch, tmp_path) -> None:
+    import orbit_x2v.dense.loader as loader_mod
+
+    ckpt = tmp_path / "model.safetensors"
+    ckpt.write_bytes(b"1234")
+    monkeypatch.setattr(loader_mod, "_should_drop_page_cache", lambda _p: False)
+
+    monkeypatch.setattr(loader_mod, "_is_rotational_storage", lambda _p: True)
+    assert loader_mod._should_use_parallel_loader(ckpt, 8) is False
+
+    monkeypatch.setattr(loader_mod, "_is_rotational_storage", lambda _p: False)
+    assert loader_mod._should_use_parallel_loader(ckpt, 8) is True
+
+
 if __name__ == "__main__":
     test_svdquant_bypass_linear_math()
     test_load_minimini_fl2va_unet()

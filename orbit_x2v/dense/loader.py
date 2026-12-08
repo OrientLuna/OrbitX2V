@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import re
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -312,6 +313,30 @@ class SVDQuantBypassLinear(torch.nn.Module):
             return out_2d.view_as(out) if out_2d.data_ptr() != out.data_ptr() else out
 
 
+def _is_rotational_storage(file_path: str | Path) -> bool:
+    """Return True when file_path resides on a rotational HDD (sysfs queue/rotational == 1)."""
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        st = os.stat(file_path)
+    except OSError:
+        return False
+    dev_id = f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}"
+    sys_blk = Path("/sys/dev/block") / dev_id
+    candidates = [sys_blk / "queue" / "rotational"]
+    try:
+        candidates.append(sys_blk.resolve() / ".." / "queue" / "rotational")
+    except OSError:
+        pass
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                return cand.read_text(encoding="utf-8").strip() == "1"
+        except OSError:
+            continue
+    return False
+
+
 def _should_drop_page_cache(file_path: str | Path) -> bool:
     """Drop safetensors OS page cache on tight-memory / cgroup hosts while preserving warm cache on high-RAM hosts."""
     try:
@@ -327,12 +352,17 @@ def _should_drop_page_cache(file_path: str | Path) -> bool:
             avail_bytes = min(avail_bytes, int(float(cg_avail_mb) * (1024**2)))
     except Exception:
         pass
+    if _is_rotational_storage(file_path):
+        # Preserve HDD page cache aggressively to avoid slow mechanical re-reads unless RAM is critically tight.
+        return avail_bytes < (file_bytes + 4 * (1024**3))
     return avail_bytes < (file_bytes * 2 + 8 * (1024**3))
 
 
 def _should_use_parallel_loader(file_path: str | Path, parallel_workers: int) -> bool:
-    """Use parallel anonymous-copy mmap loader only when aimdo is off and host/cgroup RAM has ample headroom."""
+    """Use parallel anonymous-copy mmap loader only on non-rotational disks with aimdo off and ample RAM."""
     if not str(file_path).endswith(".safetensors") or int(parallel_workers) <= 1:
+        return False
+    if _is_rotational_storage(file_path):
         return False
     try:
         import comfy.memory_management as cmm
