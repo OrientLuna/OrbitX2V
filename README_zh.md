@@ -27,12 +27,12 @@ OrbitX2V 按权重结构签名与元数据自动识别模型族（兼容任意�
 
 | 硬件类型 | 适用模型 | 典型表现与说明 |
 | :--- | :--- | :--- |
-| **消费级独显（`8–16 GB` 显存 + `16–32 GB` 内存）** | `MiniMini-H3`（`FL2VA` / `Ref2VA` / `Regen2K`）、`LingBot-30B` | `16 GB` 显卡 `576p` 提速 **`1.61×`（`150.6 s`）**，`1080p` Stage-2 峰值 **`12.68 GiB`**；可流式向下兼容 **`8 GB` 显存 / `16 GB` 内存** |
-| **桌面工作站（`24–48 GB+` 显存，单卡 / 多卡）** | 官方 `MiniMax-H3`、`MiniMini-H3`、`LingBot-30B`、`MAGI-2-114B` | `24 GB` 跑官方 `19.5G INT8`（`180.3 s`）；`48 GB` 全常驻 `MiniMini-H3` 单卡 `80.1 s/条`、双卡 `DP=2` **`89.64 videos/hr`（`4.36×`）**；`48 GB` `MAGI-2` 双卡 `23.0 s/step` |
-| **大容量统一内存（`128 GB+` UMA）** | `MiniMax-H3` / `MiniMini-H3`（含无分块原生 `2K`）、`LingBot-30B` | 自动全常驻零重载（热态 Stage-1 `49×`、`576p` **`1.84×`** / ComfyUI DynamicVRAM **`276.95 s`**）；`LingBot-30B` `6,144` 专家零 Swap 常驻（`204.2 s`） |
-| **异构多卡 / 多机协同** | `MiniMini-H3` / 官方 `MiniMax-H3` / 跨机解码编码 | 自动选择跨卡 Stage-Split（副卡 VAE、主卡 DiT）或按算力加权流水线，避免拖尾；支持跨机 HTTP 二进制直连 RPC |
+| **消费级独显（`8–16 GB` 显存 + `16–32 GB` 内存）** | `MiniMini-H3`（`FL2VA` / `Ref2VA` / `Regen2K`）、`LingBot-30B` | `16 GB` 显卡 `576p` 峰 `11.5–15.5 GiB`（`SageFP8 + StepCache` 提速 **`1.61×`**），`1080p` Stage-2 峰 **`12.68 GiB`**；`8–12 GB*` 流式低至 **`3.89–11.44 GiB`** |
+| **桌面工作站（`24–48 GB+` 显存，单卡 / 多卡）** | 官方 `MiniMax-H3`、`MiniMini-H3`、`LingBot-30B`、`MAGI-2-114B` | `24 GB*` 支持官方 `19.5G INT8`（`23.77 GiB`）；`48 GB` 全常驻较 `v0.4.0` **`2.18×`**（双卡 `DP=2` **`4.36×`**）；`MAGI-2` 双卡 **`2.41×`** |
+| **大容量统一内存（`128 GB+` UMA）** | `MiniMax-H3` / `MiniMini-H3`（含无分块原生 `2K`）、`LingBot-30B` | 自动全常驻零重载（热态 Stage-1 **`49×`**、`576p` **`1.84×`**、无分块 `1080p`/`2K` **`1.10×`**）；`LingBot-30B` `6,144` 专家零 Swap 常驻 |
+| **异构多卡 / 多机协同** | `MiniMini-H3` / 官方 `MiniMax-H3` / 跨机解码编码 | 自动选择跨卡 Stage-Split 或 Weighted PP 避免拖尾；支持跨机 HTTP 二进制直连 RPC |
 
-完整实测数据与显存分档预设见 [`docs/HARDWARE_MATRIX_zh.md`](docs/HARDWARE_MATRIX_zh.md)（[English](docs/HARDWARE_MATRIX.md)）。
+\* 标记档位在模拟显存上限条件下测得；完整支持矩阵见 [`docs/HARDWARE_MATRIX_zh.md`](docs/HARDWARE_MATRIX_zh.md)（[English](docs/HARDWARE_MATRIX.md)）。
 
 ---
 

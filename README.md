@@ -25,14 +25,14 @@ OrbitX2V classifies model families dynamically from tensor structure and metadat
 
 ## Supported Hardware Types
 
-| Hardware Tier | Supported Models | Typical Performance & Behavior |
+| Hardware Tier | Supported Models | Typical Behavior & Notes |
 | :--- | :--- | :--- |
-| **Consumer Discrete GPUs (`8–16 GB` VRAM + `16–32 GB` RAM)** | `MiniMini-H3` (`FL2VA` / `Ref2VA` / `Regen2K`), `LingBot-30B` | `1.61×` E2E (`150.6 s`) at `576p` on `16 GB`; `12.68 GiB` peak in `1080p` Stage-2; scales down to `8 GB` VRAM / `16 GB` RAM via streaming |
-| **Workstation GPUs (`24–48 GB+` VRAM, Single / Multi-GPU)** | Official `MiniMax-H3`, `MiniMini-H3`, `LingBot-30B`, `MAGI-2-114B` | `24 GB` runs official `19.5G INT8` (`180.3 s`); `48 GB` resident reaches `80.1 s/video` (1× GPU) and **`89.64 videos/hr` (`4.36×`)** (`DP=2`); `MAGI-2` hits `23.0 s/step` on `2× 48 GB` |
-| **Unified-Memory Systems (`128 GB+` UMA)** | `MiniMax-H3` / `MiniMini-H3` (incl. untiled native `2K`), `LingBot-30B` | Automatic zero-reload `uma_resident` (`49×` warm Stage-1, `1.84×` at `576p`, **`276.95 s`** in ComfyUI DynamicVRAM); `LingBot-30B` holds all `6,144` experts zero-swap (`204.2 s`) |
-| **Heterogeneous Multi-GPU & Multi-Node** | `MiniMini-H3` / Official `MiniMax-H3` / Cross-node Stage RPC | Automatically picks cross-GPU Stage-Split (aux VAE, primary DiT) or Weighted PP without collective stalls; supports proxy-bypass LAN HTTP RPC |
+| **Consumer Discrete GPUs (`8–16 GB` VRAM + `16–32 GB` RAM)** | `MiniMini-H3` (`FL2VA` / `Ref2VA` / `Regen2K`), `LingBot-30B` | `11.5–15.5 GiB` at `576p` (**`1.61×`** E2E on `16 GB`), **`12.68 GiB`** in `1080p` Stage-2; `8–12 GB*` streaming down to **`3.89–11.44 GiB`** |
+| **Workstation GPUs (`24–48 GB+` VRAM, Single / Multi-GPU)** | Official `MiniMax-H3`, `MiniMini-H3`, `LingBot-30B`, `MAGI-2-114B` | `24 GB*` runs official `19.5G INT8` (`23.77 GiB`); `48 GB` resident hits **`2.18×`** vs `v0.4.0` (**`4.36×`** on `DP=2`); `MAGI-2` hits **`2.41×`** on `PP=2` |
+| **Unified-Memory Systems (`128 GB+` UMA)** | `MiniMax-H3` / `MiniMini-H3` (incl. untiled native `2K`), `LingBot-30B` | Automatic zero-reload `uma_resident` (`49×` warm Stage-1, `1.84×` at `576p`, `1.10×` untiled `1080p`/`2K`); `LingBot-30B` holds all `6,144` experts zero-swap |
+| **Heterogeneous Multi-GPU & Multi-Node** | `MiniMini-H3` / Official `MiniMax-H3` / Cross-node Stage RPC | Automatically picks cross-GPU Stage-Split or Weighted PP without collective stalls; supports proxy-bypass LAN HTTP RPC |
 
-See [`docs/HARDWARE_MATRIX.md`](docs/HARDWARE_MATRIX.md) ([简体中文](docs/HARDWARE_MATRIX_zh.md)) for full measurements and preset tuning.
+\* Tiers marked with `*` were measured under simulated VRAM caps. See [`docs/HARDWARE_MATRIX.md`](docs/HARDWARE_MATRIX.md) ([简体中文](docs/HARDWARE_MATRIX_zh.md)) for the full matrix.
 
 ---
 
