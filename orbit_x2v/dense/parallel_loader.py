@@ -78,6 +78,9 @@ def load_safetensors_parallel(
     if not items:
         return {}, metadata
 
+    # Sort by ascending file offset so mmap reads follow physical disk layout cleanly.
+    items.sort(key=lambda kv: int(kv[1]["data_offsets"][0]))
+
     out: dict[str, torch.Tensor] = {}
     need_mmap = False
     for _, info in items:
@@ -93,7 +96,13 @@ def load_safetensors_parallel(
             out[name] = torch.empty(shape, dtype=dtype, device="cpu")
         return out, metadata
 
+    from ..pinned_memory import fadvise_sequential
+    from .loader import detect_storage_kind
+
     workers = max(1, min(int(max_workers), len(items)))
+    if detect_storage_kind(p) != "non_rotational":
+        workers = 1
+        fadvise_sequential(p)
     with p.open("rb") as fd:
         with mmap.mmap(fd.fileno(), 0, access=mmap.ACCESS_READ) as mm:
             mv = memoryview(mm)

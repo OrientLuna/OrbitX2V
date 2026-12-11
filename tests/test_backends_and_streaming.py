@@ -1811,6 +1811,90 @@ def test_round18_lingbot_nonstreaming_rpc_trickle_and_bit_fingerprint(monkeypatc
             sc_u.uninstall()
 
 
+def test_streamer_single_copy_host_storage_and_external_run_blocks_coexistence() -> None:
+    """Offloaded params must alias host_packed (zero duplicate RAM) and preserve external _run_blocks wrappers."""
+    from orbit_x2v.dense.streaming import FixedSlotBlockStreamer
+
+    class _Blk(torch.nn.Module):
+        def __init__(self, fill_v: float) -> None:
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.full((64, 64), fill_v, dtype=torch.float32), requires_grad=False)
+
+        def forward(self, h, *_a, **_kw):
+            return h + self.weight.mean()
+
+    class _MMDM(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.blocks = torch.nn.ModuleList([_Blk(1.0), _Blk(2.0), _Blk(3.0)])
+
+        def _run_blocks(self, h, *_a, **_kw):
+            for blk in self.blocks:
+                h = blk(h)
+            return h
+
+    dm = _MMDM()
+    orig_rb = dm._run_blocks
+    wrapper_calls: list[str] = []
+
+    def _external_dwd_wrapper(h, *a, **kw):
+        wrapper_calls.append("called")
+        return orig_rb(h, *a, **kw) * 2.0
+
+    dm._run_blocks = _external_dwd_wrapper  # type: ignore[method-assign]
+    st = FixedSlotBlockStreamer(dm, keep_gpu_blocks=1, device="cpu", pin_host=False, pack_workers=1)
+    try:
+        # Verify single-copy aliasing on offloaded blocks 1 & 2
+        for bi in (1, 2):
+            p = dm.blocks[bi].weight
+            assert p.untyped_storage().data_ptr() == st.host_packed[bi].untyped_storage().data_ptr()
+        # External _run_blocks wrapper stays intact and executes while generic hooks stream blocks 1 & 2
+        assert dm._run_blocks is _external_dwd_wrapper
+        y = dm._run_blocks(torch.zeros((2, 2), dtype=torch.float32))
+        assert wrapper_calls == ["called"]
+        assert torch.allclose(y, torch.full((2, 2), (1.0 + 2.0 + 3.0) * 2.0))
+    finally:
+        st.close()
+
+
+def test_release_mmap_tensor_pages_interior_clean(tmp_path) -> None:
+    """Verify _find_file_mmap_ranges + _release_mmap_tensor_pages drops strictly interior pages safely."""
+    import mmap as _mmap
+    import os
+    from orbit_x2v.dense.streaming import (
+        FixedSlotBlockStreamer,
+        _find_file_mmap_ranges,
+        _release_mmap_tensor_pages,
+    )
+
+    f_path = tmp_path / "mmap_weights.bin"
+    raw_bytes = (torch.arange(16384, dtype=torch.float32)).numpy().tobytes()
+    f_path.write_bytes(raw_bytes)
+    fd = os.open(f_path, os.O_RDONLY)
+    mm_obj = _mmap.mmap(fd, len(raw_bytes), flags=_mmap.MAP_PRIVATE, prot=_mmap.PROT_READ | _mmap.PROT_WRITE)
+    try:
+        ranges = _find_file_mmap_ranges(f_path)
+        assert len(ranges) >= 1
+        t = torch.frombuffer(mm_obj, dtype=torch.float32, count=16384)
+        blk = torch.nn.Linear(128, 128, bias=False)
+        blk.weight = torch.nn.Parameter(t.view(128, 128), requires_grad=False)
+        dm = torch.nn.Module()
+        dm.blocks = torch.nn.ModuleList([blk])
+        dm._orbit_ckpt_path = str(f_path)
+
+        st = FixedSlotBlockStreamer(dm, keep_gpu_blocks=0, device="cpu", pin_host=False, pack_workers=1)
+        try:
+            # Verify copied packed values remain exact after interior mmap pages were released
+            assert torch.equal(dm.blocks[0].weight.detach().reshape(-1), torch.arange(16384, dtype=torch.float32))
+            released = _release_mmap_tensor_pages(int(t.data_ptr()), int(t.numel() * 4), ranges, fd)
+            assert released >= 4096
+        finally:
+            st.close()
+    finally:
+        mm_obj.close()
+        os.close(fd)
+
+
 if __name__ == "__main__":
     test_sequence_chunked_mlp_exact_cpu()
     test_mmap_host_pinned_region_cpu_slicing()

@@ -509,6 +509,9 @@ def unregister_accelerator_probe(name: str) -> bool:
 
 def list_accelerator_probes() -> list[str]:
     """List registered probe plugin names ordered by descending priority."""
+    from .discovery import ensure_plugins_discovered
+
+    ensure_plugins_discovered()
     ordered = sorted(_ACCELERATOR_PROBES.values(), key=lambda p: (-int(p.priority), p.name))
     return [p.name for p in ordered]
 
@@ -520,6 +523,9 @@ def probe_hardware(
     device_indices: Sequence[int] | None = None,
 ) -> HardwareSnapshot:
     """Detect active hardware using registered AcceleratorProbePlugin implementations."""
+    from .discovery import ensure_plugins_discovered
+
+    ensure_plugins_discovered()
     if preferred_backend is not None and preferred_backend.strip().lower() != "auto":
         key = preferred_backend.strip().lower()
         plugin = _ACCELERATOR_PROBES.get(key)

@@ -11,7 +11,7 @@ import logging
 import os
 import re
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
@@ -140,43 +140,76 @@ def validate_h3_checkpoint_runtime(
             except ImportError:
                 pass
 
-    # 2. ComfyUI int8_convrot (.comfy_quant + ConvRot INT8) requires TensorWiseINT8Layout / int8_tensorwise
+    # 2. ComfyUI int8_convrot (.comfy_quant / _quantization_metadata -> int8_tensorwise) requires TensorWiseINT8Layout
     h3_q = str(meta.get("h3_quantization", "")).lower()
     has_comfy_quant = any(k.endswith(".comfy_quant") for k in keys)
-    has_int8_evidence = False
-    if header_or_keys:
+    has_int8_tensorwise = False
+    qmeta_raw = meta.get("_quantization_metadata")
+    if isinstance(qmeta_raw, (str, Mapping)):
+        try:
+            qmeta = json.loads(qmeta_raw) if isinstance(qmeta_raw, str) else qmeta_raw
+        except Exception:
+            qmeta = None
+        if isinstance(qmeta, Mapping):
+            layers = qmeta.get("layers", {})
+            if isinstance(layers, Mapping):
+                for spec in layers.values():
+                    if isinstance(spec, Mapping):
+                        fmt = str(spec.get("format", "")).lower()
+                        if "int8_tensorwise" in fmt or "int8_convrot" in fmt or "convrot-int8" in fmt:
+                            has_int8_tensorwise = True
+                            break
+    if not has_int8_tensorwise and has_comfy_quant and header_or_keys:
+        decoded_any_comfy_quant = False
         saw_dtype = False
+        saw_i8 = False
         for k, v in header_or_keys.items():
-            if isinstance(v, Mapping) and "dtype" in v:
+            if k.endswith(".comfy_quant") and torch.is_tensor(v):
+                decoded_any_comfy_quant = True
+                try:
+                    raw = bytes(v.detach().cpu().to(torch.uint8).tolist()).decode("utf-8", errors="ignore")
+                    obj = json.loads(raw) if raw.strip() else {}
+                    fmt = str(obj.get("format", "")).lower()
+                    if "int8_tensorwise" in fmt or "int8_convrot" in fmt:
+                        has_int8_tensorwise = True
+                        break
+                except Exception:
+                    pass
+            elif isinstance(v, Mapping) and "dtype" in v:
                 saw_dtype = True
                 if str(v.get("dtype", "")).upper() in ("I8", "INT8"):
-                    has_int8_evidence = True
-                    break
+                    saw_i8 = True
             elif torch.is_tensor(v):
                 saw_dtype = True
                 if v.dtype == torch.int8:
-                    has_int8_evidence = True
-                    break
-        if not saw_dtype and has_comfy_quant:
-            has_int8_evidence = not any(
-                k.endswith(".weight_scale_2") or "fp8" in k.lower() or "nvfp4" in k.lower() for k in keys
+                    saw_i8 = True
+        if not has_int8_tensorwise and not decoded_any_comfy_quant and (saw_i8 or not saw_dtype):
+            # Header-only / metadata-less .comfy_quant check: skip known non-tensorwise formats
+            has_other_quant = any(
+                k.endswith((".weight_codebook", ".weight_s_rel", ".weight_scale_2"))
+                or "fp8" in k.lower()
+                or "nvfp4" in k.lower()
+                or any(tok in str(meta).lower() for tok in ("w3a8_int8", "asym_w4a8_int8", "nvfp4", "fp8"))
+                for k in keys
             )
+            if not has_other_quant:
+                has_int8_tensorwise = True
     needs_convrot = (
         "convrot-int8" in h3_q
         or "int8_convrot" in h3_q
-        or (has_comfy_quant and has_int8_evidence)
+        or has_int8_tensorwise
     )
     if needs_convrot:
         try:
             import comfy.quant_ops as qops
 
             algos = getattr(qops, "QUANT_ALGOS", {})
-            has_i8 = ("int8_tensorwise" in algos) or hasattr(qops, "TensorWiseINT8Layout")
+            has_i8 = ("int8_tensorwise" in algos) and bool(getattr(qops, "_CK_AVAILABLE", True))
             if not has_i8:
                 raise RuntimeError(
-                    f"[{ckpt_label}] Checkpoint uses `int8_convrot` (`comfy_quant`), "
-                    "which requires ComfyUI >= 0.27 with `TensorWiseINT8Layout` / `int8_tensorwise` support.\n"
-                    "[中文提示] 该权重使用 ComfyUI `int8_convrot`（ConvRot INT8），请将 ComfyUI 升级至 >= 0.27 版本。"
+                    f"[{ckpt_label}] Checkpoint uses `int8_convrot` (`int8_tensorwise`), "
+                    "which requires ComfyUI >= 0.27 with `comfy-kitchen` & `TensorWiseINT8Layout` support.\n"
+                    "[中文提示] 该权重使用 ComfyUI `int8_convrot`（ConvRot INT8），请将 ComfyUI 升级至 >= 0.27 并安装 comfy-kitchen。"
                 )
         except ImportError:
             try:
@@ -201,12 +234,27 @@ class SVDQuantLoRAReport:
     total_lora_modules: int
     unmatched_keys: list[str]
     wrapped_modules_newly_adapted: int
+    adapter_formats: dict[str, int] = field(default_factory=dict)
+    dora_keys: list[str] = field(default_factory=list)
+    consumed_sd_keys: list[str] = field(default_factory=list)
 
 
 class SVDQuantBypassLinear(torch.nn.Module):
-    """Frozen quantized base linear + BF16 low-rank SVDQuant bypass + dynamic LoRA adapters (zero repack)."""
+    """Flat-keyed frozen quantized linear + BF16 SVDQuant bypass + dynamic LoRA/delta adapters (zero repack).
 
-    comfy_force_forward = True
+    Stores ``_base_mod`` outside ``self._modules`` so ``state_dict()`` exposes flat ``.weight`` / ``.bias``
+    keys (compatible with stock ComfyUI ``LoraLoader`` / ``ModelPatcher`` without a ``.base.`` nesting level),
+    while maintaining ``self.base`` as a compatibility property.
+    """
+
+    @property
+    def comfy_force_forward(self) -> bool:
+        return bool(
+            (self.lora_A is not None and self.lora_B is not None)
+            or self._lora_adapters
+            or self._delta_adapters
+            or self._weight_override is not None
+        )
 
     def __init__(
         self,
@@ -216,7 +264,11 @@ class SVDQuantBypassLinear(torch.nn.Module):
         scale: float = 1.0,
     ) -> None:
         super().__init__()
-        self.base = base
+        object.__setattr__(self, "_base_mod", base)
+        self.register_parameter("weight", base._parameters.get("weight"))
+        self.register_parameter("bias", base._parameters.get("bias"))
+        for bname, buf in list(getattr(base, "_buffers", {}).items()):
+            self.register_buffer(bname, buf)
         self.scale = float(scale)
         if lora_A is not None and lora_B is not None:
             self.lora_A: torch.nn.Parameter | None = torch.nn.Parameter(
@@ -230,14 +282,32 @@ class SVDQuantBypassLinear(torch.nn.Module):
             self.lora_B = None
         # Each dynamic LoRA adapter: (down[r, in], up[out_or_slice, r], eff_scale, out_slice=(start, length)|None)
         self._lora_adapters: list[tuple[torch.Tensor, torch.Tensor, float, tuple[int, int] | None]] = []
+        self._lora_sources: list[str] = []
+        # Each dynamic dense/bias delta adapter (LoHa/LoKr/DoRA/diff): (delta_w, delta_b, eff_scale, out_slice)
+        self._delta_adapters: list[
+            tuple[torch.Tensor | None, torch.Tensor | None, float, tuple[int, int] | None]
+        ] = []
+        self._delta_sources: list[str] = []
+        self._weight_override: torch.Tensor | None = None
+        self._weight_override_source: str | None = None
+
+    def _sync_base_tensors(self) -> None:
+        base_mod = object.__getattribute__(self, "_base_mod")
+        base_params = getattr(base_mod, "_parameters", None)
+        if isinstance(base_params, dict):
+            if "weight" in base_params or "weight" in self._parameters:
+                base_params["weight"] = self._parameters.get("weight")
+            if "bias" in base_params or "bias" in self._parameters:
+                base_params["bias"] = self._parameters.get("bias")
+        base_bufs = getattr(base_mod, "_buffers", None)
+        if isinstance(base_bufs, dict) and self._buffers:
+            for bname, buf in self._buffers.items():
+                if bname in base_bufs:
+                    base_bufs[bname] = buf
 
     @property
-    def weight(self):
-        return self.base.weight
-
-    @property
-    def bias(self):
-        return self.base.bias
+    def base(self) -> torch.nn.Module:
+        return object.__getattribute__(self, "_base_mod")
 
     @property
     def in_features(self):
@@ -248,8 +318,88 @@ class SVDQuantBypassLinear(torch.nn.Module):
         return self.base.out_features
 
     @property
+    def comfy_cast_weights(self):
+        return getattr(self.base, "comfy_cast_weights", False)
+
+    @comfy_cast_weights.setter
+    def comfy_cast_weights(self, value):
+        self.base.comfy_cast_weights = value
+
+    @property
+    def weight_function(self):
+        return getattr(self.base, "weight_function", [])
+
+    @weight_function.setter
+    def weight_function(self, value):
+        self.base.weight_function = value
+
+    @property
+    def bias_function(self):
+        return getattr(self.base, "bias_function", [])
+
+    @bias_function.setter
+    def bias_function(self, value):
+        self.base.bias_function = value
+
+    @property
+    def weight_comfy_model_dtype(self):
+        return getattr(self.base, "weight_comfy_model_dtype", None)
+
+    @weight_comfy_model_dtype.setter
+    def weight_comfy_model_dtype(self, value):
+        setattr(self.base, "weight_comfy_model_dtype", value)
+
+    @property
+    def bias_comfy_model_dtype(self):
+        return getattr(self.base, "bias_comfy_model_dtype", None)
+
+    @bias_comfy_model_dtype.setter
+    def bias_comfy_model_dtype(self, value):
+        setattr(self.base, "bias_comfy_model_dtype", value)
+
+    def _load_from_state_dict(
+        self,
+        state_dict,
+        prefix,
+        local_metadata,
+        strict,
+        missing_keys,
+        unexpected_keys,
+        error_msgs,
+    ):
+        for tail in ("weight", "bias"):
+            legacy_k = f"{prefix}base.{tail}"
+            flat_k = f"{prefix}{tail}"
+            if legacy_k in state_dict and flat_k not in state_dict:
+                state_dict[flat_k] = state_dict.pop(legacy_k)
+        res = super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
+        self._sync_base_tensors()
+        return res
+
+    @property
     def lora_adapter_count(self) -> int:
-        return len(self._lora_adapters)
+        return len(self._lora_adapters) + len(self._delta_adapters)
+
+    def _target_adapter_device(self) -> torch.device | None:
+        base_w = self._parameters.get("weight")
+        base_q = getattr(base_w, "_qdata", None)
+        if isinstance(base_q, torch.Tensor):
+            return base_q.device
+        if isinstance(base_w, torch.Tensor):
+            return base_w.device
+        return None
+
+    def _validate_out_slice(self, out_slice: tuple[int, int] | None) -> int:
+        if out_slice is not None:
+            start, length = int(out_slice[0]), int(out_slice[1])
+            if start < 0 or length <= 0 or start + length > int(self.out_features):
+                raise ValueError(
+                    f"LoRA out_slice={out_slice} out of bounds for module out_features={int(self.out_features)}"
+                )
+            return length
+        return int(self.out_features)
 
     def add_lora_adapter(
         self,
@@ -260,6 +410,7 @@ class SVDQuantBypassLinear(torch.nn.Module):
         strength: float = 1.0,
         out_slice: tuple[int, int] | None = None,
         swap_halves: bool = False,
+        source: str = "orbit",
     ) -> None:
         """Attach a runtime LoRA branch without modifying or repacking quantized `self.base`."""
         rank = int(down.shape[0])
@@ -269,15 +420,7 @@ class SVDQuantBypassLinear(torch.nn.Module):
             raise ValueError(
                 f"LoRA in_features mismatch: adapter down={tuple(down.shape)} vs module in_features={int(self.in_features)}"
             )
-        if out_slice is not None:
-            start, length = int(out_slice[0]), int(out_slice[1])
-            if start < 0 or length <= 0 or start + length > int(self.out_features):
-                raise ValueError(
-                    f"LoRA out_slice={out_slice} out of bounds for module out_features={int(self.out_features)}"
-                )
-            expected_out = length
-        else:
-            expected_out = int(self.out_features)
+        expected_out = self._validate_out_slice(out_slice)
         if int(up.shape[0]) != expected_out or int(up.shape[1]) != rank:
             raise ValueError(
                 f"LoRA out_features/rank mismatch: adapter up={tuple(up.shape)} vs expected=({expected_out}, {rank})"
@@ -287,61 +430,233 @@ class SVDQuantBypassLinear(torch.nn.Module):
             half = up_t.shape[0] // 2
             up_t = torch.cat([up_t[half:], up_t[:half]], dim=0).contiguous()
         down_t = down.detach().to(torch.bfloat16).contiguous()
-        base_w = getattr(self.base, "weight", None)
-        if isinstance(base_w, torch.Tensor):
-            target_dev = base_w.device
+        target_dev = self._target_adapter_device()
+        if target_dev is not None:
             if down_t.device != target_dev:
                 down_t = down_t.to(device=target_dev)
             if up_t.device != target_dev:
                 up_t = up_t.to(device=target_dev)
         eff_scale = float(strength) * (float(alpha) / float(rank) if alpha is not None else 1.0)
         self._lora_adapters.append((down_t, up_t, eff_scale, out_slice))
+        self._lora_sources.append(str(source))
+
+    def add_delta_adapter(
+        self,
+        delta_weight: torch.Tensor | None = None,
+        delta_bias: torch.Tensor | None = None,
+        *,
+        strength: float = 1.0,
+        out_slice: tuple[int, int] | None = None,
+        swap_halves: bool = False,
+        source: str = "orbit",
+    ) -> None:
+        """Attach a runtime weight/bias delta (LoHa/LoKr/DoRA/diff) without touching quantized `self.base`."""
+        if delta_weight is None and delta_bias is None:
+            raise ValueError("add_delta_adapter requires at least one of delta_weight or delta_bias")
+        expected_out = self._validate_out_slice(out_slice)
+        target_dev = self._target_adapter_device()
+
+        dw_t: torch.Tensor | None = None
+        if delta_weight is not None:
+            if delta_weight.ndim != 2 or int(delta_weight.shape[0]) != expected_out or int(delta_weight.shape[1]) != int(self.in_features):
+                raise ValueError(
+                    f"Delta weight shape mismatch: {tuple(delta_weight.shape)} vs expected=({expected_out}, {int(self.in_features)})"
+                )
+            dw_t = delta_weight.detach().to(torch.bfloat16).contiguous()
+            if swap_halves:
+                half = dw_t.shape[0] // 2
+                dw_t = torch.cat([dw_t[half:], dw_t[:half]], dim=0).contiguous()
+            if target_dev is not None and dw_t.device != target_dev:
+                dw_t = dw_t.to(device=target_dev)
+
+        db_t: torch.Tensor | None = None
+        if delta_bias is not None:
+            if delta_bias.ndim != 1 or int(delta_bias.shape[0]) != expected_out:
+                raise ValueError(
+                    f"Delta bias shape mismatch: {tuple(delta_bias.shape)} vs expected=({expected_out},)"
+                )
+            db_t = delta_bias.detach().to(torch.bfloat16).contiguous()
+            if swap_halves:
+                half = db_t.shape[0] // 2
+                db_t = torch.cat([db_t[half:], db_t[:half]], dim=0).contiguous()
+            if target_dev is not None and db_t.device != target_dev:
+                db_t = db_t.to(device=target_dev)
+
+        self._delta_adapters.append((dw_t, db_t, float(strength), out_slice))
+        self._delta_sources.append(str(source))
+
+    def set_weight_override(
+        self,
+        weight: torch.Tensor,
+        *,
+        swap_halves: bool = False,
+        source: str = "native",
+    ) -> None:
+        """Replace forward base weight dynamically (e.g. pi-H3 DWD block 46-49 'set' patch) without touching QuantizedTensor."""
+        if weight.ndim != 2 or int(weight.shape[0]) != int(self.out_features) or int(weight.shape[1]) != int(self.in_features):
+            raise ValueError(
+                f"Weight override shape mismatch: {tuple(weight.shape)} vs expected=({int(self.out_features)}, {int(self.in_features)})"
+            )
+        w_t = weight.detach().to(torch.bfloat16).contiguous()
+        if swap_halves:
+            half = w_t.shape[0] // 2
+            w_t = torch.cat([w_t[half:], w_t[:half]], dim=0).contiguous()
+        target_dev = self._target_adapter_device()
+        if target_dev is not None and w_t.device != target_dev:
+            w_t = w_t.to(device=target_dev)
+        self._weight_override = w_t
+        self._weight_override_source = str(source)
 
     def _apply(self, fn, recurse: bool = True):
-        super()._apply(fn, recurse=recurse)
+        try:
+            super()._apply(fn, recurse=recurse)
+        except RuntimeError as exc:
+            if "swap" not in str(exc).lower():
+                raise
+            if recurse:
+                for module in self.children():
+                    module._apply(fn)
+            for key, param in list(self._parameters.items()):
+                if param is None:
+                    continue
+                with torch.no_grad():
+                    param_applied = fn(param)
+                if isinstance(param_applied, torch.nn.Parameter):
+                    self._parameters[key] = param_applied
+                elif isinstance(param_applied, torch.Tensor):
+                    # Preserve QuantizedTensor subclasses directly or re-wrap plain tensors as Parameter
+                    self._parameters[key] = (
+                        param_applied
+                        if type(param_applied) is not torch.Tensor
+                        else torch.nn.Parameter(param_applied, requires_grad=bool(getattr(param, "requires_grad", False)))
+                    )
+            for key, buf in list(self._buffers.items()):
+                if buf is not None:
+                    self._buffers[key] = fn(buf)
+        self._sync_base_tensors()
         if self._lora_adapters:
             self._lora_adapters = [
                 (fn(down_raw), fn(up_raw), eff_scale, slc)
                 for down_raw, up_raw, eff_scale, slc in self._lora_adapters
             ]
+        if self._delta_adapters:
+            self._delta_adapters = [
+                (
+                    fn(dw_raw) if dw_raw is not None else None,
+                    fn(db_raw) if db_raw is not None else None,
+                    eff_scale,
+                    slc,
+                )
+                for dw_raw, db_raw, eff_scale, slc in self._delta_adapters
+            ]
+        if self._weight_override is not None:
+            self._weight_override = fn(self._weight_override)
         return self
 
-    def clear_lora_adapters(self) -> int:
-        n = len(self._lora_adapters)
-        self._lora_adapters.clear()
-        return n
+    def clear_lora_adapters(self, *, source: str | None = None) -> int:
+        if source is None:
+            n = len(self._lora_adapters) + len(self._delta_adapters) + (1 if self._weight_override is not None else 0)
+            self._lora_adapters.clear()
+            self._lora_sources.clear()
+            self._delta_adapters.clear()
+            self._delta_sources.clear()
+            self._weight_override = None
+            self._weight_override_source = None
+            return n
+        target = str(source)
+        removed = 0
+        if self._weight_override is not None and (self._weight_override_source or "orbit") == target:
+            self._weight_override = None
+            self._weight_override_source = None
+            removed += 1
+        if self._lora_adapters:
+            srcs = self._lora_sources if len(self._lora_sources) == len(self._lora_adapters) else ["orbit"] * len(self._lora_adapters)
+            keep_l = [(a, s) for a, s in zip(self._lora_adapters, srcs) if s != target]
+            removed += len(self._lora_adapters) - len(keep_l)
+            self._lora_adapters = [a for a, _ in keep_l]
+            self._lora_sources = [s for _, s in keep_l]
+        if self._delta_adapters:
+            dsrcs = self._delta_sources if len(self._delta_sources) == len(self._delta_adapters) else ["orbit"] * len(self._delta_adapters)
+            keep_d = [(a, s) for a, s in zip(self._delta_adapters, dsrcs) if s != target]
+            removed += len(self._delta_adapters) - len(keep_d)
+            self._delta_adapters = [a for a, _ in keep_d]
+            self._delta_sources = [s for _, s in keep_d]
+        return removed
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        self._sync_base_tensors()
         dev_ctx = (
             torch.cuda.device(x.device)
             if (x.is_cuda and x.device.index is not None and torch.cuda.current_device() != x.device.index)
             else nullcontext()
         )
         with dev_ctx:
-            out = self.base(x)
             x_2d = x.reshape(-1, x.shape[-1])
-            out_2d = out.reshape(-1, out.shape[-1])
-            if self.lora_A is not None and self.lora_B is not None:
-                a = (
-                    self.lora_A
-                    if (self.lora_A.device == x.device and self.lora_A.dtype == x.dtype)
-                    else self.lora_A.to(device=x.device, dtype=x.dtype)
+            if self._weight_override is not None:
+                ow = (
+                    self._weight_override
+                    if (self._weight_override.device == x.device and self._weight_override.dtype == x.dtype)
+                    else self._weight_override.to(device=x.device, dtype=x.dtype)
                 )
-                b = (
-                    self.lora_B
-                    if (self.lora_B.device == x.device and self.lora_B.dtype == x.dtype)
-                    else self.lora_B.to(device=x.device, dtype=x.dtype)
+                bias_raw = self._parameters.get("bias")
+                bias_t = (
+                    bias_raw
+                    if (bias_raw is None or (bias_raw.device == x.device and bias_raw.dtype == x.dtype))
+                    else bias_raw.to(device=x.device, dtype=x.dtype)
                 )
-                out_2d.addmm_(x_2d @ a.t(), b.t(), alpha=self.scale)
-            for down_raw, up_raw, eff_scale, slc in self._lora_adapters:
-                a = down_raw if (down_raw.device == x.device and down_raw.dtype == x.dtype) else down_raw.to(device=x.device, dtype=x.dtype)
-                b = up_raw if (up_raw.device == x.device and up_raw.dtype == x.dtype) else up_raw.to(device=x.device, dtype=x.dtype)
-                h = x_2d @ a.t()
-                if slc is None:
-                    out_2d.addmm_(h, b.t(), alpha=eff_scale)
-                else:
-                    start, length = slc
-                    out_2d[:, start : start + length].addmm_(h, b.t(), alpha=eff_scale)
+                out = torch.nn.functional.linear(x, ow, bias_t)
+                out_2d = out.reshape(-1, out.shape[-1])
+            else:
+                out = self.base(x)
+                out_2d = out.reshape(-1, out.shape[-1])
+                if self.lora_A is not None and self.lora_B is not None:
+                    a = (
+                        self.lora_A
+                        if (self.lora_A.device == x.device and self.lora_A.dtype == x.dtype)
+                        else self.lora_A.to(device=x.device, dtype=x.dtype)
+                    )
+                    b = (
+                        self.lora_B
+                        if (self.lora_B.device == x.device and self.lora_B.dtype == x.dtype)
+                        else self.lora_B.to(device=x.device, dtype=x.dtype)
+                    )
+                    out_2d.addmm_(x_2d @ a.t(), b.t(), alpha=self.scale)
+            if self._lora_adapters:
+                grouped: dict[tuple[int, int] | None, list[tuple[torch.Tensor, torch.Tensor, float]]] = {}
+                for down_raw, up_raw, eff_scale, slc in self._lora_adapters:
+                    if eff_scale == 0.0:
+                        continue
+                    a = (
+                        down_raw
+                        if (down_raw.device == x.device and down_raw.dtype == x.dtype)
+                        else down_raw.to(device=x.device, dtype=x.dtype)
+                    )
+                    b = (
+                        up_raw
+                        if (up_raw.device == x.device and up_raw.dtype == x.dtype)
+                        else up_raw.to(device=x.device, dtype=x.dtype)
+                    )
+                    h = x_2d @ a.t()
+                    grouped.setdefault(slc, []).append((h, b, float(eff_scale)))
+                for slc, items in grouped.items():
+                    target_out = out_2d if slc is None else out_2d[:, slc[0] : slc[0] + slc[1]]
+                    if len(items) == 1:
+                        h0, b0, s0 = items[0]
+                        target_out.addmm_(h0, b0.t(), alpha=s0)
+                    else:
+                        h_cat = torch.cat([h * s for h, _, s in items], dim=-1)
+                        up_cat = torch.cat([b for _, b, _ in items], dim=1)
+                        target_out.addmm_(h_cat, up_cat.t())
+            for dw_raw, db_raw, eff_scale, slc in self._delta_adapters:
+                if eff_scale == 0.0:
+                    continue
+                target_out = out_2d if slc is None else out_2d[:, slc[0] : slc[0] + slc[1]]
+                if dw_raw is not None:
+                    dw = dw_raw if (dw_raw.device == x.device and dw_raw.dtype == x.dtype) else dw_raw.to(device=x.device, dtype=x.dtype)
+                    target_out.addmm_(x_2d, dw.t(), alpha=eff_scale)
+                if db_raw is not None:
+                    db = db_raw if (db_raw.device == x.device and db_raw.dtype == x.dtype) else db_raw.to(device=x.device, dtype=x.dtype)
+                    target_out.add_(db.unsqueeze(0), alpha=eff_scale)
             return out_2d.view_as(out) if out_2d.data_ptr() != out.data_ptr() else out
 
 
@@ -488,12 +803,15 @@ def _reinit_pruned_diffusion_model(
     unet_path: str | Path,
     model_options: dict[str, Any] | None,
     parallel_workers: int = 8,
-    disable_dynamic: bool = False,
+    default_disable_dynamic: bool = False,
+    *,
+    disable_dynamic: bool | None = None,
 ):
+    eff_disable_dynamic = default_disable_dynamic if disable_dynamic is None else disable_dynamic
     return load_pruned_diffusion_model(
         unet_path,
         model_options=dict(model_options or {}),
-        disable_dynamic=disable_dynamic,
+        disable_dynamic=bool(eff_disable_dynamic),
         parallel_workers=int(parallel_workers),
     )
 
@@ -525,6 +843,12 @@ def load_pruned_diffusion_model(
             header_dict = None
             header_meta = None
         validate_h3_checkpoint_runtime(header_dict, header_meta, unet_path)
+
+    storage_kind = detect_storage_kind(unet_path)
+    if storage_kind != "non_rotational" and unet_path.endswith(".safetensors"):
+        from ..pinned_memory import fadvise_sequential
+
+        fadvise_sequential(unet_path)
 
     use_parallel = _should_use_parallel_loader(unet_path, int(parallel_workers))
     if use_parallel:
@@ -578,6 +902,16 @@ def load_pruned_diffusion_model(
     load_device = model_options.get("load_device", comfy.model_management.get_torch_device())
     model_config = comfy.model_detection.model_config_from_unet(sd, "", metadata=metadata)
     if model_config is None:
+        try:
+            sd_mmdit = comfy.model_detection.convert_diffusers_mmdit(sd, "")
+        except Exception:
+            sd_mmdit = None
+        if isinstance(sd_mmdit, dict) and sd_mmdit:
+            mc_mmdit = comfy.model_detection.model_config_from_unet(sd_mmdit, "", metadata=metadata)
+            if mc_mmdit is not None:
+                sd = sd_mmdit
+                model_config = mc_mmdit
+    if model_config is None:
         raise ValueError(f"Could not detect diffusion model config for {unet_path}")
 
     offload_device = model_options.get("offload_device", comfy.model_management.unet_offload_device())
@@ -624,7 +958,10 @@ def load_pruned_diffusion_model(
 
     # Rebuild any heterogeneous pruned submodules via the detected ModelFamilyPlugin
     dm = model.diffusion_model
-    if hasattr(dm, "blocks"):
+    dm._orbit_storage_kind = storage_kind
+    dm._orbit_ckpt_path = str(Path(unet_path).resolve())
+    rebuilt = 0
+    if any(hasattr(dm, a) for a in ("blocks", "double_blocks", "transformer_blocks")):
         if model_config.custom_operations is None:
             fp8 = model_config.optimizations.get("fp8", False)
             ops = comfy.ops.pick_operations(
@@ -656,7 +993,14 @@ def load_pruned_diffusion_model(
         model.to(offload_device)
     model.load_model_weights(sd, "", assign=model_patcher.is_dynamic())
     if len(sd) > 0:
-        raise RuntimeError(f"Left over unconsumed keys in {unet_path}: {list(sd.keys())[:10]}")
+        if rebuilt or family_plugin.family_id.startswith("minimax_h3"):
+            raise RuntimeError(f"Left over unconsumed keys in {unet_path}: {list(sd.keys())[:10]}")
+        logging.warning(
+            "Left over unconsumed keys in %s (%d): %s",
+            unet_path,
+            len(sd),
+            list(sd.keys())[:10],
+        )
     if lora_pairs:
         wrapped_n = 0
         for mod_name, pair in lora_pairs.items():
@@ -680,7 +1024,7 @@ def load_pruned_diffusion_model(
         logging.info(f"OrbitX2VLoadH3UNET attached {wrapped_n} SVDQuant bypasses (scale={svd_scale}) for {unet_path}")
     model_patcher.cached_patcher_init = (
         _reinit_pruned_diffusion_model,
-        (unet_path, dict(model_options), int(parallel_workers)),
+        (unet_path, dict(model_options), int(parallel_workers), bool(disable_dynamic)),
     )
     return model_patcher
 
@@ -712,23 +1056,102 @@ def build_svdquant_lora_key_map(
     return build_lora_key_map_from_plugins(model_or_dm)
 
 
-def _extract_lora_pairs(lora_sd: dict[str, torch.Tensor]) -> dict[str, dict[str, Any]]:
-    """Group `<base>.{lora_A,lora_down}[.weight]`, `<base>.{lora_B,lora_up}[.weight]`, `<base>.alpha`."""
+def _normalize_lora_state_dict(
+    lora_sd: Mapping[str, torch.Tensor],
+) -> tuple[dict[str, torch.Tensor], dict[str, list[str]]]:
+    """Normalize WanFun/USO/PEFT/Diffusers LoRA keys while tracking provenance to original keys."""
+    if not lora_sd:
+        return {}, {}
+    has_wan_fun = any(str(k).startswith("lora_unet__") for k in lora_sd)
+    has_uso = any(".processor.qkv_lora" in str(k) or ".processor.proj_lora" in str(k) for k in lora_sd)
+
+    norm_sd: dict[str, torch.Tensor] = {}
+    norm_to_orig: dict[str, list[str]] = {}
+    for orig_k, tensor in lora_sd.items():
+        k = str(orig_k)
+        if has_wan_fun and k.startswith("lora_unet__"):
+            k = "lora_unet_" + k[len("lora_unet__") :]
+        if has_uso:
+            k = (
+                k.replace(".down.weight", ".lora_down.weight")
+                .replace(".up.weight", ".lora_up.weight")
+                .replace(".qkv_lora2.", ".txt_attn.qkv.")
+                .replace(".qkv_lora1.", ".img_attn.qkv.")
+                .replace(".proj_lora1.", ".img_attn.proj.")
+                .replace(".proj_lora2.", ".txt_attn.proj.")
+                .replace(".qkv_lora.", ".linear1_qkv.")
+                .replace(".proj_lora.", ".linear2.")
+                .replace(".processor.", ".")
+            )
+            if not k.startswith("diffusion_model."):
+                k = f"diffusion_model.{k}"
+        k = (
+            k.replace(".lora_A.default.weight", ".lora_A.weight")
+            .replace(".lora_B.default.weight", ".lora_B.weight")
+            .replace(".lora_A.default", ".lora_A")
+            .replace(".lora_B.default", ".lora_B")
+            .replace(".lora.down.weight", ".lora_down.weight")
+            .replace(".lora.up.weight", ".lora_up.weight")
+        )
+        norm_sd[k] = tensor
+        norm_to_orig.setdefault(k, []).append(str(orig_k))
+    return norm_sd, norm_to_orig
+
+
+_ADAPTER_KEY_SUFFIXES: tuple[tuple[str, str], ...] = (
+    (".lora_A.weight", "A"),
+    (".lora_down.weight", "A"),
+    (".lora_A", "A"),
+    (".lora_down", "A"),
+    (".lora_B.bias", "diff_b"),
+    (".lora_B.weight", "B"),
+    (".lora_up.weight", "B"),
+    (".lora_B", "B"),
+    (".lora_up", "B"),
+    (".lora_mid.weight", "mid"),
+    (".lora_mid", "mid"),
+    (".down.weight", "A"),
+    (".up.weight", "B"),
+    (".hada_w1_a.weight", "hada_w1_a"),
+    (".hada_w1_b.weight", "hada_w1_b"),
+    (".hada_w2_a.weight", "hada_w2_a"),
+    (".hada_w2_b.weight", "hada_w2_b"),
+    (".hada_t1.weight", "hada_t1"),
+    (".hada_t2.weight", "hada_t2"),
+    (".hada_w1_a", "hada_w1_a"),
+    (".hada_w1_b", "hada_w1_b"),
+    (".hada_w2_a", "hada_w2_a"),
+    (".hada_w2_b", "hada_w2_b"),
+    (".hada_t1", "hada_t1"),
+    (".hada_t2", "hada_t2"),
+    (".lokr_w1_a.weight", "lokr_w1_a"),
+    (".lokr_w1_b.weight", "lokr_w1_b"),
+    (".lokr_w2_a.weight", "lokr_w2_a"),
+    (".lokr_w2_b.weight", "lokr_w2_b"),
+    (".lokr_w1.weight", "lokr_w1"),
+    (".lokr_w2.weight", "lokr_w2"),
+    (".lokr_t2.weight", "lokr_t2"),
+    (".lokr_w1_a", "lokr_w1_a"),
+    (".lokr_w1_b", "lokr_w1_b"),
+    (".lokr_w2_a", "lokr_w2_a"),
+    (".lokr_w2_b", "lokr_w2_b"),
+    (".lokr_w1", "lokr_w1"),
+    (".lokr_w2", "lokr_w2"),
+    (".lokr_t2", "lokr_t2"),
+    (".dora_scale", "dora_scale"),
+    (".diff_b", "diff_b"),
+    (".diff", "diff"),
+    (".alpha", "alpha"),
+)
+
+
+def _extract_lora_pairs(lora_sd: Mapping[str, torch.Tensor]) -> dict[str, dict[str, Any]]:
+    """Group LoRA / LoCon / LoHa / LoKr / DoRA / diff keys by module base name."""
     grouped: dict[str, dict[str, Any]] = {}
     for k, t in lora_sd.items():
         base = None
         role = None
-        for suf, r in (
-            (".lora_A.weight", "A"),
-            (".lora_down.weight", "A"),
-            (".lora_A", "A"),
-            (".lora_down", "A"),
-            (".lora_B.weight", "B"),
-            (".lora_up.weight", "B"),
-            (".lora_B", "B"),
-            (".lora_up", "B"),
-            (".alpha", "alpha"),
-        ):
+        for suf, r in _ADAPTER_KEY_SUFFIXES:
             if k.endswith(suf):
                 base = k[: -len(suf)]
                 role = r
@@ -736,8 +1159,102 @@ def _extract_lora_pairs(lora_sd: dict[str, torch.Tensor]) -> dict[str, dict[str,
         if base is None or role is None:
             continue
         entry = grouped.setdefault(base, {})
+        entry.setdefault("_sd_keys", []).append(k)
         entry[role] = float(t.item()) if role == "alpha" else t
     return grouped
+
+
+def _squeeze_linear_2d(t: torch.Tensor) -> torch.Tensor:
+    if t.ndim == 4 and t.shape[2] == 1 and t.shape[3] == 1:
+        return t.squeeze(-1).squeeze(-1)
+    return t
+
+
+def _collapse_tucker_lora(
+    down: torch.Tensor,
+    up: torch.Tensor,
+    mid: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    down_2d = _squeeze_linear_2d(down)
+    up_2d = _squeeze_linear_2d(up)
+    if mid is None:
+        return down_2d, up_2d
+    mid_2d = _squeeze_linear_2d(mid)
+    if mid_2d.ndim != 2 or down_2d.ndim != 2 or up_2d.ndim != 2:
+        raise ValueError(
+            f"Unsupported LoCon/Tucker tensor dims: down={tuple(down.shape)}, mid={tuple(mid.shape)}, up={tuple(up.shape)}"
+        )
+    if int(up_2d.shape[1]) != int(mid_2d.shape[0]) or int(mid_2d.shape[1]) != int(down_2d.shape[0]):
+        raise ValueError(
+            f"LoCon/Tucker rank mismatch: up={tuple(up_2d.shape)}, mid={tuple(mid_2d.shape)}, down={tuple(down_2d.shape)}"
+        )
+    up_eff = (up_2d.detach().float() @ mid_2d.detach().float()).to(dtype=up_2d.dtype if up_2d.is_floating_point() else torch.bfloat16)
+    return down_2d, up_eff
+
+
+def _materialize_loha_delta(entry: dict[str, Any]) -> tuple[torch.Tensor, float]:
+    w1_a = _squeeze_linear_2d(entry["hada_w1_a"]).detach().float()
+    w1_b = _squeeze_linear_2d(entry["hada_w1_b"]).detach().float()
+    w2_a = _squeeze_linear_2d(entry["hada_w2_a"]).detach().float()
+    w2_b = _squeeze_linear_2d(entry["hada_w2_b"]).detach().float()
+    t1 = _squeeze_linear_2d(entry["hada_t1"]).detach().float() if "hada_t1" in entry else None
+    t2 = _squeeze_linear_2d(entry["hada_t2"]).detach().float() if "hada_t2" in entry else None
+    if t1 is not None:
+        m1 = torch.einsum("ij,jr,ip->pr", t1, w1_b, w1_a)
+    else:
+        m1 = w1_a @ w1_b
+    if t2 is not None:
+        m2 = torch.einsum("ij,jr,ip->pr", t2, w2_b, w2_a)
+    else:
+        m2 = w2_a @ w2_b
+    delta = m1 * m2
+    rank = int(w1_b.shape[0])
+    alpha = entry.get("alpha")
+    alpha_scale = (float(alpha) / float(rank)) if (alpha is not None and rank > 0) else 1.0
+    return delta, alpha_scale
+
+
+def _materialize_lokr_delta(entry: dict[str, Any]) -> tuple[torch.Tensor, float]:
+    dim: int | None = None
+    if "lokr_w1" in entry:
+        w1 = _squeeze_linear_2d(entry["lokr_w1"]).detach().float()
+    else:
+        w1_a = _squeeze_linear_2d(entry["lokr_w1_a"]).detach().float()
+        w1_b = _squeeze_linear_2d(entry["lokr_w1_b"]).detach().float()
+        dim = int(w1_b.shape[0])
+        w1 = w1_a @ w1_b
+
+    if "lokr_w2" in entry:
+        w2 = _squeeze_linear_2d(entry["lokr_w2"]).detach().float()
+    else:
+        w2_a = _squeeze_linear_2d(entry["lokr_w2_a"]).detach().float()
+        w2_b = _squeeze_linear_2d(entry["lokr_w2_b"]).detach().float()
+        if dim is None:
+            dim = int(w2_b.shape[0])
+        if "lokr_t2" in entry:
+            t2 = _squeeze_linear_2d(entry["lokr_t2"]).detach().float()
+            w2 = torch.einsum("ij,jr,ip->pr", t2, w2_b, w2_a)
+        else:
+            w2 = w2_a @ w2_b
+
+    delta = torch.kron(w1, w2)
+    alpha = entry.get("alpha")
+    alpha_scale = (float(alpha) / float(dim)) if (alpha is not None and dim is not None and dim > 0) else 1.0
+    return delta, alpha_scale
+
+
+def _classify_adapter_entry(entry: dict[str, Any]) -> str | None:
+    if "A" in entry and "B" in entry:
+        return "lora"
+    if all(k in entry for k in ("hada_w1_a", "hada_w1_b", "hada_w2_a", "hada_w2_b")):
+        return "loha"
+    has_w1 = ("lokr_w1" in entry) or ("lokr_w1_a" in entry and "lokr_w1_b" in entry)
+    has_w2 = ("lokr_w2" in entry) or ("lokr_w2_a" in entry and "lokr_w2_b" in entry)
+    if has_w1 and has_w2:
+        return "lokr"
+    if "diff" in entry or "diff_b" in entry:
+        return "diff"
+    return None
 
 
 def apply_lora_to_svdquant_model(
@@ -747,23 +1264,40 @@ def apply_lora_to_svdquant_model(
     strength_model: float = 1.0,
     log_unmatched: bool = False,
 ) -> SVDQuantLoRAReport:
-    """Attach a LoRA state dict cleanly onto both SVDQuantBypassLinear and quantized/plain Linear layers."""
+    """Attach LoRA/LoCon/LoHa/LoKr/DoRA/diff cleanly onto SVDQuantBypassLinear and quantized/plain Linear layers."""
     dm = getattr(getattr(model_patcher_or_dm, "model", model_patcher_or_dm), "diffusion_model", model_patcher_or_dm)
     if hasattr(dm, "diffusion_model"):
         dm = dm.diffusion_model
 
+    norm_sd, norm_to_orig = _normalize_lora_state_dict(lora_sd)
     key_map = build_svdquant_lora_key_map(dm)
-    pairs = _extract_lora_pairs(lora_sd)
+    pairs = _extract_lora_pairs(norm_sd)
     targets = _iter_linear_targets(dm)
+
+    if float(strength_model) == 0.0:
+        return SVDQuantLoRAReport(
+            matched_keys=0,
+            svdquant_wrapped_hits=0,
+            standard_module_hits=0,
+            total_lora_modules=len(pairs),
+            unmatched_keys=[],
+            wrapped_modules_newly_adapted=0,
+        )
 
     matched = 0
     svd_hits = 0
     std_hits = 0
     newly_wrapped = 0
     unmatched: list[str] = []
+    adapter_formats: dict[str, int] = {}
+    dora_keys: list[str] = []
+    consumed_sd_keys: list[str] = []
+    validated_plan: list[tuple[str, str, str, dict[str, Any], Any, bool]] = []
 
+    # Pass 1: Pre-validate all target modules & adapter shapes before mutating dm so mismatches are atomic.
     for lora_base, pair in pairs.items():
-        if "A" not in pair or "B" not in pair:
+        fmt = _classify_adapter_entry(pair)
+        if fmt is None:
             unmatched.append(lora_base)
             continue
         spec = key_map.get(lora_base)
@@ -777,16 +1311,85 @@ def apply_lora_to_svdquant_model(
             unmatched.append(lora_base)
             continue
 
-        down_t, up_t = pair["A"], pair["B"]
         exp_out = int(out_slice[1]) if out_slice is not None else int(mod.out_features)
-        if int(down_t.shape[1]) != int(mod.in_features) or int(up_t.shape[0]) != exp_out:
-            raise ValueError(
-                f"LoRA shape mismatch for '{lora_base}' -> '{mod_path}': "
-                f"adapter=(out={int(up_t.shape[0])}, in={int(down_t.shape[1])}) vs "
-                f"module=(out={exp_out}, in={int(mod.in_features)}). "
-                "Pruned checkpoints require matching pruned LoRA weights or an unpruned control checkpoint."
-            )
+        exp_in = int(mod.in_features)
 
+        if fmt == "lora":
+            down_t, up_t = _collapse_tucker_lora(pair["A"], pair["B"], pair.get("mid"))
+            if int(down_t.shape[1]) != exp_in or int(up_t.shape[0]) != exp_out:
+                raise ValueError(
+                    f"LoRA shape mismatch for '{lora_base}' -> '{mod_path}': "
+                    f"adapter=(out={int(up_t.shape[0])}, in={int(down_t.shape[1])}) vs "
+                    f"module=(out={exp_out}, in={exp_in}). "
+                    "Pruned checkpoints require matching pruned LoRA weights or an unpruned control checkpoint."
+                )
+            if down_t.ndim != 2 or up_t.ndim != 2 or int(down_t.shape[0]) != int(up_t.shape[1]) or int(down_t.shape[0]) <= 0:
+                raise ValueError(
+                    f"LoRA rank mismatch for '{lora_base}' -> '{mod_path}': down={tuple(down_t.shape)}, up={tuple(up_t.shape)}"
+                )
+            pair = dict(pair)
+            pair["_collapsed_A"] = down_t
+            pair["_collapsed_B"] = up_t
+        elif fmt == "loha":
+            delta, alpha_scale = _materialize_loha_delta(pair)
+            if delta.ndim != 2 or int(delta.shape[0]) != exp_out or int(delta.shape[1]) != exp_in:
+                raise ValueError(
+                    f"LoHa shape mismatch for '{lora_base}' -> '{mod_path}': "
+                    f"delta={tuple(delta.shape)} vs module=({exp_out}, {exp_in})"
+                )
+            pair = dict(pair)
+            pair["_materialized_delta"] = delta
+            pair["_materialized_alpha_scale"] = alpha_scale
+        elif fmt == "lokr":
+            delta, alpha_scale = _materialize_lokr_delta(pair)
+            if delta.ndim != 2 or int(delta.shape[0]) != exp_out or int(delta.shape[1]) != exp_in:
+                raise ValueError(
+                    f"LoKr shape mismatch for '{lora_base}' -> '{mod_path}': "
+                    f"delta={tuple(delta.shape)} vs module=({exp_out}, {exp_in})"
+                )
+            pair = dict(pair)
+            pair["_materialized_delta"] = delta
+            pair["_materialized_alpha_scale"] = alpha_scale
+        elif fmt == "diff":
+            dw = pair.get("diff")
+            db = pair.get("diff_b")
+            if dw is not None and dw.ndim > 2:
+                # Non-linear (e.g. Conv2D/Conv3D) delta: leave unmatched so hybrid ComfyUI patcher can handle it.
+                unmatched.append(lora_base)
+                continue
+            if dw is not None and (dw.ndim != 2 or int(dw.shape[0]) != exp_out or int(dw.shape[1]) != exp_in):
+                raise ValueError(
+                    f"Diff weight shape mismatch for '{lora_base}' -> '{mod_path}': "
+                    f"diff={tuple(dw.shape)} vs module=({exp_out}, {exp_in})"
+                )
+            if db is not None and (db.ndim != 1 or int(db.shape[0]) != exp_out):
+                raise ValueError(
+                    f"Diff bias shape mismatch for '{lora_base}' -> '{mod_path}': "
+                    f"diff_b={tuple(db.shape)} vs expected=({exp_out},)"
+                )
+
+        if "diff_b" in pair and fmt != "diff":
+            db = pair["diff_b"]
+            if db.ndim != 1 or int(db.shape[0]) != exp_out:
+                raise ValueError(
+                    f"Diff bias shape mismatch for '{lora_base}' -> '{mod_path}': "
+                    f"diff_b={tuple(db.shape)} vs expected=({exp_out},)"
+                )
+        if "dora_scale" in pair:
+            ds = pair["dora_scale"].reshape(-1)
+            if int(ds.shape[0]) != exp_out:
+                raise ValueError(
+                    f"DoRA scale shape mismatch for '{lora_base}' -> '{mod_path}': "
+                    f"dora_scale={tuple(pair['dora_scale'].shape)} vs out={exp_out}"
+                )
+
+        validated_plan.append((lora_base, mod_path, fmt, pair, out_slice, swap_halves))
+
+    dora_quant_warned = False
+
+    # Pass 2: Wrap and attach verified adapters.
+    for lora_base, mod_path, fmt, pair, out_slice, swap_halves in validated_plan:
+        mod = targets[mod_path]
         was_svdq = isinstance(mod, SVDQuantBypassLinear) and (mod.lora_A is not None)
         if not isinstance(mod, SVDQuantBypassLinear):
             parts = mod_path.split(".")
@@ -799,19 +1402,113 @@ def apply_lora_to_svdquant_model(
             mod = wrapped
             newly_wrapped += 1
 
-        mod.add_lora_adapter(
-            pair["A"],
-            pair["B"],
-            alpha=pair.get("alpha"),
-            strength=float(strength_model),
-            out_slice=out_slice,
-            swap_halves=swap_halves,
-        )
+        eff_strength = float(strength_model)
+        if fmt == "lora":
+            down_t, up_t = pair["_collapsed_A"], pair["_collapsed_B"]
+            dora_scale = pair.get("dora_scale")
+            if dora_scale is not None:
+                dora_keys.append(lora_base)
+                base_w = getattr(mod.base, "weight", None)
+                is_q = getattr(base_w, "_qdata", None) is not None
+                if (
+                    isinstance(base_w, torch.Tensor)
+                    and not is_q
+                    and base_w.is_floating_point()
+                    and base_w.ndim == 2
+                    and not was_svdq
+                    and out_slice is None
+                ):
+                    rank = int(down_t.shape[0])
+                    alpha = pair.get("alpha")
+                    alpha_scale = float(alpha) / float(rank) if alpha is not None else 1.0
+                    w_orig = base_w.detach().float()
+                    delta = alpha_scale * (
+                        up_t.detach().to(device=w_orig.device, dtype=torch.float32)
+                        @ down_t.detach().to(device=w_orig.device, dtype=torch.float32)
+                    )
+                    w_eff = w_orig + eff_strength * delta
+                    row_norm = w_eff.norm(p=2, dim=1, keepdim=True).clamp_min(1e-8)
+                    d_vec = dora_scale.detach().to(device=w_orig.device, dtype=torch.float32).reshape(-1, 1)
+                    dora_delta = (d_vec / row_norm) * w_eff - w_orig
+                    mod.add_delta_adapter(
+                        dora_delta,
+                        None,
+                        strength=1.0,
+                        out_slice=None,
+                        swap_halves=swap_halves,
+                        source="orbit",
+                    )
+                    adapter_formats["dora"] = adapter_formats.get("dora", 0) + 1
+                else:
+                    if not dora_quant_warned:
+                        logging.warning(
+                            "DoRA `dora_scale` detected on quantized/sliced layer (%s); attaching low-rank branch without dense weight norm recomputation.",
+                            lora_base,
+                        )
+                        dora_quant_warned = True
+                    mod.add_lora_adapter(
+                        down_t,
+                        up_t,
+                        alpha=pair.get("alpha"),
+                        strength=eff_strength,
+                        out_slice=out_slice,
+                        swap_halves=swap_halves,
+                        source="orbit",
+                    )
+                    adapter_formats["dora_lowrank_fallback"] = adapter_formats.get("dora_lowrank_fallback", 0) + 1
+            else:
+                mod.add_lora_adapter(
+                    down_t,
+                    up_t,
+                    alpha=pair.get("alpha"),
+                    strength=eff_strength,
+                    out_slice=out_slice,
+                    swap_halves=swap_halves,
+                    source="orbit",
+                )
+                fmt_label = "locon" if "mid" in pair else "lora"
+                adapter_formats[fmt_label] = adapter_formats.get(fmt_label, 0) + 1
+            if "diff_b" in pair:
+                mod.add_delta_adapter(
+                    None,
+                    pair["diff_b"],
+                    strength=eff_strength,
+                    out_slice=out_slice,
+                    swap_halves=swap_halves,
+                    source="orbit",
+                )
+        elif fmt in ("loha", "lokr"):
+            mod.add_delta_adapter(
+                pair["_materialized_delta"],
+                None,
+                strength=eff_strength * float(pair["_materialized_alpha_scale"]),
+                out_slice=out_slice,
+                swap_halves=swap_halves,
+                source="orbit",
+            )
+            adapter_formats[fmt] = adapter_formats.get(fmt, 0) + 1
+        elif fmt == "diff":
+            mod.add_delta_adapter(
+                pair.get("diff"),
+                pair.get("diff_b"),
+                strength=eff_strength,
+                out_slice=out_slice,
+                swap_halves=swap_halves,
+                source="orbit",
+            )
+            adapter_formats["diff"] = adapter_formats.get("diff", 0) + 1
+
+        for nk in pair.get("_sd_keys", ()):
+            consumed_sd_keys.extend(norm_to_orig.get(nk, [nk]))
+
         matched += 1
         if was_svdq:
             svd_hits += 1
         else:
             std_hits += 1
+
+    if matched > 0:
+        dm._orbit_weight_epoch = int(getattr(dm, "_orbit_weight_epoch", 0)) + 1
 
     if log_unmatched and unmatched:
         logging.warning(f"apply_lora_to_svdquant_model unmatched LoRA keys ({len(unmatched)}): {unmatched[:10]}")
@@ -823,16 +1520,24 @@ def apply_lora_to_svdquant_model(
         total_lora_modules=len(pairs),
         unmatched_keys=unmatched,
         wrapped_modules_newly_adapted=newly_wrapped,
+        adapter_formats=adapter_formats,
+        dora_keys=dora_keys,
+        consumed_sd_keys=list(dict.fromkeys(consumed_sd_keys)),
     )
 
 
-def clear_svdquant_lora_adapters(model_patcher_or_dm: Any) -> int:
-    """Remove all dynamic runtime LoRA adapters attached to SVDQuantBypassLinear modules."""
+def clear_svdquant_lora_adapters(model_patcher_or_dm: Any, *, source: str | None = None) -> int:
+    """Remove dynamic runtime LoRA/delta adapters (all or filtered by ``source``) from SVDQuantBypassLinear."""
     dm = getattr(getattr(model_patcher_or_dm, "model", model_patcher_or_dm), "diffusion_model", model_patcher_or_dm)
     if hasattr(dm, "diffusion_model"):
         dm = dm.diffusion_model
+    mods_fn = getattr(dm, "modules", None)
+    if not callable(mods_fn):
+        return 0
     removed = 0
-    for mod in dm.modules():
+    for mod in mods_fn():
         if isinstance(mod, SVDQuantBypassLinear):
-            removed += mod.clear_lora_adapters()
+            removed += mod.clear_lora_adapters(source=source)
+    if removed > 0:
+        dm._orbit_weight_epoch = int(getattr(dm, "_orbit_weight_epoch", 0)) + 1
     return removed

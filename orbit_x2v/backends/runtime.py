@@ -659,8 +659,15 @@ def register_host_memory_manager(manager: HostMemoryManager) -> None:
     _HOST_MANAGERS[key] = manager
 
 
+def _ensure_backend_plugins() -> None:
+    from ..plugins.discovery import ensure_plugins_discovered
+
+    ensure_plugins_discovered()
+
+
 def get_device_runtime(backend_or_device: int | str | torch.device | None = None) -> DeviceRuntime:
     """Resolve active or named DeviceRuntime ('auto', 'cuda:1', 'rocm:0', 'mps', 'cpu', int, or torch.device)."""
+    _ensure_backend_plugins()
     if backend_or_device is None or (isinstance(backend_or_device, str) and backend_or_device.strip().lower() == "auto"):
         ordered = sorted(_DEVICE_RUNTIMES.values(), key=lambda r: (-int(r.priority), r.backend_name))
         for rt in ordered:
@@ -677,6 +684,7 @@ def get_device_runtime(backend_or_device: int | str | torch.device | None = None
 
 def get_host_memory_manager(backend_or_device: str | torch.device | None = None) -> HostMemoryManager:
     """Resolve the HostMemoryManager matching a device or backend."""
+    _ensure_backend_plugins()
     rt = get_device_runtime(backend_or_device)
     mgr = _HOST_MANAGERS.get(rt.backend_name)
     if mgr is not None:

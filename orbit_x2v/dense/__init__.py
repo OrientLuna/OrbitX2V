@@ -1,5 +1,13 @@
 """Dense Pruned+SVDQuant MiniMax-H3 inference & ComfyUI-compatible loader."""
 
+from .block_protocol import (
+    BlockSequenceProtocol,
+    DualStreamBlockAdapter,
+    MiniMaxH3BlockAdapter,
+    SingleStreamBlockAdapter,
+    find_block_containers,
+    resolve_block_sequence_adapter,
+)
 from .fast_attention import DenseSageFP8Handle, install_dense_sage_fp8
 from .loader import SVDQuantBypassLinear, load_pruned_diffusion_model, validate_w3a8_int8_runtime
 from .parallel_loader import load_safetensors_parallel, read_safetensors_header
@@ -9,9 +17,16 @@ from .streaming import (
     MmapHostPinnedRegion,
     SequenceChunkedMLP,
     install_sequence_chunked_mlp,
+    measure_model_block_bytes,
 )
 
 __all__ = [
+    "BlockSequenceProtocol",
+    "DualStreamBlockAdapter",
+    "MiniMaxH3BlockAdapter",
+    "SingleStreamBlockAdapter",
+    "find_block_containers",
+    "resolve_block_sequence_adapter",
     "SVDQuantBypassLinear",
     "load_pruned_diffusion_model",
     "validate_w3a8_int8_runtime",
@@ -19,6 +34,7 @@ __all__ = [
     "read_safetensors_header",
     "SequenceChunkedMLP",
     "install_sequence_chunked_mlp",
+    "measure_model_block_bytes",
     "MmapHostPinnedRegion",
     "FixedSlotBlockStreamer",
     "DenseSageFP8Handle",

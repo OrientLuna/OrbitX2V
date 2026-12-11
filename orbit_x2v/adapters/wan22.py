@@ -10,7 +10,13 @@ from typing import Any, Literal
 import torch
 
 from ..dense.runner import resolve_keep_gpu_blocks
-from ..dense.streaming import FixedSlotBlockStreamer, _find_block_container, install_sequence_chunked_mlp
+from ..dense.streaming import (
+    FixedSlotBlockStreamer,
+    _find_block_container,
+    _move_module_to_device,
+    install_sequence_chunked_mlp,
+    measure_model_block_bytes,
+)
 
 
 @dataclass(frozen=True)
@@ -64,8 +70,6 @@ class Wan22DualExpertAdapter:
 
         self._active_name: Literal["high", "low"] | None = None
         self._active_streamer: FixedSlotBlockStreamer | None = None
-        self._active_hooks: list[Any] = []
-        self._hook_mode: bool = False
 
         self.handoff_count = 0
         self.handoff_ms: list[float] = []
@@ -96,55 +100,15 @@ class Wan22DualExpertAdapter:
         t_val = float(timestep.reshape(-1)[0].item()) if torch.is_tensor(timestep) else float(timestep)
         return "high" if t_val >= self.boundary_timestep else "low"
 
-    def _clear_hooks(self) -> None:
-        for h in self._active_hooks:
-            h.remove()
-        self._active_hooks.clear()
-        self._hook_mode = False
-
-    def _attach_generic_block_hooks(self, mod: torch.nn.Module, streamer: FixedSlotBlockStreamer) -> None:
-        """Drive FixedSlotBlockStreamer on modules that iterate ``blocks``/``transformer_blocks`` without ``_run_blocks``."""
-        blocks = streamer._blocks
-        if blocks is None or streamer.keep >= streamer.n_blocks:
-            return
-        self._hook_mode = True
-        keep = streamer.keep
-        n_blocks = streamer.n_blocks
-
-        def make_pre(idx: int):
-            def _pre(_blk: torch.nn.Module, _inputs: Any) -> None:
-                slot = idx % 2
-                cur_stream = self.runtime.current_stream(self.device) if self.has_streams else None
-                if self.has_streams and cur_stream is not None:
-                    cur_stream.wait_event(streamer.ev_h2d_done[slot])
-                if idx + 1 < n_blocks:
-                    streamer._fill_slot(idx + 1, (idx + 1) % 2)
-                streamer._bind_slot(idx, slot)
-
-            return _pre
-
-        def make_post(idx: int):
-            def _post(_blk: torch.nn.Module, _inputs: Any, _outputs: Any) -> None:
-                cur_stream = self.runtime.current_stream(self.device) if self.has_streams else None
-                if self.has_streams and cur_stream is not None:
-                    streamer.ev_compute_done[idx % 2].record(cur_stream)
-
-            return _post
-
-        for i in range(keep, n_blocks):
-            self._active_hooks.append(blocks[i].register_forward_pre_hook(make_pre(i)))
-            self._active_hooks.append(blocks[i].register_forward_hook(make_post(i)))
-
     def _deactivate_current(self) -> None:
         if self._active_name is None:
             return
         mod = self.experts[self._active_name]
-        self._clear_hooks()
         if self._active_streamer is not None:
             self._active_streamer.close()
             self._active_streamer = None
         if self.device.type != "cpu":
-            mod.to("cpu")
+            _move_module_to_device(mod, torch.device("cpu"))
             gc.collect()
             self.runtime.empty_cache()
         self._active_name = None
@@ -164,18 +128,22 @@ class Wan22DualExpertAdapter:
         _, blocks = _find_block_container(mod)
         n_blocks = len(blocks) if blocks is not None else 0
         if n_blocks > 0:
-            model_bytes = sum(t.numel() * t.element_size() for t in (*mod.parameters(), *mod.buffers()))
+            fixed_b, blk_b = measure_model_block_bytes(mod)
+            model_bytes = fixed_b + sum(blk_b)
             unet_size_gib = float(model_bytes) / (1024.0**3)
             keep = resolve_keep_gpu_blocks(
                 self.config.vram_budget_gb,
                 n_blocks,
                 self.config.keep_gpu_blocks,
                 unet_size_gib=(unet_size_gib if unet_size_gib > 0.0 else None),
+                block_bytes=blk_b,
+                fixed_bytes=fixed_b,
             )
         else:
             keep = 0
 
         if n_blocks > 0 and keep < n_blocks:
+            # FixedSlotBlockStreamer installs generic forward pre/post hooks automatically for non-_run_blocks DiTs.
             streamer = FixedSlotBlockStreamer(
                 mod,
                 keep_gpu_blocks=keep,
@@ -184,10 +152,8 @@ class Wan22DualExpertAdapter:
                 pack_workers=int(self.config.pack_workers),
             )
             self._active_streamer = streamer
-            if getattr(streamer, "_orig_run_blocks", None) is None:
-                self._attach_generic_block_hooks(mod, streamer)
         else:
-            mod.to(self.device)
+            _move_module_to_device(mod, self.device)
             self._active_streamer = None
 
         self._active_name = target
@@ -205,10 +171,8 @@ class Wan22DualExpertAdapter:
 
         mod = self.experts[target]
         st = self._active_streamer
-        if st is not None and self._hook_mode and st.keep < st.n_blocks:
-            st._fill_slot(st.keep, st.keep % 2)
         out = mod(*args, **kwargs)
-        if st is not None and self._hook_mode and self.has_streams and st.keep < st.n_blocks:
+        if st is not None and self.has_streams and st.keep < st.n_blocks and st.copy_stream is not None:
             cur = self.runtime.current_stream(self.device)
             if cur is not None:
                 cur.wait_stream(st.copy_stream)

@@ -57,6 +57,7 @@ def solve_dense_keep_gpu_blocks(
     act_gib: float,
     cuda_ctx_gib: float = 0.9,
     safety_margin_gib: float = 1.0,
+    block_skew_factor: float = 1.0,
 ) -> tuple[int, float]:
     """Solve analytically for OOM-safe ``keep_gpu_blocks`` and estimated peak VRAM (GiB)."""
     n_blk = max(1, int(num_blocks))
@@ -65,11 +66,12 @@ def solve_dense_keep_gpu_blocks(
         return n_blk, round(res_peak, 2)
 
     fixed_gib = 0.10 * float(unet_size_gib)
-    per_block_gib = (0.90 * float(unet_size_gib)) / float(n_blk)
+    per_block_gib = ((0.90 * float(unet_size_gib)) / float(n_blk)) * max(1.0, float(block_skew_factor))
     avail_for_blocks = float(usable_vram_gib) - fixed_gib - float(act_gib) - float(cuda_ctx_gib) - float(safety_margin_gib)
     raw_k = int(math.floor(avail_for_blocks / max(per_block_gib, 1e-4) - 2.5))
     k = max(0, min(n_blk - 1, raw_k))
-    stream_peak = fixed_gib + (k + 2.5) * per_block_gib + float(act_gib) + float(cuda_ctx_gib)
+    stream_weight = min(float(unet_size_gib), fixed_gib + (k + 2.5) * per_block_gib)
+    stream_peak = stream_weight + float(act_gib) + float(cuda_ctx_gib)
     return k, round(stream_peak, 2)
 
 
@@ -286,6 +288,7 @@ class UmaResidentStrategy(PolicyStrategyPlugin):
                 act_gib=act_gib,
                 cuda_ctx_gib=0.5,
                 safety_margin_gib=1.0,
+                block_skew_factor=(1.5 if workload.family_id == "hunyuan_video_dense" else 1.0),
             )
             est_peak = s_peak + os_headroom
             offload = keep < int(workload.num_blocks)
@@ -380,12 +383,14 @@ class DiscreteSingleGpuStrategy(PolicyStrategyPlugin):
                 )
             ]
 
+        skew = 1.5 if workload.family_id == "hunyuan_video_dense" else 1.0
         act_unchunked = estimate_dense_stage2_activation_gib(tokens, chunked_mlp=False)
         keep_raw, peak_raw = solve_dense_keep_gpu_blocks(
             dev.vram_total_gib,
             unet_size_gib=workload.unet_size_gib,
             num_blocks=workload.num_blocks,
             act_gib=act_unchunked,
+            block_skew_factor=skew,
         )
         act_chunked = estimate_dense_stage2_activation_gib(tokens, chunked_mlp=True)
         keep_chk, peak_chk = solve_dense_keep_gpu_blocks(
@@ -393,6 +398,7 @@ class DiscreteSingleGpuStrategy(PolicyStrategyPlugin):
             unet_size_gib=workload.unet_size_gib,
             num_blocks=workload.num_blocks,
             act_gib=act_chunked,
+            block_skew_factor=skew,
         )
 
         # Prefer full unchunked resident if it fits comfortably; otherwise pick higher keep_blocks / safer peak
@@ -800,6 +806,9 @@ def unregister_policy_strategy(name: str) -> bool:
 
 def list_policy_strategies() -> list[str]:
     """List registered policy strategy plugin names sorted by descending priority."""
+    from .discovery import ensure_plugins_discovered
+
+    ensure_plugins_discovered()
     ordered = sorted(_POLICY_STRATEGIES.values(), key=lambda s: (-int(s.priority), s.name))
     return [s.name for s in ordered]
 
@@ -809,6 +818,9 @@ def recommend_execution_plan(
     workload: ModelWorkloadSpec,
 ) -> list[ExecutionRecommendation]:
     """Evaluate all matching PolicyStrategyPlugin instances and rank OOM-safe candidates."""
+    from .discovery import ensure_plugins_discovered
+
+    ensure_plugins_discovered()
     ordered = sorted(_POLICY_STRATEGIES.values(), key=lambda s: (-int(s.priority), s.name))
     candidates: list[ExecutionRecommendation] = []
     for strat in ordered:
@@ -827,6 +839,54 @@ def recommend_best_plan(
     if not plans:
         return CpuOnlyFallbackStrategy().evaluate(hw, workload)[0]
     return plans[0]
+
+
+def evaluate_workload_admission(
+    hw: HardwareSnapshot,
+    workload: ModelWorkloadSpec,
+    contract: Any = None,
+    *,
+    fail_fast: bool = False,
+):
+    """Evaluate a ModelWorkloadSpec against the unified 4-state admission state machine."""
+    from ..runtime_primitives import StageFootprint, evaluate_pipeline_admission
+
+    tokens = estimate_latent_tokens(workload.width, workload.height, workload.num_frames)
+    act_gib = estimate_dense_stage2_activation_gib(tokens, chunked_mlp=False)
+    is_moe = workload.arch_type == "moe_dit"
+    dit_block_gib = None
+    if not is_moe and workload.num_blocks > 0:
+        dit_block_gib = float(workload.unet_size_gib) / float(workload.num_blocks)
+    stages = [
+        StageFootprint(
+            name="text_encoder",
+            weights_gib=float(workload.text_encoder_size_gib),
+            activations_gib=0.6,
+            scratch_gib=0.4,
+            streamable=(float(workload.text_encoder_size_gib) > 10.0),
+            min_resident_vram_gib=min(float(workload.text_encoder_size_gib) + 1.0, 5.5),
+            supports_tier3_disk=False,
+        ),
+        StageFootprint(
+            name="dit",
+            weights_gib=float(workload.unet_size_gib),
+            activations_gib=float(act_gib),
+            scratch_gib=0.6,
+            streamable=True,
+            supports_tier3_disk=bool(is_moe or workload.unet_size_gib > 18.0),
+            num_blocks=int(workload.num_blocks),
+            block_size_gib=dit_block_gib,
+        ),
+        StageFootprint(
+            name="vae",
+            weights_gib=float(workload.video_vae_size_gib) + float(workload.audio_vae_size_gib),
+            activations_gib=1.2,
+            scratch_gib=0.4,
+            streamable=False,
+            supports_tier3_disk=False,
+        ),
+    ]
+    return evaluate_pipeline_admission(hw, stages, contract, fail_fast=fail_fast)
 
 
 for _builtin_strategy in (

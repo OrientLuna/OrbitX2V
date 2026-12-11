@@ -13,6 +13,8 @@ from typing import Any, Literal
 import torch
 
 _COMMON_PREFIXES = ("model.diffusion_model.", "diffusion_model.", "transformer.")
+_DUAL_DOUBLE_RE = re.compile(r"(?:^|\.)double_blocks\.(\d+)\.")
+_DUAL_SINGLE_RE = re.compile(r"(?:^|\.)single_blocks\.(\d+)\.")
 _BLOCK_IDX_PATTERNS = (
     re.compile(r"(?:^|\.)blocks\.(\d+)\."),
     re.compile(r"(?:^|\.)transformer_blocks\.(\d+)\."),
@@ -111,6 +113,19 @@ def _extract_quant_formats(
             seen.add(tok)
             formats.append(tok)
 
+    def _add_normalized_format(raw_fmt: str) -> None:
+        tok = raw_fmt.strip().lower()
+        _add(tok)
+        if "int8_tensorwise" in tok or "int8_convrot" in tok or "convrot-int8" in tok or "convrot" in tok:
+            _add("int8_convrot")
+            _add("int8")
+        if "w4a8" in tok:
+            _add("w4a8")
+        if "nvfp4" in tok:
+            _add("nvfp4")
+        if "float8" in tok or "fp8" in tok:
+            _add("fp8")
+
     qmeta_raw = metadata.get("_quantization_metadata")
     if isinstance(qmeta_raw, str) and qmeta_raw.strip():
         try:
@@ -122,13 +137,13 @@ def _extract_quant_formats(
             if isinstance(layers, dict):
                 for spec in layers.values():
                     if isinstance(spec, dict) and spec.get("format"):
-                        _add(str(spec["format"]))
+                        _add_normalized_format(str(spec["format"]))
     elif isinstance(qmeta_raw, dict):
         layers = qmeta_raw.get("layers", {})
         if isinstance(layers, dict):
             for spec in layers.values():
                 if isinstance(spec, dict) and spec.get("format"):
-                    _add(str(spec["format"]))
+                    _add_normalized_format(str(spec["format"]))
 
     quant_raw = metadata.get("quantization")
     if isinstance(quant_raw, str) and quant_raw.strip():
@@ -148,9 +163,13 @@ def _extract_quant_formats(
     has_comfy_quant = any(k.endswith(".comfy_quant") for k in norm_keys)
     has_i8_scaled = "I8" in dtype_vals and any(k.endswith((".scale_weight", ".weight_scale")) for k in norm_keys)
     if has_i8_scaled:
+        has_other_quant = any(k in seen for k in ("w4a8", "w3a8_int8", "asym_w4a8_int8", "nvfp4", "fp8")) or any(
+            k.endswith((".weight_codebook", ".weight_s_rel", ".weight_scale_2")) for k in norm_keys
+        )
         # ComfyUI int8_convrot checkpoints serialize `.comfy_quant` alongside `I8` weights + `.weight_scale`.
-        if has_comfy_quant or (
-            "U8" in dtype_vals and any(k.startswith("blocks.") and dtypes.get(k) == "U8" for k in norm_keys)
+        if not has_other_quant and (
+            has_comfy_quant
+            or ("U8" in dtype_vals and any(k.startswith("blocks.") and dtypes.get(k) == "U8" for k in norm_keys))
         ):
             _add("int8_convrot")
         _add("int8")
@@ -176,14 +195,30 @@ def _extract_quant_formats(
 
 
 def _infer_num_blocks(norm_keys: set[str]) -> int:
+    max_double = -1
+    max_single = -1
     max_idx = -1
     for key in norm_keys:
+        md = _DUAL_DOUBLE_RE.search(key)
+        if md:
+            idx = int(md.group(1))
+            if idx > max_double:
+                max_double = idx
+            continue
+        ms = _DUAL_SINGLE_RE.search(key)
+        if ms:
+            idx = int(ms.group(1))
+            if idx > max_single:
+                max_single = idx
+            continue
         for pat in _BLOCK_IDX_PATTERNS:
             m = pat.search(key)
             if m:
                 idx = int(m.group(1))
                 if idx > max_idx:
                     max_idx = idx
+    if max_double >= 0:
+        return (max_double + 1) + (max_single + 1 if max_single >= 0 else 0)
     return max_idx + 1 if max_idx >= 0 else 0
 
 
@@ -708,6 +743,137 @@ class Magi2MoEFamilyPlugin(ModelFamilyPlugin):
         )
 
 
+class HunyuanVideoFamilyPlugin(ModelFamilyPlugin):
+    """Structural plugin for HunyuanVideo 13B and HunyuanVideo-1.5 (8.3B / 1080p SR) DiT weights."""
+
+    family_id = "hunyuan_video_dense"
+    display_name = "HunyuanVideo / HunyuanVideo-1.5 Dense DiT"
+    arch_type = "dense_dit"
+    priority = 85
+
+    def match_signature(self, sig: CheckpointSignature) -> float:
+        has_double = any("double_blocks." in k for k in sig.keys)
+        has_hy_specific = any(
+            "txt_in.individual_token_refiner." in k
+            or "img_in.proj." in k
+            or "cond_type_embedding" in k
+            or "byt5" in k
+            for k in sig.keys
+        )
+        if has_double and has_hy_specific:
+            return 0.94
+        return 0.0
+
+    def detect_subvariant(self, sig: CheckpointSignature) -> str:
+        size_gib = sig.total_bytes / (1024.0**3)
+        q_suf = f"_{sig.quant_formats[0]}" if sig.quant_formats else "_bf16"
+        img_in_shape = next(
+            (tuple(shape) for k, shape in sig.shapes.items() if k.endswith("img_in.proj.weight")),
+            (),
+        )
+        is_1080p_sr_channels = len(img_in_shape) >= 2 and int(img_in_shape[1]) == 98
+        if any("cond_type_embedding" in k or "byt5" in k for k in sig.keys) or (sig.num_blocks >= 50 and size_gib <= 16.5):
+            if (
+                is_1080p_sr_channels
+                or "1080p" in str(sig.metadata).lower()
+                or any("sr_" in k or "upsampler" in k for k in sig.keys)
+            ):
+                return f"hunyuan_15_1080p_sr{q_suf}"
+            return f"hunyuan_15_8b{q_suf}"
+        return f"hunyuan_13b{q_suf}"
+
+    def build_workload_spec(
+        self,
+        sig: CheckpointSignature,
+        *,
+        width: int = 1280,
+        height: int = 720,
+        num_frames: int = 81,
+    ) -> ModelWorkloadSpec:
+        size_gib = max(0.1, round(sig.total_bytes / (1024.0**3), 3))
+        variant = self.detect_subvariant(sig)
+        te_gib = 9.0 if "hunyuan_15_" in variant else 8.5
+        vae_gib = 2.4 if "hunyuan_15_" in variant else 0.5
+        return ModelWorkloadSpec(
+            family_id=self.family_id,
+            variant=variant,
+            arch_type="dense_dit",
+            unet_size_gib=size_gib,
+            num_blocks=sig.num_blocks or (54 if "hunyuan_15_" in variant else 60),
+            text_encoder_size_gib=te_gib,
+            video_vae_size_gib=vae_gib,
+            audio_vae_size_gib=0.0,
+            width=int(width),
+            height=int(height),
+            num_frames=int(num_frames),
+            supports_block_streaming=True,
+            supports_sage_fp8=False,
+            supports_step_cache=True,
+            supports_stage_isolation=True,
+        )
+
+
+class Ltx2FamilyPlugin(ModelFamilyPlugin):
+    """Structural plugin for Lightricks LTX-2 / LTX-2.3 / LTX-2.5 joint audio-video DiTs."""
+
+    family_id = "ltx2_av_dit"
+    display_name = "LTX-2 / LTX-2.5 Audio-Video DiT"
+    arch_type = "dense_dit"
+    priority = 85
+
+    def match_signature(self, sig: CheckpointSignature) -> float:
+        has_tr_blocks = any("transformer_blocks." in k for k in sig.keys)
+        has_av = any(
+            marker in k
+            for k in sig.keys
+            for marker in ("audio_patchify_proj", "audio_adaln_single", "video_to_audio", "audio_to_video")
+        )
+        if has_tr_blocks and has_av:
+            return 0.95
+        if has_tr_blocks and "ltx" in str(sig.metadata).lower():
+            return 0.90
+        return 0.0
+
+    def detect_subvariant(self, sig: CheckpointSignature) -> str:
+        fmts = set(sig.quant_formats)
+        if "nvfp4" in fmts:
+            return "ltx25_22b_nvfp4"
+        if "int8_convrot" in fmts or "int8" in fmts:
+            return "ltx25_22b_int8_convrot"
+        if "w4a8" in fmts or "asym_w4a8_int8" in fmts:
+            return "ltx25_22b_w4a8"
+        if "fp8" in fmts or "fp8_e4m3fn" in fmts:
+            return "ltx25_22b_fp8"
+        return "ltx25_22b_bf16"
+
+    def build_workload_spec(
+        self,
+        sig: CheckpointSignature,
+        *,
+        width: int = 1280,
+        height: int = 720,
+        num_frames: int = 97,
+    ) -> ModelWorkloadSpec:
+        size_gib = max(0.1, round(sig.total_bytes / (1024.0**3), 3))
+        return ModelWorkloadSpec(
+            family_id=self.family_id,
+            variant=self.detect_subvariant(sig),
+            arch_type="dense_dit",
+            unet_size_gib=size_gib,
+            num_blocks=sig.num_blocks or 48,
+            text_encoder_size_gib=14.3,
+            video_vae_size_gib=1.4,
+            audio_vae_size_gib=0.35,
+            width=int(width),
+            height=int(height),
+            num_frames=int(num_frames),
+            supports_block_streaming=True,
+            supports_sage_fp8=False,
+            supports_step_cache=True,
+            supports_stage_isolation=True,
+        )
+
+
 class Wan22FamilyPlugin(ModelFamilyPlugin):
     """Structural plugin for Wan2.1 / Wan2.2 dense / dual-expert DiT checkpoints."""
 
@@ -839,12 +1005,18 @@ def unregister_model_family(family_id: str) -> bool:
 
 def list_model_families() -> list[str]:
     """List registered model family IDs sorted by descending priority."""
+    from .discovery import ensure_plugins_discovered
+
+    ensure_plugins_discovered()
     ordered = sorted(_MODEL_FAMILIES.values(), key=lambda p: (-int(p.priority), p.family_id))
     return [p.family_id for p in ordered]
 
 
 def detect_model_family(sig: CheckpointSignature) -> tuple[ModelFamilyPlugin, float]:
     """Select the highest-scoring ModelFamilyPlugin from structural checkpoint metadata."""
+    from .discovery import ensure_plugins_discovered
+
+    ensure_plugins_discovered()
     ordered = sorted(_MODEL_FAMILIES.values(), key=lambda p: (-int(p.priority), p.family_id))
     best_plugin: ModelFamilyPlugin | None = None
     best_score = 0.0
@@ -969,6 +1141,54 @@ def get_builtin_workload_spec(
             supports_block_streaming=True,
             supports_sage_fp8=False,
         ),
+        "hunyuan_video_15_8b": ModelWorkloadSpec(
+            family_id="hunyuan_video_dense",
+            variant="hunyuan_15_8b_fp8",
+            arch_type="dense_dit",
+            unet_size_gib=7.76,
+            num_blocks=54,
+            text_encoder_size_gib=9.0,
+            video_vae_size_gib=2.35,
+            audio_vae_size_gib=0.0,
+            width=1280,
+            height=720,
+            num_frames=81,
+            supports_block_streaming=True,
+            supports_sage_fp8=False,
+            supports_step_cache=True,
+        ),
+        "hunyuan_video_15_1080p_sr": ModelWorkloadSpec(
+            family_id="hunyuan_video_dense",
+            variant="hunyuan_15_1080p_sr_fp8",
+            arch_type="dense_dit",
+            unet_size_gib=7.76,
+            num_blocks=54,
+            text_encoder_size_gib=9.0,
+            video_vae_size_gib=2.35,
+            audio_vae_size_gib=0.0,
+            width=1920,
+            height=1088,
+            num_frames=81,
+            supports_block_streaming=True,
+            supports_sage_fp8=False,
+            supports_step_cache=True,
+        ),
+        "ltx25_22b_int8": ModelWorkloadSpec(
+            family_id="ltx2_av_dit",
+            variant="ltx25_22b_int8_convrot",
+            arch_type="dense_dit",
+            unet_size_gib=20.03,
+            num_blocks=48,
+            text_encoder_size_gib=14.32,
+            video_vae_size_gib=1.37,
+            audio_vae_size_gib=0.34,
+            width=1280,
+            height=720,
+            num_frames=97,
+            supports_block_streaming=True,
+            supports_sage_fp8=False,
+            supports_step_cache=True,
+        ),
     }
     key = name.strip().lower()
     if key not in catalog:
@@ -999,8 +1219,31 @@ class LoRAMapperPlugin(ABC):
         """Return `{lora_base_key: (module_path, out_slice, swap_halves)}` mappings."""
 
 
+def _add_prefixed_aliases(
+    key_map: dict[str, tuple[str, tuple[int, int] | None, bool]],
+    base_name: str,
+    spec: tuple[str, tuple[int, int] | None, bool],
+) -> None:
+    """Register standard Diffusers/ComfyUI/PEFT/LyCORIS/OneTrainer prefix aliases for a module key."""
+    flat = base_name.replace(".", "_")
+    for alias in (
+        base_name,
+        f"diffusion_model.{base_name}",
+        f"model.diffusion_model.{base_name}",
+        f"transformer.{base_name}",
+        f"base_model.model.{base_name}",
+        f"unet.base_model.model.{base_name}",
+        f"model.{base_name}",
+        f"lora_unet_{flat}",
+        f"lora_unet__{flat}",
+        f"lycoris_{flat}",
+        f"lora_transformer_{flat}",
+    ):
+        key_map.setdefault(alias, spec)
+
+
 class GenericNativeLoRAMapper(LoRAMapperPlugin):
-    """Universal native / ComfyUI / SVDQuant-wrapped LoRA mapper matching any module tree."""
+    """Universal native / ComfyUI / PEFT / LyCORIS / SVDQuant-wrapped LoRA mapper matching any module tree."""
 
     name = "generic_native"
     priority = 100
@@ -1014,15 +1257,149 @@ class GenericNativeLoRAMapper(LoRAMapperPlugin):
         for mod_path in targets:
             clean_path = mod_path[:-5] if mod_path.endswith(".base") else mod_path
             flat = clean_path.replace(".", "_")
-            for alias in (
-                clean_path,
-                f"diffusion_model.{clean_path}",
-                f"model.diffusion_model.{clean_path}",
-                f"lora_unet_{flat}",
-                f"lora_unet_{flat}_base",
-                f"transformer.{clean_path}",
-            ):
-                key_map[alias] = (mod_path, None, False)
+            spec = (mod_path, None, False)
+            _add_prefixed_aliases(key_map, clean_path, spec)
+            key_map[f"lora_unet_{flat}_base"] = spec
+        return key_map
+
+
+class Wan22LoRAMapper(LoRAMapperPlugin):
+    """Maps Diffusers/Musubi-Tuner/WanFun LoRA keys onto ComfyUI Wan2.1/Wan2.2 attention & FFN targets."""
+
+    name = "wan22"
+    priority = 85
+
+    def build_key_map(
+        self,
+        dm: torch.nn.Module,
+        targets: dict[str, torch.nn.Module],
+    ) -> dict[str, tuple[str, tuple[int, int] | None, bool]]:
+        key_map: dict[str, tuple[str, tuple[int, int] | None, bool]] = {}
+        pat = re.compile(
+            r"^(blocks\.\d+)\.(self_attn\.(?:q|k|v|o)|cross_attn\.(?:q|k|v|o|k_img|v_img)|ffn\.(?:0|2))$"
+        )
+        direct_to_diff = {
+            "self_attn.q": "attn1.to_q",
+            "self_attn.k": "attn1.to_k",
+            "self_attn.v": "attn1.to_v",
+            "self_attn.o": "attn1.to_out.0",
+            "cross_attn.q": "attn2.to_q",
+            "cross_attn.k": "attn2.to_k",
+            "cross_attn.v": "attn2.to_v",
+            "cross_attn.o": "attn2.to_out.0",
+            "cross_attn.k_img": "attn2.add_k_proj",
+            "cross_attn.v_img": "attn2.add_v_proj",
+            "ffn.0": "ffn.net.0.proj",
+            "ffn.2": "ffn.net.2",
+        }
+        for mod_path in targets:
+            clean_path = mod_path[:-5] if mod_path.endswith(".base") else mod_path
+            m = pat.fullmatch(clean_path)
+            if not m:
+                continue
+            blk_prefix, leaf = m.group(1), m.group(2)
+            diff_leaf = direct_to_diff[leaf]
+            spec = (mod_path, None, False)
+            _add_prefixed_aliases(key_map, f"{blk_prefix}.{diff_leaf}", spec)
+            # Also support WanVideoWrapper / DiffSynth `.net.0` without `.proj`
+            if leaf == "ffn.0":
+                _add_prefixed_aliases(key_map, f"{blk_prefix}.ffn.net.0", spec)
+        return key_map
+
+
+class HunyuanVideoLoRAMapper(LoRAMapperPlugin):
+    """Maps diffusion-pipe/Musubi/Diffusers LoRA keys onto HunyuanVideo 13B / 1.5 double & single blocks."""
+
+    name = "hunyuan_video"
+    priority = 84
+
+    def build_key_map(
+        self,
+        dm: torch.nn.Module,
+        targets: dict[str, torch.nn.Module],
+    ) -> dict[str, tuple[str, tuple[int, int] | None, bool]]:
+        key_map: dict[str, tuple[str, tuple[int, int] | None, bool]] = {}
+        pat_dbl = re.compile(r"^(double_blocks\.(\d+))\.(.+)$")
+        pat_sgl = re.compile(r"^(single_blocks\.(\d+))\.(.+)$")
+        for mod_path, mod in targets.items():
+            clean_path = mod_path[:-5] if mod_path.endswith(".base") else mod_path
+            spec = (mod_path, None, False)
+
+            # diffusion-pipe / Musubi-Tuner underscore/fc normalization matching comfy/lora.py:298-309
+            dp_alias = (
+                clean_path.replace("_mod.lin", "_mod.linear")
+                .replace("_attn.qkv", "_attn_qkv")
+                .replace("_attn.proj", "_attn_proj")
+                .replace("mlp.0", "mlp.fc1")
+                .replace("mlp.2", "mlp.fc2")
+                .replace(".modulation.lin", ".modulation.linear")
+            )
+            if dp_alias != clean_path:
+                _add_prefixed_aliases(key_map, dp_alias, spec)
+
+            m_d = pat_dbl.fullmatch(clean_path)
+            if m_d:
+                dbl_prefix, blk_idx, rest = m_d.group(1), m_d.group(2), m_d.group(3)
+                out_f = int(getattr(mod, "out_features", 0))
+                if rest in ("img_attn.qkv", "txt_attn.qkv") and out_f > 0 and out_f % 3 == 0:
+                    third = out_f // 3
+                    is_img = rest.startswith("img_attn")
+                    for sl_idx, qkv_ch in enumerate(("q", "k", "v")):
+                        sl_spec = (mod_path, (sl_idx * third, third), False)
+                        _add_prefixed_aliases(key_map, f"{dbl_prefix}.{rest[:-4]}.to_{qkv_ch}", sl_spec)
+                        if is_img:
+                            _add_prefixed_aliases(key_map, f"transformer_blocks.{blk_idx}.attn.to_{qkv_ch}", sl_spec)
+                        else:
+                            _add_prefixed_aliases(
+                                key_map, f"transformer_blocks.{blk_idx}.attn.add_{qkv_ch}_proj", sl_spec
+                            )
+                elif rest == "img_attn.proj":
+                    _add_prefixed_aliases(key_map, f"transformer_blocks.{blk_idx}.attn.to_out.0", spec)
+                elif rest == "txt_attn.proj":
+                    _add_prefixed_aliases(key_map, f"transformer_blocks.{blk_idx}.attn.to_add_out", spec)
+                continue
+
+            m_s = pat_sgl.fullmatch(clean_path)
+            if m_s and m_s.group(3) == "linear1":
+                sgl_prefix = m_s.group(1)
+                in_f = int(getattr(mod, "in_features", 0))
+                out_f = int(getattr(mod, "out_features", 0))
+                if in_f > 0 and out_f >= 3 * in_f:
+                    qkv_spec = (mod_path, (0, 3 * in_f), False)
+                    _add_prefixed_aliases(key_map, f"{sgl_prefix}.linear1_qkv", qkv_spec)
+                    for sl_idx, qkv_ch in enumerate(("q", "k", "v")):
+                        _add_prefixed_aliases(
+                            key_map,
+                            f"{sgl_prefix}.linear1_to_{qkv_ch}",
+                            (mod_path, (sl_idx * in_f, in_f), False),
+                        )
+        return key_map
+
+
+class Ltx2LoRAMapper(LoRAMapperPlugin):
+    """Maps Diffusers/ComfyUI/PEFT/LyCORIS LoRA keys onto LTX-2 / LTX-2.5 audio-video DiT blocks."""
+
+    name = "ltx2"
+    priority = 83
+
+    def build_key_map(
+        self,
+        dm: torch.nn.Module,
+        targets: dict[str, torch.nn.Module],
+    ) -> dict[str, tuple[str, tuple[int, int] | None, bool]]:
+        key_map: dict[str, tuple[str, tuple[int, int] | None, bool]] = {}
+        pat = re.compile(r"^transformer_blocks\.(\d+)\.(.+)$")
+        for mod_path in targets:
+            clean_path = mod_path[:-5] if mod_path.endswith(".base") else mod_path
+            m = pat.fullmatch(clean_path)
+            if not m:
+                continue
+            blk_idx, rest = m.group(1), m.group(2)
+            spec = (mod_path, None, False)
+            rest_variants = {rest, rest.replace(".to_out.0", ".to_out"), rest.replace(".net.0.proj", ".net.0")}
+            for rv in rest_variants:
+                _add_prefixed_aliases(key_map, f"transformer_blocks.{blk_idx}.{rv}", spec)
+                _add_prefixed_aliases(key_map, f"blocks.{blk_idx}.{rv}", spec)
         return key_map
 
 
@@ -1059,21 +1436,16 @@ class MiniMaxH3DiffusersLoRAMapper(LoRAMapperPlugin):
                 third = int(mod.out_features) // 3
                 for sl_idx, qkv_name in enumerate(("to_q", "to_k", "to_v")):
                     spec = (mod_path, (sl_idx * third, third), False)
-                    key_map[f"{diff_base}.attn.{qkv_name}"] = spec
-                    key_map[f"{short_base}.attn.{qkv_name}"] = spec
-                    key_map[f"lora_unet_{short_base.replace('.', '_')}_attn_{qkv_name}"] = spec
+                    _add_prefixed_aliases(key_map, f"{short_base}.attn.{qkv_name}", spec)
             elif leaf == "attn.out_proj":
                 spec = (mod_path, None, False)
-                key_map[f"{diff_base}.attn.to_out.0"] = spec
-                key_map[f"{short_base}.attn.to_out.0"] = spec
+                _add_prefixed_aliases(key_map, f"{short_base}.attn.to_out.0", spec)
             elif leaf == "mlp.fc1":
                 spec = (mod_path, None, True)
-                key_map[f"{diff_base}.ff.net.0.proj"] = spec
-                key_map[f"{short_base}.ff.net.0.proj"] = spec
+                _add_prefixed_aliases(key_map, f"{short_base}.ff.net.0.proj", spec)
             elif leaf == "mlp.fc2":
                 spec = (mod_path, None, False)
-                key_map[f"{diff_base}.ff.net.2"] = spec
-                key_map[f"{short_base}.ff.net.2"] = spec
+                _add_prefixed_aliases(key_map, f"{short_base}.ff.net.2", spec)
         return key_map
 
 
@@ -1106,9 +1478,7 @@ class GenericFusedQKVLoRAMapper(LoRAMapperPlugin):
                 spec = (mod_path, (sl_idx * third, third), False)
                 for suffix in (to_name, proj_name):
                     base_k = f"{attn_prefix}.{suffix}"
-                    key_map[base_k] = spec
-                    key_map[f"diffusion_model.{base_k}"] = spec
-                    key_map[f"transformer.{base_k}"] = spec
+                    _add_prefixed_aliases(key_map, base_k, spec)
         return key_map
 
 
@@ -1130,6 +1500,9 @@ def unregister_lora_mapper(name: str) -> bool:
 
 def list_lora_mappers() -> list[str]:
     """List registered LoRA mapper plugin names ordered by descending priority."""
+    from .discovery import ensure_plugins_discovered
+
+    ensure_plugins_discovered()
     ordered = sorted(_LORA_MAPPERS.values(), key=lambda p: (-int(p.priority), p.name))
     return [p.name for p in ordered]
 
@@ -1139,6 +1512,9 @@ def build_lora_key_map_from_plugins(
 ) -> dict[str, tuple[str, tuple[int, int] | None, bool]]:
     """Aggregate LoRA key mappings across all registered LoRAMapperPlugin instances."""
     from ..dense.loader import _iter_linear_targets
+    from .discovery import ensure_plugins_discovered
+
+    ensure_plugins_discovered()
 
     dm = getattr(getattr(model_or_dm, "model", model_or_dm), "diffusion_model", model_or_dm)
     if hasattr(dm, "diffusion_model"):
@@ -1158,6 +1534,8 @@ for _builtin_family in (
     MiniMaxH3FamilyPlugin(),
     LingBotMoEFamilyPlugin(),
     Magi2MoEFamilyPlugin(),
+    HunyuanVideoFamilyPlugin(),
+    Ltx2FamilyPlugin(),
     Wan22FamilyPlugin(),
     GenericDiTFamilyPlugin(),
 ):
@@ -1165,6 +1543,9 @@ for _builtin_family in (
 
 for _builtin_mapper in (
     GenericNativeLoRAMapper(),
+    Wan22LoRAMapper(),
+    HunyuanVideoLoRAMapper(),
+    Ltx2LoRAMapper(),
     MiniMaxH3DiffusersLoRAMapper(),
     GenericFusedQKVLoRAMapper(),
 ):

@@ -17,6 +17,7 @@ import torch
 
 from .backends.runtime import CudaHostMemoryManager, PAGE_SIZE, align_page_bytes as align_page
 
+POSIX_FADV_SEQUENTIAL = 2
 POSIX_FADV_DONTNEED = 4
 
 _LIBC_LOCK = threading.Lock()
@@ -39,15 +40,15 @@ def _get_libc() -> ctypes.CDLL | None:
     return _LIBC
 
 
-def fadvise_dontneed(path: str | Path) -> bool:
-    """Advise the OS kernel to drop cached pages for ``path`` (POSIX Linux)."""
+def _posix_fadvise(path: str | Path, advice: int) -> bool:
+    """Invoke Linux posix_fadvise(fd, 0, 0, advice) safely on ``path``."""
     libc = _get_libc()
     if libc is None or not hasattr(libc, "posix_fadvise"):
         return False
     fd = -1
     try:
         fd = os.open(os.fspath(path), os.O_RDONLY)
-        rc = int(libc.posix_fadvise(ctypes.c_int(fd), ctypes.c_longlong(0), ctypes.c_longlong(0), ctypes.c_int(POSIX_FADV_DONTNEED)))
+        rc = int(libc.posix_fadvise(ctypes.c_int(fd), ctypes.c_longlong(0), ctypes.c_longlong(0), ctypes.c_int(int(advice))))
         return rc == 0
     except OSError:
         return False
@@ -57,6 +58,16 @@ def fadvise_dontneed(path: str | Path) -> bool:
                 os.close(fd)
             except OSError:
                 pass
+
+
+def fadvise_dontneed(path: str | Path) -> bool:
+    """Advise the OS kernel to drop cached pages for ``path`` (POSIX Linux)."""
+    return _posix_fadvise(path, POSIX_FADV_DONTNEED)
+
+
+def fadvise_sequential(path: str | Path) -> bool:
+    """Advise the OS kernel to aggressively readahead ``path`` for sequential disk streaming."""
+    return _posix_fadvise(path, POSIX_FADV_SEQUENTIAL)
 
 
 def malloc_trim(pad: int = 0) -> bool:

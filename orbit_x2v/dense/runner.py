@@ -187,6 +187,8 @@ def resolve_keep_gpu_blocks(
     height: int = 576,
     length: int = 124,
     chunked_mlp: bool = False,
+    block_bytes: Sequence[int] | None = None,
+    fixed_bytes: int | None = None,
 ) -> int:
     """Resolve how many DiT blocks stay GPU-resident before 2-slot FixedSlotBlockStreamer takes over."""
     n = max(0, int(n_blocks))
@@ -200,6 +202,26 @@ def resolve_keep_gpu_blocks(
         return max(0, min(int(keep_gpu_blocks), n))
     if runtime_paradigm == "uma_resident":
         return n
+    if block_bytes is not None and len(block_bytes) == n and n > 0 and sum(int(x) for x in block_bytes) > 0:
+        from ..plugins.recommender import estimate_dense_stage2_activation_gib, estimate_latent_tokens
+
+        tokens = estimate_latent_tokens(width, height, length)
+        act_gib = estimate_dense_stage2_activation_gib(tokens, chunked_mlp=bool(chunked_mlp))
+        usable_gib = max(1.0, float(vram_budget_gb) - 0.5)
+        weight_budget_b = max(0.0, (usable_gib - act_gib - 1.25) * (1024.0**3))
+        fx = max(0, int(fixed_bytes or 0))
+        blk_b = [max(0, int(x)) for x in block_bytes]
+        if fx + sum(blk_b) <= weight_budget_b:
+            return n
+        prefix_sum = 0
+        best_k = 0
+        for k in range(n):
+            max_tail = max(blk_b[k:])
+            needed = fx + prefix_sum + 2 * max_tail
+            if needed <= weight_budget_b:
+                best_k = k
+            prefix_sum += blk_b[k]
+        return max(0, min(best_k, n))
     if unet_size_gib is not None and float(unet_size_gib) > 0.0 and n > 0:
         from ..plugins.recommender import (
             estimate_dense_stage2_activation_gib,
@@ -263,6 +285,14 @@ class MiniMaxH3Runner:
         stage1_vram_budget_gb: float | None = None,
         fast_disk: bool | None = None,
         device: int | str | torch.device = 0,
+        budget_contract: Any | None = None,
+        strict_admission: bool = False,
+        text_encoder_mode: str = "fidelity_32b",
+        preserve_fidelity: bool = True,
+        donor_model_path: str | Path | None = None,
+        projection_path: str | Path | None = None,
+        projection_mlp_act: str = "gelu",
+        weight_quant: str = "auto",
     ) -> None:
         from ..backends.runtime import get_device_runtime
 
@@ -272,6 +302,14 @@ class MiniMaxH3Runner:
         self.resident = bool(resident)
         self.stage1_vram_budget_gb = float(stage1_vram_budget_gb) if stage1_vram_budget_gb is not None else None
         self.fast_disk = fast_disk
+        self.budget_contract = budget_contract
+        self.strict_admission = bool(strict_admission)
+        self.text_encoder_mode = str(text_encoder_mode)
+        self.preserve_fidelity = bool(preserve_fidelity)
+        self.donor_model_path = Path(donor_model_path).resolve() if donor_model_path else None
+        self.projection_path = Path(projection_path).resolve() if projection_path else None
+        self.projection_mlp_act = str(projection_mlp_act)
+        self.weight_quant = str(weight_quant)
         self.runtime = get_device_runtime(device if device is not None else "auto")
         self.device = self.runtime.normalize_device(device)
         self.device_index = int(self.device.index) if self.device.index is not None else 0
@@ -688,6 +726,31 @@ class MiniMaxH3Runner:
         std_vae_file = Path(video_vae_path).resolve() if video_vae_path else _resolve_model_file("vae", video_vae_name)
         audio_vae_file = _resolve_model_file("vae", audio_vae_name)
 
+        from .text_encoder import LightweightPlatoClipProxy, Stage1EncodeConfig, enforce_stage1_mode_policy
+
+        te_mode = str(self.text_encoder_mode)
+        if te_mode not in ("fidelity_32b", "lightweight_plato"):
+            raise ValueError(f"Unsupported text_encoder_mode={te_mode!r}; expected 'fidelity_32b' or 'lightweight_plato'.")
+        s1_cfg = Stage1EncodeConfig(
+            mode=te_mode,  # type: ignore[arg-type]
+            preserve_fidelity=bool(self.preserve_fidelity),
+            clip_path=clip_file,
+            donor_model_path=self.donor_model_path,
+            projection_path=self.projection_path,
+            mlp_act=self.projection_mlp_act,  # type: ignore[arg-type]
+            weight_quant=self.weight_quant,  # type: ignore[arg-type]
+            vram_budget_gib=float(self.stage1_vram_budget_gb or self.vram_budget_gb),
+            ram_budget_gib=(
+                getattr(self.budget_contract, "ram_budget_gib", None)
+                if self.budget_contract is not None
+                else None
+            ),
+            device=self.device,
+        )
+        if self.strict_admission or self.budget_contract is not None or (te_mode == "fidelity_32b" and self.preserve_fidelity):
+            if self.strict_admission:
+                enforce_stage1_mode_policy(s1_cfg, contract=self.budget_contract)
+
         # Stage 1: Qwen3-VL text/vision encode + keyframe/ref VAE encode (reserve extra VRAM on physical 16G GPUs)
         t1 = time.perf_counter()
         if not self.resident:
@@ -702,13 +765,16 @@ class MiniMaxH3Runner:
             _apply_comfy_reserve_vram_gb(s1_reserve)
         self.runtime.reset_peak_memory_stats(self.device)
         try:
-            clip = self._get_clip(clip_name, clip_path=clip_path)
-            if not self.resident and clip_file is not None:
-                from .loader import _should_drop_page_cache
-                from ..pinned_memory import fadvise_dontneed
+            if te_mode == "lightweight_plato":
+                clip = LightweightPlatoClipProxy(s1_cfg)
+            else:
+                clip = self._get_clip(clip_name, clip_path=clip_path)
+                if not self.resident and clip_file is not None:
+                    from .loader import _should_drop_page_cache
+                    from ..pinned_memory import fadvise_dontneed
 
-                if _should_drop_page_cache(clip_file):
-                    fadvise_dontneed(clip_file)
+                    if _should_drop_page_cache(clip_file):
+                        fadvise_dontneed(clip_file)
             video_vae = self._get_std_video_vae(video_vae_name, video_vae_path=video_vae_path)
             if not self.resident and std_vae_file is not None:
                 from .loader import _should_drop_page_cache
@@ -783,7 +849,7 @@ class MiniMaxH3Runner:
 
         _, blocks_raw = _find_block_container(dm)
         blocks = blocks_raw if blocks_raw is not None else []
-        if blocks and (eff_chunk_size > 0 or any(hasattr(getattr(blocks[0], a, None), "chunk_size") for a in ("mlp", "ffn", "ff"))):
+        if blocks and (eff_chunk_size > 0 or any(hasattr(getattr(blocks[0], a, None), "chunk_size") for a in ("mlp", "ffn", "ff", "audio_ff", "img_mlp", "txt_mlp"))):
             install_sequence_chunked_mlp(model_patcher, chunk_size=eff_chunk_size)
         n_blocks = len(blocks)
         unet_size_gib = unet_p.stat().st_size / (1024.0**3) if unet_p.exists() else None
@@ -1033,7 +1099,7 @@ class MiniMaxH3Runner:
 
         _, blocks_raw = _find_block_container(dm)
         blocks = blocks_raw if blocks_raw is not None else []
-        if blocks and (eff_chunk_size > 0 or any(hasattr(getattr(blocks[0], a, None), "chunk_size") for a in ("mlp", "ffn", "ff"))):
+        if blocks and (eff_chunk_size > 0 or any(hasattr(getattr(blocks[0], a, None), "chunk_size") for a in ("mlp", "ffn", "ff", "audio_ff", "img_mlp", "txt_mlp"))):
             install_sequence_chunked_mlp(model_patcher, chunk_size=eff_chunk_size)
         n_blocks = len(blocks)
         unet_size_gib = unet_p.stat().st_size / (1024.0**3) if unet_p.exists() else None
