@@ -103,6 +103,7 @@ def _preset_entry_point(cfg: dict[str, Any], preset_stem: str) -> str:
 
 def _cmd_info(_args: argparse.Namespace) -> None:
     from . import __version__
+    from .runtime_primitives import BACKEND_SUPPORT_STATUS
 
     cfg_dir = _find_configs_dir()
     all_presets = sorted(p.name for p in cfg_dir.glob("*.json")) if cfg_dir is not None else []
@@ -124,6 +125,9 @@ def _cmd_info(_args: argparse.Namespace) -> None:
     payload: dict[str, Any] = {
         "package": "orbit-x2v",
         "version": __version__,
+        "backend_support_status": dict(BACKEND_SUPPORT_STATUS),
+        "non_cuda_notice": "Non-CUDA accelerator backends (ROCm/NPU/MPS/XPU) are currently unavailable (abstraction layer only; planned on long-term roadmap).",
+        "moe_scope_notice": "MoE support covers validated model adapters with manual verification rather than universal zero-code MoE execution.",
         "presets": presets,
         "experimental_presets": experimental,
         "preset_routes": preset_routes,
@@ -373,8 +377,13 @@ def _cmd_probe(args: argparse.Namespace) -> None:
             "candidates": [r.to_dict() for r in ranked],
         }
 
+    from .runtime_primitives import BACKEND_SUPPORT_STATUS
+
     out: dict[str, Any] = {
         "hardware": hw.to_dict(),
+        "backend_support_status": dict(BACKEND_SUPPORT_STATUS),
+        "non_cuda_notice": "Non-CUDA accelerator backends (ROCm/NPU/MPS/XPU) are currently unavailable (abstraction layer only; planned on long-term roadmap).",
+        "moe_scope_notice": "MoE support covers validated model adapters with manual verification rather than universal zero-code MoE execution.",
         "plugins": {
             "accelerator_probes": list_accelerator_probes(),
             "policy_strategies": list_policy_strategies(),
@@ -406,6 +415,9 @@ def _cmd_probe(args: argparse.Namespace) -> None:
 
     if getattr(args, "human", False):
         print(f"[OrbitX2V Probe] backend={hw.backend} vendor={hw.vendor} topology={hw.topology_kind}")
+        if hw.backend != "cuda":
+            print("  notice: Non-CUDA accelerator backends (ROCm/NPU/MPS/XPU) are currently unavailable (roadmap abstraction only).")
+        print("  scope: MoE adapters are manually verified per model family; CUDA runtime is primary.")
         if hw.heterogeneity_reason:
             print(f"  topology_note: {hw.heterogeneity_reason}")
         print(
@@ -1009,6 +1021,7 @@ def _cmd_magi2_plan(args: argparse.Namespace) -> None:
 
 def main() -> None:
     from . import __version__
+    from .runtime_primitives import BACKEND_SUPPORT_STATUS
 
     parser = argparse.ArgumentParser(
         prog="orbit-x2v",
