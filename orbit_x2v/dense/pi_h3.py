@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import dataclasses
 import importlib
 import importlib.machinery
 import importlib.util
 import json
+import logging
 import math
 import os
+import re
 import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -257,6 +260,180 @@ def _import_piflow_submodules(comfyui_root: str | Path | None = None) -> tuple[A
     return lakon_loaders, loader_utils, mm_dwd, dwd_head
 
 
+_LORA_A_SUFFIXES = (
+    ".lora_A.default.weight",
+    ".lora_down.weight",
+    ".lora_A.weight",
+    ".lora_A",
+)
+_LORA_B_SUFFIXES = (
+    ".lora_B.default.weight",
+    ".lora_up.weight",
+    ".lora_B.weight",
+    ".lora_B",
+)
+_BLOCK_LORA_RE = re.compile(
+    r"^(?:transformer\.)?transformer_blocks\.(\d+)\.(ff\.net\.0\.proj|ff\.net\.2|attn\.to_out\.0|attn\.to_q|attn\.to_k|attn\.to_v)$"
+)
+_REFINER_LORA_RE = re.compile(
+    r"^(?:transformer\.)?token_refiner\.refiner_blocks\.(\d+)\.(ff\.net\.0\.proj|ff\.net\.2|attn\.to_out\.0|attn\.to_q|attn\.to_k|attn\.to_v)$"
+)
+
+
+def _split_lora_prefix(key: str) -> tuple[str, str] | None:
+    for suffix in _LORA_SUFFIXES:
+        if key.endswith(suffix):
+            return key[: -len(suffix)], suffix
+    return None
+
+
+def _resolve_dm_module(dm: Any, mod_path: str) -> Any | None:
+    cur = dm
+    for part in mod_path.split("."):
+        try:
+            cur = cur[int(part)] if part.isdigit() else getattr(cur, part)
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+            return None
+    return cur
+
+
+def _lora_prefix_target(prefix: str) -> tuple[str, int, str | None] | None:
+    m_blk = _BLOCK_LORA_RE.match(prefix)
+    m_ref = None if m_blk else _REFINER_LORA_RE.match(prefix)
+    m = m_blk or m_ref
+    if m is None:
+        return None
+    idx = m.group(1)
+    leaf = m.group(2)
+    base = f"blocks.{idx}" if m_blk else f"token_refiner.blocks.{idx}"
+    if leaf == "ff.net.0.proj":
+        return f"{base}.mlp.fc1", 1, idx if m_blk else None
+    if leaf == "ff.net.2":
+        return f"{base}.mlp.fc2", 1, idx if m_blk else None
+    if leaf == "attn.to_out.0":
+        return f"{base}.attn.out_proj", 1, idx if m_blk else None
+    return f"{base}.attn.qkv_proj", 3, idx if m_blk else None
+
+
+def _check_and_filter_lora_shapes(
+    adapter_sd: dict[str, torch.Tensor],
+    dm: Any,
+    *,
+    skip_mismatched_lora: bool = False,
+) -> tuple[dict[str, torch.Tensor], list[str]]:
+    """Verify Diffusers LoRA tensors match target MiniMax-H3 module widths (detecting pruned MLPs)."""
+    if dm is None:
+        return dict(adapter_sd), []
+
+    groups: dict[str, dict[str, torch.Tensor]] = {}
+    prefix_keys: dict[str, list[str]] = {}
+    for k, v in adapter_sd.items():
+        sp = _split_lora_prefix(k)
+        if sp is None:
+            continue
+        prefix, suffix = sp
+        prefix_keys.setdefault(prefix, []).append(k)
+        grp = groups.setdefault(prefix, {})
+        if suffix in _LORA_A_SUFFIXES:
+            grp["A"] = v
+        elif suffix in _LORA_B_SUFFIXES:
+            grp["B"] = v
+
+    mismatches: list[tuple[str, str, str | None, int, int, int | None, int | None]] = []
+    for prefix, grp in groups.items():
+        tgt = _lora_prefix_target(prefix)
+        if tgt is None:
+            continue
+        mod_path, div_out, blk_idx = tgt
+        mod = _resolve_dm_module(dm, mod_path)
+        if mod is None:
+            continue
+        exp_out = getattr(mod, "out_features", None)
+        exp_in = getattr(mod, "in_features", None)
+        if exp_out is None or exp_in is None:
+            w = getattr(mod, "weight", None)
+            if isinstance(w, torch.Tensor) and w.ndim == 2:
+                exp_out, exp_in = int(w.shape[0]), int(w.shape[1])
+            else:
+                continue
+        exp_out_i = int(exp_out) // div_out
+        exp_in_i = int(exp_in)
+        down_in = int(grp["A"].shape[1]) if "A" in grp and grp["A"].ndim == 2 else None
+        up_out = int(grp["B"].shape[0]) if "B" in grp and grp["B"].ndim == 2 else None
+        if (down_in is not None and down_in != exp_in_i) or (up_out is not None and up_out != exp_out_i):
+            mismatches.append((prefix, mod_path, blk_idx, exp_out_i, exp_in_i, up_out, down_in))
+
+    if not mismatches:
+        return dict(adapter_sd), []
+
+    blk_nums = sorted({int(m[2]) for m in mismatches if m[2] is not None})
+    blk_desc = f"blocks {blk_nums[0]}..{blk_nums[-1]} ({len(blk_nums)} blocks)" if blk_nums else f"{len(mismatches)} modules"
+    sample_prefix, sample_mod, _, e_out, e_in, a_out, a_in = mismatches[0]
+    if not skip_mismatched_lora:
+        raise ValueError(
+            f"pi-H3 LoRA shape mismatch on {len(mismatches)} module(s) across {blk_desc} "
+            f"(e.g. '{sample_mod}': base=(out={e_out}, in={e_in}) vs adapter '{sample_prefix}'=(out={a_out}, in={a_in})). "
+            "pi-H3 adapters target unpruned ffn_dim=14336 blocks (such as MiniMini-H3-FL2VA), whereas pruned Ref2VA "
+            "checkpoints narrow middle MLP blocks (e.g. ffn_dim=8960). Pass --pi-h3-skip-mismatched-lora "
+            "(skip_mismatched_lora=True) to skip mismatched layers for experimental partial runs.\n"
+            f"[中文提示] 检测到 {len(mismatches)} 个模块（{blk_desc}）LoRA 维度不匹配：该剪枝模型中间层 FFN 宽度已缩窄，"
+            "而 pi-H3 为未剪枝全宽 (ffn_dim=14336，如 MiniMini-H3-FL2VA) 训练；如需实验性跳过不匹配层，"
+            "请显式传入 `--pi-h3-skip-mismatched-lora`。"
+        )
+
+    drop_keys: set[str] = set()
+    for prefix, *_ in mismatches:
+        drop_keys.update(prefix_keys.get(prefix, ()))
+    filtered = {k: v for k, v in adapter_sd.items() if k not in drop_keys}
+    warn_msg = (
+        f"Skipped {len(mismatches)} shape-mismatched pi-H3 LoRA module(s) across {blk_desc} "
+        f"(e.g. '{sample_mod}': base=({e_out}, {e_in}) vs adapter=({a_out}, {a_in}))."
+    )
+    logging.warning(warn_msg)
+    return filtered, [warn_msg]
+
+
+def _materialize_runner_set_patches(patched_mp: Any) -> int:
+    """Apply non-LoRA `'set'` weight patches in-place onto `diffusion_model` for streamed runner execution."""
+    dm = getattr(getattr(patched_mp, "model", None), "diffusion_model", None)
+    patches = getattr(patched_mp, "patches", None)
+    if dm is None or not isinstance(patches, dict):
+        return 0
+    applied = 0
+    for patch_key in list(patches.keys()):
+        entries = patches.get(patch_key) or []
+        if len(entries) != 1:
+            continue
+        entry = entries[0]
+        if not (isinstance(entry, tuple) and len(entry) >= 2 and entry[1][0] == "set"):
+            continue
+        strength = float(entry[0])
+        if strength != 1.0:
+            continue
+        val_tuple = entry[1][1]
+        if not (isinstance(val_tuple, tuple) and val_tuple and torch.is_tensor(val_tuple[0])):
+            continue
+        rel = patch_key[len("diffusion_model.") :] if patch_key.startswith("diffusion_model.") else patch_key
+        if "." in rel:
+            mod_path, attr_name = rel.rsplit(".", 1)
+            owner = _resolve_dm_module(dm, mod_path)
+        else:
+            owner, attr_name = dm, rel
+        if owner is None:
+            continue
+        old_param = owner._parameters.get(attr_name) if hasattr(owner, "_parameters") else getattr(owner, attr_name, None)
+        if not isinstance(old_param, torch.Tensor):
+            continue
+        new_t = val_tuple[0]
+        with torch.no_grad():
+            if tuple(old_param.shape) != tuple(new_t.shape):
+                continue
+            old_param.data.copy_(new_t.to(device=old_param.device, dtype=old_param.dtype))
+        patches.pop(patch_key, None)
+        applied += 1
+    return applied
+
+
 def apply_pi_h3_adapter(
     model_patcher: Any,
     adapter_path: str | Path,
@@ -265,11 +442,14 @@ def apply_pi_h3_adapter(
     steps: int = 4,
     enable_dwd: bool = True,
     comfyui_root: str | Path | None = None,
+    skip_mismatched_lora: bool = False,
+    materialize_patches: bool = False,
 ) -> tuple[Any, PiH3Contract]:
     """Patch a MiniMax-H3 ModelPatcher with a pi-H3 adapter (+ optional DWD pixel head).
 
     Routes LoRA keys through ComfyUI's ModelPatcher (hitting OrbitX2V's zero-repack native bypass
-    for quantized layers) and non-LoRA weights through ComfyUI 'set' patches.
+    for quantized layers inside ComfyUI nodes) or directly via ``apply_lora_to_svdquant_model``
+    when ``materialize_patches=True`` (for standalone ``MiniMaxH3Runner`` streaming).
     """
     import comfy.utils  # type: ignore
 
@@ -289,12 +469,40 @@ def apply_pi_h3_adapter(
     adapter_sd = comfy.utils.load_torch_file(str(contract.adapter_path), safe_load=True)
     dwd_sd = {k: adapter_sd.pop(k) for k in list(adapter_sd) if k.startswith("dwd_")}
 
-    patched = loader_utils.patch_model_with_adapter(
-        model_patcher,
+    dm = getattr(getattr(model_patcher, "model", None), "diffusion_model", None)
+    adapter_sd, shape_warnings = _check_and_filter_lora_shapes(
         adapter_sd,
-        key_mapping,
-        adapter_strength=float(strength),
+        dm,
+        skip_mismatched_lora=bool(skip_mismatched_lora),
     )
+    if shape_warnings:
+        contract = dataclasses.replace(contract, warnings=contract.warnings + tuple(shape_warnings))
+
+    if materialize_patches:
+        from .loader import apply_lora_to_svdquant_model
+
+        lora_sd = {k: adapter_sd.pop(k) for k in list(adapter_sd) if k.endswith(_LORA_SUFFIXES)}
+        patched = loader_utils.patch_model_with_adapter(
+            model_patcher,
+            adapter_sd,
+            key_mapping,
+            adapter_strength=float(strength),
+        )
+        _materialize_runner_set_patches(patched)
+        if lora_sd:
+            apply_lora_to_svdquant_model(
+                patched,
+                lora_sd,
+                strength_model=float(strength),
+                log_unmatched=True,
+            )
+    else:
+        patched = loader_utils.patch_model_with_adapter(
+            model_patcher,
+            adapter_sd,
+            key_mapping,
+            adapter_strength=float(strength),
+        )
     if dwd_sd and enable_dwd:
         patched = mm_dwd.patch_minimax_h3_dwd(patched, dwd_sd, loader_utils.load_adapter_module)
     return patched, contract

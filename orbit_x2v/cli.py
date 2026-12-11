@@ -609,6 +609,8 @@ def _cmd_dense(args: argparse.Namespace) -> None:
     )
     fast_disk_opt = True if args.fast_disk else cfg.get("fast_disk")
     ref_images = args.ref_image if args.ref_image else cfg.get("ref_images")
+    ref_videos = args.ref_video if getattr(args, "ref_video", None) else cfg.get("ref_videos")
+    include_ref_video_audio = not bool(getattr(args, "no_ref_video_audio", False) or cfg.get("no_ref_video_audio", False))
     ref_audios = args.ref_audio if args.ref_audio else cfg.get("ref_audios")
     cfg_task = str(cfg.get("task", "")).strip().lower()
     is_ph3_flag = bool(getattr(args, "is_ph3", False) or cfg.get("is_ph3", False))
@@ -618,7 +620,7 @@ def _cmd_dense(args: argparse.Namespace) -> None:
         eff_task = str(args.task)
     elif is_ph3_flag or cfg_task == "image":
         eff_task = "image"
-    elif ref_images or ref_audios:
+    elif ref_images or ref_videos or ref_audios:
         eff_task = "ref2va"
     else:
         eff_task = cfg_task or "fl2va"
@@ -652,9 +654,27 @@ def _cmd_dense(args: argparse.Namespace) -> None:
         cfg.get("clip_name"),
     )
 
+    pi_h3_adapter = getattr(args, "pi_h3_adapter", None) or cfg.get("pi_h3_adapter")
+    pi_h3_strength = float(
+        args.pi_h3_strength if getattr(args, "pi_h3_strength", None) is not None else cfg.get("pi_h3_strength", 1.0)
+    )
+    pi_h3_dwd = not bool(getattr(args, "no_pi_h3_dwd", False) or cfg.get("no_pi_h3_dwd", False))
+    pi_h3_final_step_scale = float(
+        args.pi_h3_final_step_scale
+        if getattr(args, "pi_h3_final_step_scale", None) is not None
+        else cfg.get("pi_h3_final_step_scale", 0.5)
+    )
+    pi_h3_skip_mismatched_lora = bool(
+        getattr(args, "pi_h3_skip_mismatched_lora", False) or cfg.get("pi_h3_skip_mismatched_lora", False)
+    )
+
     if eff_task == "image":
+        if ref_videos:
+            raise ValueError("Image mode (--task image / --is-ph3) does not accept --ref-video.")
         if ref_audios:
             raise ValueError("Image mode (--task image / --is-ph3) does not accept --ref-audio.")
+        if pi_h3_adapter:
+            raise ValueError("Image mode (--task image / --is-ph3) does not accept --pi-h3-adapter.")
         if raw_regen is not None and str(raw_regen).strip().lower() != "none":
             raise ValueError("Image mode (--task image / --is-ph3) does not accept --regen-profile.")
         if Path(args.output).suffix.lower() not in _IMAGE_SUFFIXES:
@@ -733,6 +753,8 @@ def _cmd_dense(args: argparse.Namespace) -> None:
             last_frame=args.last_frame,
             task=eff_task,
             ref_images=ref_images,
+            ref_videos=ref_videos,
+            include_ref_video_audio=include_ref_video_audio,
             ref_audios=ref_audios,
             ref_image_size=ref_image_size,
             width=int(args.width if args.width is not None else cfg.get("width", 1024)),
@@ -762,6 +784,11 @@ def _cmd_dense(args: argparse.Namespace) -> None:
             ),
             ffmpeg_preset=str(args.ffmpeg_preset or cfg.get("ffmpeg_preset", "slow")),
             custom_sigmas=custom_sigmas,
+            pi_h3_adapter=pi_h3_adapter,
+            pi_h3_strength=pi_h3_strength,
+            pi_h3_dwd=pi_h3_dwd,
+            pi_h3_final_step_scale=pi_h3_final_step_scale,
+            pi_h3_skip_mismatched_lora=pi_h3_skip_mismatched_lora,
         )
     finally:
         runner.close()
@@ -1047,6 +1074,8 @@ def main() -> None:
     p_dense.add_argument("--is-ph3", action="store_true", help="Enable P-H3 image conditioning for P-H3 image checkpoints")
     p_dense.add_argument("--regen-profile", default=None, help="Select custom sigma profile (balanced, text_preserve, creative, or none)")
     p_dense.add_argument("--ref-image", action="append", default=None, help="Repeatable reference image (<Picture 1..N>)")
+    p_dense.add_argument("--ref-video", action="append", default=None, help="Repeatable reference video (<Video 1..3>, 24 fps, 2-15s)")
+    p_dense.add_argument("--no-ref-video-audio", action="store_true", help="Do not extract embedded audio track from --ref-video inputs")
     p_dense.add_argument("--ref-audio", action="append", default=None, help="Repeatable reference audio (<Audio 1..N>)")
     p_dense.add_argument("--ref-image-size", choices=["match", "max"], default=None)
     p_dense.add_argument("--stage1-vram-budget-gb", type=float, default=None)
@@ -1071,6 +1100,15 @@ def main() -> None:
     p_dense.add_argument("--step-cache-thresh", type=float, default=None)
     p_dense.add_argument("--fast-vae", default=None)
     p_dense.add_argument("--ffmpeg-preset", default=None)
+    p_dense.add_argument("--pi-h3-adapter", default=None, help="Path to a pi-H3 2/4-step adapter safetensors")
+    p_dense.add_argument("--pi-h3-strength", type=float, default=None, help="pi-H3 LoRA adapter strength (default 1.0)")
+    p_dense.add_argument("--no-pi-h3-dwd", action="store_true", help="Decode pi-H3 latents with Video VAE instead of DWD pixel head")
+    p_dense.add_argument("--pi-h3-final-step-scale", type=float, default=None, help="pi-H3 scheduler final_step_size_scale (default 0.5 for pi-H3 1.5)")
+    p_dense.add_argument(
+        "--pi-h3-skip-mismatched-lora",
+        action="store_true",
+        help="Experimental: skip pi-H3 LoRA keys whose width mismatches pruned MLP blocks instead of failing fast",
+    )
     p_dense.add_argument("--output", required=True)
     p_dense.set_defaults(func=_cmd_dense)
 

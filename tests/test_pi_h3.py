@@ -8,7 +8,7 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
-from orbit_x2v.dense.pi_h3 import build_pi_h3_sigmas, validate_pi_h3_contract
+from orbit_x2v.dense.pi_h3 import _check_and_filter_lora_shapes, build_pi_h3_sigmas, validate_pi_h3_contract
 
 
 def _make_synth_pi_h3_adapter(tmp_path: Path, *, dwd: bool = False, bad_hidden: bool = False) -> Path:
@@ -77,3 +77,44 @@ def test_build_pi_h3_sigmas_schedule() -> None:
     assert float(s4[-1]) == pytest.approx(0.0)
     # Monotonically decreasing from 1.0 to 0.0
     assert torch.all(s4[:-1] > s4[1:])
+
+
+def test_pi_h3_pruned_mlp_shape_guard_and_filter() -> None:
+    class _FakeBlock:
+        def __init__(self, ffn_dim: int) -> None:
+            self.mlp = types.SimpleNamespace(
+                fc1=types.SimpleNamespace(in_features=5376, out_features=ffn_dim * 2),
+                fc2=types.SimpleNamespace(in_features=ffn_dim, out_features=5376),
+            )
+            self.attn = types.SimpleNamespace(
+                out_proj=types.SimpleNamespace(in_features=7168, out_features=5376),
+            )
+
+    class _FakeDM:
+        def __init__(self) -> None:
+            self.blocks = [_FakeBlock(8960 if 10 <= i <= 24 else 14336) for i in range(50)]
+
+    dm = _FakeDM()
+    adapter_sd = {
+        "transformer_blocks.10.ff.net.0.proj.lora_A.weight": torch.zeros((64, 5376)),
+        "transformer_blocks.10.ff.net.0.proj.lora_B.weight": torch.zeros((28672, 64)),
+        "transformer_blocks.10.ff.net.2.lora_A.weight": torch.zeros((64, 14336)),
+        "transformer_blocks.10.ff.net.2.lora_B.weight": torch.zeros((5376, 64)),
+        "transformer_blocks.10.attn.to_out.0.lora_A.weight": torch.zeros((64, 7168)),
+        "transformer_blocks.10.attn.to_out.0.lora_B.weight": torch.zeros((5376, 64)),
+        "transformer_blocks.0.ff.net.0.proj.lora_A.weight": torch.zeros((64, 5376)),
+        "transformer_blocks.0.ff.net.0.proj.lora_B.weight": torch.zeros((28672, 64)),
+        "transformer_blocks.10.adaln_proj.linear.weight": torch.zeros((96768, 8)),
+    }
+
+    with pytest.raises(ValueError, match="ffn_dim=14336"):
+        _check_and_filter_lora_shapes(adapter_sd, dm, skip_mismatched_lora=False)
+
+    filtered, warns = _check_and_filter_lora_shapes(adapter_sd, dm, skip_mismatched_lora=True)
+    assert len(warns) == 1
+    assert "blocks 10..10" in warns[0]
+    assert "transformer_blocks.10.ff.net.0.proj.lora_A.weight" not in filtered
+    assert "transformer_blocks.10.ff.net.2.lora_A.weight" not in filtered
+    assert "transformer_blocks.10.attn.to_out.0.lora_A.weight" in filtered
+    assert "transformer_blocks.0.ff.net.0.proj.lora_A.weight" in filtered
+    assert "transformer_blocks.10.adaln_proj.linear.weight" in filtered

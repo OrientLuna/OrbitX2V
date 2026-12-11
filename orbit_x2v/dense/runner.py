@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import gc
+import json
 import os
 import subprocess
 import sys
@@ -67,6 +68,86 @@ def _load_audio_tensor_dict(path: str | Path, *, target_sr: int = 32000) -> dict
     n_samples = len(arr) // 2
     wav = torch.from_numpy(arr[: n_samples * 2].reshape(n_samples, 2).T).unsqueeze(0).contiguous()
     return {"waveform": wav, "sample_rate": int(target_sr)}
+
+
+def _align_h3_ref_frame_count(n: int) -> int:
+    """Snap a decoded reference video frame count down to MiniMax-H3's ``17k+5`` grid."""
+    count = int(n)
+    if count < 5:
+        raise ValueError(
+            f"MiniMax H3 reference videos need at least 5 frames (~0.2s at 24 fps), got {count}."
+        )
+    while count % 17 != 5:
+        count -= 1
+    return count
+
+
+def _align_h3_target_frame_count(length: int) -> int:
+    """Snap target output frame count up to MiniMax-H3's ``17k+5`` grid."""
+    count = max(5, int(length))
+    while count % 17 != 5:
+        count += 1
+    return count
+
+
+def _load_video_tensor_and_audio(
+    path: str | Path,
+    *,
+    target_fps: int = 24,
+    target_sr: int = 32000,
+    max_frames: int | None = None,
+    include_audio: bool = True,
+    align_h3_grid: bool = True,
+) -> tuple[torch.Tensor, dict[str, Any] | None]:
+    """Decode any ffmpeg-supported video as `[T, H, W, 3]` float32 `[0, 1]` and duration-matched 32 kHz AUDIO."""
+    vid_path = Path(path)
+    if not vid_path.exists():
+        raise FileNotFoundError(f"Reference video not found: {vid_path}")
+
+    probe_out = subprocess.check_output(
+        ["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(vid_path)],
+        stderr=subprocess.PIPE,
+    )
+    streams = json.loads(probe_out.decode("utf-8")).get("streams") or []
+    v_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
+    if v_stream is None:
+        raise ValueError(f"Reference video contains no video stream: {vid_path}")
+    width = int(v_stream.get("width") or 0)
+    height = int(v_stream.get("height") or 0)
+    if width <= 0 or height <= 0:
+        raise ValueError(f"Invalid video dimensions ({width}x{height}) in {vid_path}")
+    has_audio = any(s.get("codec_type") == "audio" for s in streams)
+
+    cmd = [
+        "ffmpeg", "-y", "-nostdin", "-v", "error",
+        "-i", str(vid_path),
+        "-vf", f"fps={int(target_fps)}",
+    ]
+    if max_frames is not None and int(max_frames) > 0:
+        cmd.extend(["-frames:v", str(int(max_frames))])
+    cmd.extend(["-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
+    raw = subprocess.check_output(cmd)
+    frame_bytes = width * height * 3
+    n_frames = len(raw) // frame_bytes
+    if n_frames < 5:
+        raise ValueError(
+            f"Reference video {vid_path} yielded only {n_frames} frame(s) at {int(target_fps)} fps; "
+            "MiniMax H3 Ref2VA requires at least 5 frames (~0.2s)."
+        )
+    n_use = _align_h3_ref_frame_count(n_frames) if align_h3_grid else n_frames
+    arr = np.frombuffer(raw[: n_use * frame_bytes], dtype=np.uint8).reshape(n_use, height, width, 3).copy()
+    video_t = torch.from_numpy(arr.astype(np.float32) / 255.0).contiguous()
+
+    audio_dict: dict[str, Any] | None = None
+    if include_audio and has_audio:
+        audio_dict = _load_audio_tensor_dict(vid_path, target_sr=target_sr)
+        # Trim audio to match the (aligned) video clip duration so DiT RoPE cursor stays synchronized.
+        max_audio_samples = int(round((float(n_use) / float(target_fps)) * float(target_sr)))
+        if max_audio_samples > 0 and audio_dict["waveform"].shape[-1] > max_audio_samples:
+            audio_dict["waveform"] = audio_dict["waveform"][..., :max_audio_samples].contiguous()
+        if audio_dict["waveform"].shape[-1] == 0:
+            audio_dict = None
+    return video_t, audio_dict
 
 
 def _malloc_trim_linux() -> None:
@@ -644,6 +725,8 @@ class MiniMaxH3Runner:
         last_frame: str | Path | None = None,
         task: str = "fl2va",
         ref_images: Sequence[str | Path] | None = None,
+        ref_videos: Sequence[str | Path] | None = None,
+        include_ref_video_audio: bool = True,
         ref_audios: Sequence[str | Path] | None = None,
         ref_image_size: str = "match",
         width: int = 1024,
@@ -671,6 +754,11 @@ class MiniMaxH3Runner:
         parallel_workers: int = 8,
         ffmpeg_preset: str = "slow",
         custom_sigmas: Sequence[float] | None = None,
+        pi_h3_adapter: str | Path | None = None,
+        pi_h3_strength: float = 1.0,
+        pi_h3_dwd: bool = True,
+        pi_h3_final_step_scale: float = 0.5,
+        pi_h3_skip_mismatched_lora: bool = False,
     ) -> DenseGenerationResult:
         self._bootstrap()
 
@@ -685,14 +773,22 @@ class MiniMaxH3Runner:
         from .streaming import FixedSlotBlockStreamer, install_sequence_chunked_mlp
 
         ref_imgs_list = [p for p in (ref_images or ()) if p]
+        ref_vids_list = [p for p in (ref_videos or ()) if p]
         ref_auds_list = [p for p in (ref_audios or ()) if p]
-        eff_task = str(task or "fl2va").strip().lower()
-        if ref_imgs_list or ref_auds_list:
-            eff_task = "ref2va"
-        if eff_task == "ref2va" and not ref_imgs_list and not ref_auds_list:
+        if len(ref_vids_list) > 3:
             raise ValueError(
-                "Ref2VA task requires at least one reference image (--ref-image <path>, repeatable for <Picture 1..N>) "
-                "or reference audio (--ref-audio <path>). / Ref2VA 模式至少需要提供一个参考图 (--ref-image) 或参考音频 (--ref-audio)。"
+                f"MiniMax H3 Ref2VA supports at most 3 reference videos (--ref-video), got {len(ref_vids_list)}. / "
+                f"MiniMax H3 Ref2VA 最多支持 3 个参考视频 (--ref-video)，当前传入 {len(ref_vids_list)} 个。"
+            )
+        eff_task = str(task or "fl2va").strip().lower()
+        if ref_imgs_list or ref_vids_list or ref_auds_list:
+            eff_task = "ref2va"
+        if eff_task == "ref2va" and not ref_imgs_list and not ref_vids_list and not ref_auds_list:
+            raise ValueError(
+                "Ref2VA task requires at least one reference image (--ref-image <path>, repeatable for <Picture 1..N>), "
+                "reference video (--ref-video <path>, repeatable for <Video 1..3>), "
+                "or reference audio (--ref-audio <path>). / "
+                "Ref2VA 模式至少需要提供一个参考图 (--ref-image)、参考视频 (--ref-video) 或参考音频 (--ref-audio)。"
             )
 
         is_acc = self.runtime.is_available() and self.runtime.backend_name in ("cuda", "rocm")
@@ -784,8 +880,24 @@ class MiniMaxH3Runner:
                     fadvise_dontneed(std_vae_file)
             if eff_task == "ref2va":
                 ref_img_map = {f"ref_image_{i + 1}": _load_image_tensor_raw(p) for i, p in enumerate(ref_imgs_list)}
+                aligned_len = _align_h3_target_frame_count(length)
+                ref_vid_map: dict[str, torch.Tensor] = {}
+                ref_vid_aud_map: dict[str, dict[str, Any]] = {}
+                for i, p in enumerate(ref_vids_list):
+                    v_frames, v_aud = _load_video_tensor_and_audio(
+                        p,
+                        target_fps=24,
+                        target_sr=32000,
+                        max_frames=aligned_len,
+                        include_audio=bool(include_ref_video_audio),
+                        align_h3_grid=True,
+                    )
+                    idx = i + 1
+                    ref_vid_map[f"ref_video_{idx}"] = v_frames
+                    if v_aud is not None:
+                        ref_vid_aud_map[f"ref_video_audio_{idx}"] = v_aud
                 ref_aud_map = {f"ref_audio_{i + 1}": _load_audio_tensor_dict(p) for i, p in enumerate(ref_auds_list)}
-                s1_audio_vae = self._get_audio_vae(audio_vae_name) if ref_aud_map else None
+                s1_audio_vae = self._get_audio_vae(audio_vae_name) if (ref_aud_map or ref_vid_aud_map) else None
                 positive, latent = MiniMaxH3ReferenceToVideo.execute(
                     clip,
                     prompt,
@@ -796,9 +908,11 @@ class MiniMaxH3Runner:
                     vae=video_vae,
                     audio_vae=s1_audio_vae,
                     ref_images=ref_img_map or None,
+                    ref_videos=ref_vid_map or None,
+                    ref_video_audios=ref_vid_aud_map or None,
                     ref_audios=ref_aud_map or None,
                 )
-                del ref_img_map, ref_aud_map
+                del ref_img_map, ref_vid_map, ref_vid_aud_map, ref_aud_map
                 if not self.resident and s1_audio_vae is not None:
                     del s1_audio_vae
             else:
@@ -844,6 +958,22 @@ class MiniMaxH3Runner:
         eff_parallel_workers = 1 if detect_storage_kind(unet_p) != "non_rotational" else int(parallel_workers)
         model_patcher = self._get_unet(unet_p, pruned_loader=pruned_loader, parallel_workers=eff_parallel_workers)
 
+        pi_contract = None
+        if pi_h3_adapter is not None:
+            from .pi_h3 import apply_pi_h3_adapter
+
+            model_patcher, pi_contract = apply_pi_h3_adapter(
+                model_patcher,
+                pi_h3_adapter,
+                strength=float(pi_h3_strength),
+                steps=int(steps),
+                enable_dwd=bool(pi_h3_dwd),
+                comfyui_root=self.comfyui_root,
+                skip_mismatched_lora=bool(pi_h3_skip_mismatched_lora),
+                materialize_patches=True,
+            )
+            self._track_owned(model_patcher)
+
         dm = model_patcher.model.diffusion_model
         from .streaming import _find_block_container
 
@@ -860,6 +990,11 @@ class MiniMaxH3Runner:
                 eff_budget_gb = min(eff_budget_gb, float(free_b) / (1024.0**3) + 0.5)
             except Exception:
                 pass
+        if pi_contract is not None:
+            extra_pi_gib = float(pi_contract.adapter_patch_size_gib) + (
+                float(pi_contract.dwd_size_gib) if (bool(pi_h3_dwd) and pi_contract.is_dwd) else 0.0
+            )
+            eff_budget_gb = max(1.0, eff_budget_gb - extra_pi_gib)
         resolved_keep = resolve_keep_gpu_blocks(
             eff_budget_gb,
             n_blocks,
@@ -879,12 +1014,20 @@ class MiniMaxH3Runner:
         cache_skipped = 0
         eff_steps = len(custom_sigmas) - 1 if (custom_sigmas is not None and len(custom_sigmas) >= 2) else int(steps)
         cache_total = int(eff_steps)
+        dwd_loaded: list[Any] = []
         try:
             if policy.offload and resolved_keep < n_blocks:
                 streamer = FixedSlotBlockStreamer(dm, keep_gpu_blocks=resolved_keep, device=self.device)
                 # Prevent ComfyUI load_models_gpu() inside SamplerCustomAdvanced from pulling offloaded blocks to VRAM.
                 model_patcher.load = lambda *a, **kw: None
                 model_patcher.model_size = lambda: 0
+
+            if pi_contract is not None and bool(pi_h3_dwd) and pi_contract.is_dwd and hasattr(model_patcher, "get_additional_models_with_key"):
+                dwd_loaded = list(model_patcher.get_additional_models_with_key("lakonlab_dwd") or ())
+                if dwd_loaded:
+                    import comfy.model_management
+
+                    comfy.model_management.load_models_gpu(dwd_loaded)
 
             if sage_fp8_attention:
                 sage_handle = install_dense_sage_fp8(model_patcher)
@@ -900,6 +1043,16 @@ class MiniMaxH3Runner:
 
             if custom_sigmas is not None and len(custom_sigmas) >= 2:
                 sigmas = torch.tensor([float(s) for s in custom_sigmas], dtype=torch.float32)
+            elif pi_contract is not None:
+                from .pi_h3 import build_pi_h3_sigmas
+
+                sigmas = build_pi_h3_sigmas(
+                    model_patcher.get_model_object("model_sampling"),
+                    steps=int(steps),
+                    min_raw_t=0.0,
+                    max_raw_t=1.0,
+                    final_step_size_scale=float(pi_h3_final_step_scale),
+                )
             else:
                 sigmas = BasicScheduler.execute(model_patcher, scheduler_name, int(steps), 1.0)[0]
             sampler = KSamplerSelect.execute(sampler_name)[0]
@@ -911,6 +1064,13 @@ class MiniMaxH3Runner:
                 cache_skipped = st.steps_cached
                 cache_total = st.steps_total
         finally:
+            if dwd_loaded:
+                for dm_head in dwd_loaded:
+                    if hasattr(dm_head, "unpatch_model"):
+                        try:
+                            dm_head.unpatch_model(self.device if self.resident else torch.device("cpu"), unpatch_weights=True)
+                        except Exception:
+                            pass
             if cache_handle is not None:
                 cache_handle.uninstall()
             if sage_handle is not None:
@@ -932,14 +1092,25 @@ class MiniMaxH3Runner:
             )
         s2_time = time.perf_counter() - t2
 
-        # Stage 3: Video VAE decode (Fast 24L, custom H3-VAE-MT, or Std 36L) + Audio VAE decode -> mux MP4
+        # Stage 3: Video VAE decode (DWD pixel head, Fast 24L, custom H3-VAE-MT, or Std 36L) + Audio VAE decode -> mux MP4
         t3 = time.perf_counter()
         self.runtime.reset_peak_memory_stats(self.device)
-        dec_vae = self._get_decode_video_vae(video_vae_name, fast_video_vae_path, video_vae_path=video_vae_path)
-        images = nodes.VAEDecode().decode(dec_vae, out_latent)[0]
+        used_dwd = False
+        images = None
+        if pi_contract is not None and bool(pi_h3_dwd) and pi_contract.is_dwd:
+            from .pi_h3 import decode_pi_h3_video_pixels
+
+            try:
+                images, used_dwd = decode_pi_h3_video_pixels(out_latent, comfyui_root=self.comfyui_root)
+            except RuntimeError:
+                used_dwd = False
+        if not used_dwd:
+            dec_vae = self._get_decode_video_vae(video_vae_name, fast_video_vae_path, video_vae_path=video_vae_path)
+            images = nodes.VAEDecode().decode(dec_vae, out_latent)[0]
+        assert images is not None
         frames_u8 = (torch.clamp(images, 0.0, 1.0) * 255.0).round().to(torch.uint8).cpu().numpy()
         del images
-        if not self.resident:
+        if not self.resident and not used_dwd:
             del dec_vae
             dec_file = Path(fast_video_vae_path) if fast_video_vae_path is not None else std_vae_file
             self._clear_vram(

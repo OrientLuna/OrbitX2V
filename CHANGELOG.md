@@ -2,6 +2,20 @@
 
 All notable changes to **OrbitX2V (`orbit-x2v`)** are documented in this file.
 
+## [0.5.0.1] - 2026-12-12
+
+### Added
+- **CLI & Runner `--ref-video` Support (`dense/runner.py`, `cli.py`)**:
+  - Added repeatable `--ref-video` (1–3 clips, mapped to `<Video 1..3>` and indexed `<Audio j>`), `--no-ref-video-audio`, and aligned `MiniMaxH3Runner.generate(ref_videos=..., include_ref_video_audio=...)`.
+- **Direct CLI `pi-H3` Support (`dense/pi_h3.py`, `dense/runner.py`, `cli.py`)**:
+  - Wired `--pi-h3-adapter`, `--pi-h3-strength`, `--no-pi-h3-dwd`, `--pi-h3-final-step-scale` (default `0.5` for `pi-H3 1.5`), and experimental `--pi-h3-skip-mismatched-lora` directly into `orbit-x2v dense` and `MiniMaxH3Runner` (materializing `"set"` patches and routing Diffusers LoRA weights through `apply_lora_to_svdquant_model`).
+  - Added strict fail-fast bilingual guard in `apply_pi_h3_adapter` when full-width (`ffn_dim=14336`) `pi-H3` LoRA weights are paired with pruned MLP blocks (e.g. `ffn_dim=8960` across blocks 10–24).
+
+### Fixed & Verified
+- **Reference Video / Audio Duration Synchronization (`dense/runner.py`)**:
+  - Added MiniMax-H3 `17k+5` frame-grid alignment (`_align_h3_ref_frame_count`, `_align_h3_target_frame_count`) and trimmed extracted 32 kHz reference audio to the exact aligned video clip duration, preventing DiT RoPE cursor gaps when truncating longer reference videos.
+  - Real-GPU verified on `RTX 5060 Ti 16 GB`: synced 20-step Ref2VA (`1024×576×56f`, `11.64 GiB`), 20-step `--no-ref-video-audio` (`11.65 GiB`), strict pruned-MLP fail-fast, experimental partial `pi-H3` 4-step Ref2VA (`224.06 s`), and full-width `MiniMini-H3-FL2VA` + `pi-H3` 4-step (`1024×576×124f`, `229.15 s`, `12.37 GiB`).
+
 ## [0.5.0] - 2026-12-11
 
 ### Added
