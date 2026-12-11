@@ -1,61 +1,74 @@
-# OrbitX2V 模型与硬件支持矩阵
+# OrbitX2V 模型与硬件支持矩阵（`v0.5.0`）
 
 [English](HARDWARE_MATRIX.md) | **简体中文**
 
-本文按设备显存与内存拓扑汇总 OrbitX2V 支持的模型负载、实测显存/内存占用、相对加速效果与推荐使用提示。
+本文仅收录**可在单机或明确拓扑下完整端到端出图/出音**的工作流实测数据，并严格按显存档位由低到高排列（**`10 GB` → `12 GB*` → `16 GB` → `20 GB` → `24 GB*` → `48 GB` → `128 GB+` 统一内存**）；仅跑通单模块前向或空载加卸载的微基准不列入支持矩阵。
 
 ---
 
-## 1. 消费级独显（`8–16 GB` 显存）
+## 1. 消费级独显（`10–16 GB` 显存）
 
-### 16 GB 独显
+### 10 GB 物理独显（`sm_86`）
 
-| 模型与预设 | 负载规模 | 峰值显存 | 宿主内存 / 运行说明 | 加速比与支持状态 |
+| 模型与配置 | 完整端到端工作流 | 调度策略与自动决策 | NVML 峰值显存 | 宿主内存与实测细节 | 状态 |
+| :--- | :--- | :--- | :---: | :--- | :---: |
+| **`MiniMini-H3-FL2VA SVDQ`** + **`pi-H3 4 步 DWD`** | `640×384 × 22f`（`0.9s` 文生音画短片，4 步 + `Qwen3-VL-8B` NF4/INT8 编码） | `keep=-1` 自动扣减 DWD 头重平衡 **`18 → 9/50`**；跳过 Video VAE（DWD 解码 `0.020s`） | Stage-1 **`5.47–6.33 GiB`**<br>Stage-2 **`8.40 GiB`** | 进程 RSS 峰 `21.9 GiB`，总计 `50.73s`（采样 `38.43s`），输出 32 kHz 立体声 *（完整 5 秒或图生/首尾帧建议 `16 GB+`）* | **端到端已验** |
+| **`Wan2.2 A14B 双专家 FP8`**（`high_noise` + `low_noise`） | `832×480 × 33f`，20 步（`CFG 3.5`，`shift 8.0`，16 通道 `wan_2.1_vae`） | 自动 `keep=12/40`（`orbit_x2v_2slot_streamer`），阶段隔离双专家接力（`0→10` / `10→20`） | Stage-2 **`7.02 GiB`**<br>S1 `7.48` / S3 `4.48 GiB` | **`VmHWM=14.04 GiB`**，总 `477.1s`（未分块 VAE `4.81s`）；另支持 `keep=0` 零 Swap（`2.17 GiB`） | **端到端已验** |
+| **`HunyuanVideo 1.5 480p T2V FP8`**（`7.8 GiB`，`54` 块） | `832×480 × 33f`，30 步（`CFG 1.0`，`shift 7.0`，`qwen_2.5_vl_7b_fp8` + `byt5`） | 自动 `keep=32/54`（`orbit_x2v_2slot_streamer`），三阶段进程隔离 | Stage-2 **`6.33 GiB`**<br>S1 `9.32` / S3 `9.44 GiB` | **`VmHWM=16.50 GiB`**，总 `159.8s`（采样 `113.8s`）；S1/S3 在 10G 卡剩余约 `576–700 MiB` 余量 | **端到端已验** |
+
+> 提示：`10 GB` 显存下 `MiniMini-H3` 需配合 `Qwen3-VL-8B` 轻量编码器跑完整工作流；若强行要求保留重型 `32B` 编码器，系统会快速报错（`OrbitBudgetExceededError`）而非静默降低画质。
+
+### 12 GB 模拟显存上限档（`*`）
+
+| 模型与配置 | 完整端到端工作流 | 调度策略 | 峰值显存 | 宿主内存 / 说明 | 状态 |
+| :--- | :--- | :--- | :---: | :--- | :---: |
+| **`MiniMini-H3-FL2VA SVDQ`** | `1024×576 × 124f` 音画，20 步 | 流式 `keep=37/50`、`SageFP8` | **`11.44 GiB`** | `20.0 GiB` 宿主内存 | **端到端已验\*** |
+| **`LingBot-30B`**（`lingbot_lossless_12g.json`） | `832×480`，20 步 | 分层异步 DMA | **`10.0 GiB`** | `~12.3 GiB` 内存（`SSIM 0.968`） | **端到端已验\*** |
+
+### 16 GB 物理独显
+
+| 模型与预设 | 完整端到端工作流 | 峰值显存 | 宿主内存 / 运行说明 | 加速比与支持状态 |
 | :--- | :--- | :---: | :--- | :--- |
-| **`MiniMini-H3-Ref2VA v1.0`**（`minimini_h3_ref2va_svdq_16g.json`） | `1024×576 × 124f`，20 步（多图/音频参考） | **`15.19 GiB`** | 紧内存 `0` Swap 实测通过（最低余量 `12.16 GiB`） | **实测通过** |
-| **`MiniMini-H3-FL2VA v1.0`**（SDPA 基线） | `1024×576 × 124f`，20 步 | `15.50 GiB` | 阶段隔离（`0` Swap） | **实测通过** |
+| **`MiniMini-H3-Ref2VA v1.0`**（`minimini_h3_ref2va_svdq_16g.json`） | `1024×576 × 124f`，20 步（多图/音频参考） | **`15.19 GiB`** | 紧内存 `0` Swap 实测通过（最低余量 `12.16 GiB`） | **端到端已验** |
+| **`MiniMini-H3-FL2VA v1.0`**（SDPA 基线） | `1024×576 × 124f`，20 步 | `15.50 GiB` | 阶段隔离（`0` Swap） | **端到端已验** |
 | **`MiniMini-H3-FL2VA v1.0`**（`--step-cache-thresh 0.08`） | `1024×576 × 124f`，20 步（跳过 `7/20`） | `15.50 GiB` | 零额外显存开销 | **`1.37×`** 端到端 / **`1.42×`** Stage-2（`32.34 dB` PSNR） |
 | **`MiniMini-H3-FL2VA v1.0`**（`--sage-fp8 --step-cache-thresh 0.08`） | `1024×576 × 124f`，20 步（跳过 `7/20`） | `15.50 GiB` | `0` NaN、`0` 额外开销 | **`1.61×`** 端到端 / **`1.70×`** Stage-2（`28.73 dB` PSNR） |
-| **`MiniMini-H3-FL2VA v1.0`**（+ `Fast 24L BF16 VAE`） | `1024×576` / `1080p` 解码 | **`15.18 GiB`** | 显存再省 `-318 MiB`（`1080p` 分配 `8.32 GiB`） | **实测通过** |
-| **`MiniMini-H3-Regen2K v1.0`**（ComfyUI `keep_gpu_blocks=32`） | `1920×1088 × 124f`，3 步 | **`12.68 GiB`** | 解码前彻底释放流式缓存（解码 CUDA 峰 **`5.98 GiB`**） | **实测通过** |
+| **`MiniMini-H3-FL2VA v1.0`**（+ `Fast 24L BF16 VAE`） | `1024×576` / `1080p` 解码 | **`15.18 GiB`** | 显存再省 `-318 MiB`（`1080p` 分配 `8.32 GiB`） | **端到端已验** |
+| **`MiniMini-H3-Regen2K v1.0`**（ComfyUI `keep_gpu_blocks=32`） | `1920×1088 × 124f`，3 步 | **`12.68 GiB`** | 解码前彻底释放流式缓存（解码 CUDA 峰 **`5.98 GiB`**） | **端到端已验** |
 | **`LingBot-30B`**（`lingbot_lossless_16g.json`） | `832×480 × 73f`，20 步 | `12.5 GiB` | 严格三阶段释放，兼容紧内存 `0` Swap | 相对原版 **100% 无损** |
 | **`LingBot-30B`**（`lingbot_fastcache_16g.json`） | `832×480 × 73f`，20 步（`sage_fp8`） | `14.6 GiB` | `13.5 GiB` 宿主峰值 | **`1.62×`** 提速 |
-| **`LingBot-30B`**（连续 3 镜头） | `832×480 × 219f` | `13.7 GiB` | `17.5 GiB` 宿主峰值（跳过 `44/120` 步） | **实测通过** |
+| **`LingBot-30B`**（连续 3 镜头） | `832×480 × 219f` | `13.7 GiB` | `17.5 GiB` 宿主峰值（跳过 `44/120` 步） | **端到端已验** |
 
-> **备注**：
-> - `MiniMini-H3-Ref2VA` 需搭配支持 `w3a8_int8` 的 ComfyUI 与 `comfy-kitchen>=0.2.42`；未开 `aimdo` DynamicVRAM 跑多图参考时，ComfyUI 建议加上 `--reserve-vram 3.0`–`3.5`。
-> - ComfyUI 一站式双 UNET 工作流（`minimini_h3_regen2k_1080p_balanced.json`）需 **`>32 GB` 宿主内存**；`≤32 GB` 主机请拆为两段工作流或改用分段 CLI `orbit-x2v dense`。
-
-### 8–12 GB 独显与显存分档
-
-| 显存分档 | 模型与负载 | 调度策略 | 峰值显存 | 宿主内存占用 | 加速比与支持状态 |
-| :--- | :--- | :--- | :---: | :---: | :--- |
-| **`12 GB*` 独显** | `MiniMini-H3` SVDQ（`1024×576×124f`，20 步） | 流式 `keep=37/50`、`SageFP8` | **`11.44 GiB`** | `20.0 GiB` | **—**（功能与完整出片通过） |
-| **`12 GB*` 独显** | `Ref2VA W4A8 Control`（`keep=20`） | 2-slot 流式卸载 | **`9.02 GiB`** | 尾部卸载 | **—**（单步数值通过） |
-| **`12 GB*` 独显** | `LingBot-30B`（`lingbot_lossless_12g.json`） | 分层异步 DMA | **`10.0 GiB`** | `~12.3 GiB` | **—**（`SSIM 0.968`） |
-| **`8 GB*` 独显** | `MiniMini-H3` SVDQ（`50` 块全前向） | 流式 `keep=15/50`、`chunk=16384` | **`5.03 GiB`** | `8.4–16.0 GiB` | **—**（零 OOM，释放归零） |
-| **`8 GB*` 独显** | `MiniMini-H3-Ref2VA` / `W4A8`（`keep=0`） | 2-slot 全流式环 | **`3.89 GiB`** / `4.89 GiB` | 全块流式 | **—**（单步数值通过） |
-
-> \* 模拟显存上限条件下测得。
-> - `MiniMini-H3-Regen2K` 原生 `2K`（`2560×1440`）在 `keep=8` 流式下的显存峰为 **`14.06 GiB`**（`window3 keep=36` 为 `13.08 GiB`），建议宿主可用内存 **`≥24 GB`**。
-> - **LoRA 兼容性**：`apply_lora_to_svdquant_model()` 支持向 `SVDQuantBypassLinear` 动态注入 LoRA（真实 SVDQuant 权重实现 **`312/312`** 零重打包完整命中）。
+> \* 标记档位在模拟显存上限条件下测得。
+> - **原生 LoRA 旁路**：ComfyUI 原生 `LoraLoaderModelOnly` 与 `OrbitX2VLoRALoader` 支持 `LoRA / LoCon / LoHa / LoKr / DoRA` 零重打包动态挂载，四组克隆/卸载/重载回归 `0` 丢键。
+> - `≤20 GB` 显卡跑长帧率时，上游 ComfyUI `MiniMaxH3VideoVAE.decode_tiled` 暂未实际分块，推荐通过 `OrbitX2VApplyPiH3Adapter` 开启 `pi-H3 DWD` 绕过 Video VAE。
 
 ---
 
-## 2. 桌面工作站（`24–48 GB` 单卡 / 多卡）
+## 2. 桌面与工作站独显（`20–48 GB` 单卡 / 多卡）
 
-| 硬件档位 | 模型与预设 | 负载规模 | 峰值显存 | 宿主内存 / 模式 | 加速比与支持状态 |
+### 20 GB 物理独显（`sm_86`）
+
+| 模型与负载 | 完整端到端工作流 | 调度策略与自动决策 | NVML 峰值显存 | 实测耗时与备注 | 状态 |
+| :--- | :--- | :--- | :---: | :--- | :---: |
+| **`MiniMini-H3-FL2VA SVDQ`** + **`pi-H3 4 步 DWD`** | `1024×576 × 124f` 音画，4 步（全量 `32B` 编码 + 原生 `MiniMaxH3ImageToVideo`） | Stage-1 自动卸载 CLIP（`16.86 → 0.73 GiB`）后再编 `7.77 GiB` VAE；实时 `comfy_kitchen` 探针 + DWD 重平衡 **`50 → 26/50`** | Stage-1 **`16.86 GiB`**<br>Stage-2 **`15.52 GiB`** | 采样 `178.70s`、DWD 解码 `0.066s`、总计 `250.71s`，Stage-2 余量 `4.48 GiB` | **端到端已验** |
+
+> 说明：上方 `10 GB` 与 `16 GB` 档的全部完整端到端工作流（`MiniMini-H3`、`Wan2.2 A14B`、`HunyuanVideo 1.5`、`LingBot-30B`）同样可在 `20 GB` 显卡上更宽松运行。
+
+### 24*–48 GB 单卡 / 多卡工作站
+
+| 硬件档位 | 模型与预设 | 完整端到端工作流 | 峰值显存 | 宿主内存 / 模式 | 加速比与支持状态 |
 | :--- | :--- | :--- | :---: | :--- | :--- |
-| **`24 GB*` 单卡** | 官方 `MiniMax-H3` `19.5G INT8`（自动门控 StepCache） | `1024×576 × 124f`，20 步 | **`23.77 GiB`** | `25.57 GiB` | **—**（功能与完整出片通过） |
+| **`24 GB*` 单卡** | 官方 `MiniMax-H3` `19.5G INT8`（自动门控 StepCache） | `1024×576 × 124f`，20 步 | **`23.77 GiB`** | `25.57 GiB` | **端到端已验\*** |
+| **`48 GB` 单卡** | `LTX-2.5-22B INT8-ConvRot` + `Gemma4-12B` | `768×512 × 49f @ 24 fps` + `48 kHz` 立体声（8 步蒸馏） | **`20.29 GiB`** | 自动全常驻 `48/48`，Stage-1 `15.79 GiB` | **端到端已验**（去噪 `2.30s` / `3.47 it/s`） |
 | **`48 GB` 单卡** | `MiniMini-H3-FL2VA`（常驻 + `SageFP8 + StepCache + Fast 24L`） | `1024×576 × 124f`，20 步 | `35.71 GiB` | 全常驻零重载 | 较 `v0.4.0` 基线 **`2.18×`** |
-| **`2× 48 GB`（DP=2）** | `MiniMini-H3-FL2VA`（`MultiGPUDenseWorkerPool`） | 4 条 `1024×576 × 124f` 并发任务 | `35.71 / 35.70 GiB` | 双卡独立常驻 | 双卡扩展比 **`1.994×`**，较 `v0.4.0` **`4.36×`** |
+| **`2× 48 GB`（DP=2）** | `MiniMini-H3-FL2VA`（`MultiGPUDenseWorkerPool`） | 4 条 `1024×576 × 124f` 并发 | `35.71 / 35.70 GiB` | 双卡独立常驻 | 双卡扩展比 **`1.994×`**，较 `v0.4.0` **`4.36×`** |
 | **`48 GB` 单卡** | `MAGI-2-114B NVFP4`（`magi2_single_48g_lossless.json`） | `896×512 × 125f` 音画 | `46.5 GiB` | `37.2 GiB` | 无损基准 **`1.26×`**（延迟 DMA 同步） |
 | **`48 GB` 单卡** | `MAGI-2-114B NVFP4`（`magi2_single_48g_stepcache.json`） | `896×512 × 125f` 音画 | `43.3 GiB` | `37.2 GiB` | **`1.86×`**（`24.84 dB / SSIM 0.976`） |
 | **`48 GB` 单卡** | `MAGI-2-114B NVFP4`（裁剪 60% `pruned60_stepcache`） | `896×512 × 125f` 音画 | `43.5 GiB` | **`13.0 GiB`（-65%）** | **`1.85×`** |
 | **`2× 48 GB`（PP=2）** | `MAGI-2-114B NVFP4`（`magi2_dual_pp2_48g_stepcache.json`） | `896×512 × 125f` 音画 | `43.2 / 33.9 GiB` | `10.0 GiB` | **`2.41×`** |
 
-> \* 模拟显存上限条件下测得。
-> - `MAGI-2-114B` 在 **`24 GB*`** 下仅支持低分辨率边界探针（`448×256`、`20.0 GiB`），实际 `540p` 音画生成需 `48 GB` 起。
+> \* 模拟显存上限条件下测得；`MAGI-2-114B` 完整 `540p` 生成需 `48 GB` 起。
 
 ---
 
@@ -65,10 +78,8 @@
 | :--- | :--- | :--- |
 | **`MiniMini-H3-FL2VA`**（`uma_128g_h3_nvfp4_resident.json` / ComfyUI） | `1024×576 × 124f`，20 步 | 全组件常驻零 swap（冷加载 **`5.72×`**、RSS `-12.4 GiB`；热态 Stage-1 **`49×`**）；全叠加 + Fast 24L **`1.84×`** 端到端（`28.01 dB`，`MR=0.953`） |
 | **`MiniMini-H3-Ref2VA`** + **`Turbo-Fusion` 4 步 LoRA** | `1024×576 × 124f`，4 步 | **`259/259`** LoRA 键完整命中，音画保真 |
-| **`MiniMini-H3-Regen2K`**（无分块 `1080p` / 原生 `2K`） | `1080p` / `2560×1440`，3 步 | `SageFP8` 端到端 **`1.10×`**（Attention **`1.20–1.23×`**，消除重编译毛刺），中英日笔画锐利（`30.54–30.64 dB`） |
-| **`LingBot-30B`**（`uma_128g_moe_zero_swap_cache.json`） | `832×480 × 25f` | `6,144/6,144` 全专家零 Swap 常驻（跳过 `14/40` pass） |
-
-> **备注**：统一内存设备上 `orbit_x2v.uma` 自动按有效可用内存与 `cgroup` 余量激活 `uma_resident`（关闭卸载、双份锁页、`SequenceChunkedMLP` 与 `Tiled VAE`）。
+| **`MiniMini-H3-Regen2K`**（无分块 `1080p` / 原生 `2K`） | `1080p` / `2560×1440`，3 步 | `SageFP8` 端到端 **`1.10×`**（Attention **`1.20–1.23×`**），中英日笔画锐利（`30.54–30.64 dB`） |
+| **`LingBot-30B`**（`uma_128g_moe_zero_swap_cache.json`） | `832×480 × 25f` | `6,144/6,144` 全专家零 Swap 常驻；三阶段 CLI 宿主峰值 `6.42 GiB` |
 
 ---
 
@@ -76,27 +87,16 @@
 
 | 拓扑类型 | 模型与负载 | 自动策略 | 支持状态与指标 |
 | :--- | :--- | :--- | :--- |
-| **异构双卡（`10 GB + 24 GB*`）** | `8.75G SVDQ` / `19.5G INT8` + `4.85G VAE` | 自动切换跨卡 Stage-Split 或 Weighted PP（`[0,39)` / `[39,50)`） | 主卡 `7.22–11.51 GiB` / 副卡 `4.85 GiB`，**—**（通过，释放归零） |
-| **跨机 UMA Hub ↔ GPU 协同** | `uma_128g_disagg_hub.json`（Encoder + VAE 远程驻留） | 绕过代理直连（`bypass_proxy=True`）HTTP + safetensors RPC | 本机回环传输开销 `1.29 ms`，Tailscale 跨机直连链路通过（hub 常驻 `18.21 GiB`） |
-
-> \* 模拟显存上限条件下测得；异构多卡自动跳过对称 Collective 同步避免慢卡拖尾。
+| **异构双卡（`10 GB + 24 GB*`）** | `8.75G SVDQ` / `19.5G INT8` + `4.85G VAE` | 自动切换跨卡 Stage-Split 或 Weighted PP（`[0,39)` / `[39,50)`） | 主卡 `7.22–11.51 GiB` / 副卡 `4.85 GiB`（通过，释放归零） |
+| **跨机 UMA Hub ↔ GPU 协同** | `uma_128g_disagg_hub.json` | 绕过代理直连（`bypass_proxy=True`）HTTP + safetensors RPC | 本机回环 `1.29 ms`，Tailscale 跨机链路通过（hub 常驻 `18.21 GiB`） |
 
 ---
 
-## 5. 推荐预设与实验特性边界
+## 5. 支持计划与能力边界
 
-### 常用预设速查
-
-| 硬件档位 | 推荐配置 / 参数 | 预期行为 |
-| :--- | :--- | :--- |
-| **`16 GB` 独显** | `minimini_h3_fl2va_svdq_16g.json`（`keep_gpu_blocks: "auto"`） | FL2VA 全 50 块常驻；`orbit-x2v probe --human` 自动确认最优方案 |
-| **`12 GB` 独显** | `minimini_h3_fl2va_svdq_16g.json --vram-budget-gb 12.0` 或 `lingbot_lossless_12g.json` | 自动切换 `keep_gpu_blocks=20` 双缓冲流式 |
-| **`8 GB` 独显** | `minimini_h3_fl2va_svdq_16g.json --vram-budget-gb 8.0` | 自动切换 `keep_gpu_blocks=0` 全块流式 |
-| **`32–48 GB+` 工作站** | `minimini_h3_*_svdq_16g.json --resident --sage-fp8 --step-cache-thresh 0.08` | 全常驻管线 + 多卡并行 |
-
-### 实验模块边界
-
-| 模块 | 代码路径 | 已验证 | 待补充 |
-| :--- | :--- | :--- | :--- |
-| **`Wan22DualExpertAdapter`** | `orbit_x2v/adapters/wan22.py` | CPU 状态切换与时间步边界单测与预设模板 | 暂未接入 `orbit-x2v run` CLI 实跑 14B 权重 |
-| **`UlyssesSP`（`SP=2/4`）** | `orbit_x2v/parallel/ulysses.py` | 单进程 All-to-All SDPA 对任意序列长度数值一致性通过 | 多卡物理 NVLink / PCIe 实际扩展比实测 |
+| 模块 / 后端 / 模型 | `v0.5.0` 状态 | 说明与边界 |
+| :--- | :---: | :--- |
+| **CUDA（`sm_80+` / `sm_86` / `sm_89` / `sm_120` / `sm_121`）** | **主支持（生产可用）** | 完整端到端推理、`comfy_kitchen` 实时后端探测、CUDA OOM 自适应降块、与 `comfy_aimdo` 自动协同 |
+| **`LTX-2.5-22B INT8-ConvRot`**（`ltx2` 插件） | **`48 GB` 端到端已验 / `20 GB` 支持计划** | 已在 `48 GB` 通过 `768×512×49f` 音画端到端出图（`20.29 GiB`，`3.47 it/s`）；`20 GB` 卡已完成 `32/48` 块 2 槽流式加卸载（`15.64 GiB`），端到端出图待补 |
+| **非 CUDA 加速卡（`ROCm` / `NPU` / `MPS` / `XPU`）** | **暂不可用（远期路线图）** | 仅保留 `DeviceRuntime` / `HostMemoryManager` / `KernelDispatcher` 抽象接口与探针 |
+| **`UlyssesSP`（`SP=2`，物理双 `48 GB`）** | **物理双卡 NCCL 已验** | 可整除与非整除序列数值误差均 `0.0`；无 P2P PCIe 实测加速 **`1.125×`**（`32k`）、**`1.431×`**（`65k`）、**`1.671×`**（`131k` tokens）；`StageRPC` `cuda:1↔cuda:0` 误差 `0.0` |

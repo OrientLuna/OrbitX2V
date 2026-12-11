@@ -2,6 +2,21 @@
 
 All notable changes to **OrbitX2V (`orbit-x2v`)** are documented in this file.
 
+## [0.5.0] - 2026-12-11
+
+### Added
+- **Multi-Family Architecture Decoupling & Built-in Model Plugins (`dense/block_protocol.py`, `plugins/discovery.py`, `plugins/model_registry.py`)**:
+  - Extracted `BlockSequenceProtocol` cleanly from Dense streaming/StepCache/MLP chunking and added entry-point plugin discovery plus built-in adapters for **`Wan2.2`** (E2E verified on physical `10 GB` GPU at `832×480×33f`, `7.02 GiB` Stage-2 NVML), **`HunyuanVideo 1.5`** (E2E verified on physical `10 GB` GPU at `832×480×33f`, `6.33 GiB` Stage-2 NVML), and **`LTX-2` / `LTX-2.5`** (full A+V E2E verified on `48 GB` at `20.29 GiB` peak / `3.47 it/s`, `20 GB` `32/48` streamed load verified at `15.64 GiB`). Also verified physical 2-GPU `UlyssesSP` (`SP=2` NCCL `max_abs_diff=0.0`, `1.671×` speedup at `131k` tokens).
+- **Unified Runtime Primitives & Tight-VRAM Stage-1 Encoder (`runtime_primitives.py`, `encoder_runtime.py`, `dense/text_encoder.py`)**:
+  - Consolidated `OrbitBudgetExceededError` + bilingual guidance (`format_budget_error_guidance`), `SingleCopyPinnedStreamer`, and explicit CLI/probe notices for non-CUDA roadmap status and validated MoE scope.
+  - Unified `lightweight_plato` (`Qwen3-VL-8B + ClipProj`) with automatic `bitsandbytes` NF4 (`orbit-x2v[bnb]`) and zero-dependency INT8 fallback (`5.47–6.33 GiB` NVML on `10 GB`, `8.1×–40.8×` warm INT8 speedup on `24 GB`), plus optional dual-head modality routing helpers.
+- **`pi-H3` 2/4-Step + DWD Support & Full Patch Footprint Metering (`dense/pi_h3.py`, `dense/loader.py`)**:
+  - Added `validate_pi_h3_contract` (measuring both `dwd_size_gib` and `adapter_patch_size_gib`), DX sigma scheduling, `decode_pi_h3_video_pixels` (skipping `4.9 GiB` Video VAE), universal LoRA/LoCon/LoHa/LoKr/DoRA runtime bypass mapping, and `SVDQuantBypassLinear._apply()` OOM unwind hardening.
+
+### Fixed & Optimized
+- **Rotational HDD Optimization (`dense/parallel_loader.py`)**: Added `POSIX_FADV_SEQUENTIAL` and single-worker sequential loading on rotational storage.
+- **Live ComfyUI Compatibility (`ComfyUI-OrbitX2V` v0.5.0)**: Added `comfy_aimdo` FP8 exemption, live `comfy_kitchen` backend overhead probing, non-double-deducting external VRAM checkpoint, CUDA OOM adaptive block backoff (`40 -> 27` verified on GPU), and Stage-1 `_AutoUnloadClipProxy` (verified E2E on physical `10 GB` at `8.40 GiB` and physical `20 GB` `1024×576×124f` at `15.52 GiB`).
+
 ## [0.4.3] - 2026-12-08
 
 ### Added

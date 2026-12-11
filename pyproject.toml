@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "orbit-x2v"
-version = "0.4.3"
-description = "Finite-VRAM and Unified-Memory streaming engine for generative video and audio-video models (MiniMini-H3, LingBot-30B, MAGI-2-114B NVFP4, UMA & Heterogeneous Multi-GPU)."
+version = "0.5.0"
+description = "Finite-VRAM and Unified-Memory streaming engine for generative video and audio-video models (MiniMax-H3/MiniMini-H3, Wan2.2, HunyuanVideo, LTX-2.5, LingBot-30B, MAGI-2-114B)."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.11"
@@ -62,6 +62,14 @@ comfyui = [
     "diffusers>=0.31",
     "accelerate>=0.33",
     "safetensors>=0.4",
+]
+bnb = [
+    "bitsandbytes>=0.44",
+    "accelerate>=0.33",
+]
+tight-vram = [
+    "bitsandbytes>=0.44",
+    "accelerate>=0.33",
 ]
 dev = [
     "pytest>=8.0",

@@ -5,7 +5,7 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
-__version__ = "0.4.3"
+__version__ = "0.5.0"
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     # UMA hardware detection & resident policy
@@ -66,13 +66,27 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "register_policy_strategy": (".plugins", "register_policy_strategy"),
     "recommend_execution_plan": (".plugins", "recommend_execution_plan"),
     "recommend_best_plan": (".plugins", "recommend_best_plan"),
-    # Standardized multi-backend runtime abstractions
+    # Standardized multi-backend runtime abstractions & admission primitives
     "DeviceRuntime": (".backends", "DeviceRuntime"),
     "HostMemoryManager": (".backends", "HostMemoryManager"),
     "KernelDispatcher": (".backends", "KernelDispatcher"),
     "CommBackend": (".backends", "CommBackend"),
     "get_device_runtime": (".backends", "get_device_runtime"),
     "get_host_memory_manager": (".backends", "get_host_memory_manager"),
+    "AdmissionState": (".runtime_primitives", "AdmissionState"),
+    "AdmissionDecision": (".runtime_primitives", "AdmissionDecision"),
+    "ClampedBudgetLimits": (".runtime_primitives", "ClampedBudgetLimits"),
+    "OrbitBudgetExceededError": (".runtime_primitives", "OrbitBudgetExceededError"),
+    "ProgressThrashMonitor": (".runtime_primitives", "ProgressThrashMonitor"),
+    "StageAdmissionPlan": (".runtime_primitives", "StageAdmissionPlan"),
+    "StageFootprint": (".runtime_primitives", "StageFootprint"),
+    "WorkloadBudgetContract": (".runtime_primitives", "WorkloadBudgetContract"),
+    "evaluate_pipeline_admission": (".runtime_primitives", "evaluate_pipeline_admission"),
+    "Int8WeightOnlyLinear": (".encoder_runtime", "Int8WeightOnlyLinear"),
+    "TightVramEncoderStreamer": (".encoder_runtime", "TightVramEncoderStreamer"),
+    "probe_bitsandbytes_support": (".encoder_runtime", "probe_bitsandbytes_support"),
+    "resolve_encoder_quant_mode": (".encoder_runtime", "resolve_encoder_quant_mode"),
+    "quantize_module_int8_weight_only": (".encoder_runtime", "quantize_module_int8_weight_only"),
 }
 
 
