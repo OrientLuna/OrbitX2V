@@ -13,6 +13,8 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "simulate_ulysses_sdpa": (".ulysses", "simulate_ulysses_sdpa"),
     "estimate_sp_comm_overhead_ms": (".ulysses", "estimate_sp_comm_overhead_ms"),
     "SharedWeightInferencePool": (".shared_weight_pool", "SharedWeightInferencePool"),
+    "LoRARequestContext": ("..dense.loader", "LoRARequestContext"),
+    "get_active_lora_request_context": ("..dense.loader", "get_active_lora_request_context"),
     "DenseJob": (".multi_gpu_pool", "DenseJob"),
     "MultiGPUJobOutcome": (".multi_gpu_pool", "MultiGPUJobOutcome"),
     "MultiGPUBatchSummary": (".multi_gpu_pool", "MultiGPUBatchSummary"),

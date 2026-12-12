@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from contextlib import nullcontext
+import contextvars
 import importlib.metadata
 import inspect
 import json
@@ -11,6 +12,7 @@ import logging
 import os
 import re
 import sys
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -239,6 +241,90 @@ class SVDQuantLoRAReport:
     consumed_sd_keys: list[str] = field(default_factory=list)
 
 
+class LoRARequestContext:
+    """Thread/stream-scoped dynamic LoRA/delta/override container for read-only shared SVDQuant models."""
+
+    def __init__(self, *, inherit_module_adapters: bool = False) -> None:
+        self.inherit_module_adapters = bool(inherit_module_adapters)
+        self._entries: dict[int, dict[str, Any]] = {}
+        self._tls = threading.local()
+
+    def _entry(self, module: SVDQuantBypassLinear) -> dict[str, Any]:
+        return self._entries.setdefault(
+            id(module),
+            {"lora": [], "delta": [], "override": None},
+        )
+
+    def bind(
+        self,
+        module: SVDQuantBypassLinear,
+        down: torch.Tensor,
+        up: torch.Tensor,
+        *,
+        alpha: float | None = None,
+        strength: float = 1.0,
+        out_slice: tuple[int, int] | None = None,
+        swap_halves: bool = False,
+    ) -> "LoRARequestContext":
+        prepared = module._prepare_lora_entry(
+            down, up, alpha=alpha, strength=strength, out_slice=out_slice, swap_halves=swap_halves
+        )
+        self._entry(module)["lora"].append(prepared)
+        return self
+
+    def bind_delta(
+        self,
+        module: SVDQuantBypassLinear,
+        delta_weight: torch.Tensor | None = None,
+        delta_bias: torch.Tensor | None = None,
+        *,
+        strength: float = 1.0,
+        out_slice: tuple[int, int] | None = None,
+        swap_halves: bool = False,
+    ) -> "LoRARequestContext":
+        prepared = module._prepare_delta_entry(
+            delta_weight, delta_bias, strength=strength, out_slice=out_slice, swap_halves=swap_halves
+        )
+        self._entry(module)["delta"].append(prepared)
+        return self
+
+    def bind_override(
+        self,
+        module: SVDQuantBypassLinear,
+        weight: torch.Tensor,
+        *,
+        swap_halves: bool = False,
+    ) -> "LoRARequestContext":
+        self._entry(module)["override"] = module._prepare_weight_override(weight, swap_halves=swap_halves)
+        return self
+
+    def get_module_state(self, module: SVDQuantBypassLinear) -> dict[str, Any] | None:
+        return self._entries.get(id(module))
+
+    def __enter__(self) -> "LoRARequestContext":
+        stack = getattr(self._tls, "token_stack", None)
+        if stack is None:
+            stack = []
+            self._tls.token_stack = stack
+        stack.append(_ACTIVE_LORA_REQUEST_CTX.set(self))
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        stack = getattr(self._tls, "token_stack", None)
+        if stack:
+            _ACTIVE_LORA_REQUEST_CTX.reset(stack.pop())
+
+
+_ACTIVE_LORA_REQUEST_CTX: contextvars.ContextVar[LoRARequestContext | None] = contextvars.ContextVar(
+    "orbit_x2v_lora_req_ctx", default=None
+)
+
+
+def get_active_lora_request_context() -> LoRARequestContext | None:
+    """Return the active request-scoped ``LoRARequestContext`` for this thread/task, if any."""
+    return _ACTIVE_LORA_REQUEST_CTX.get()
+
+
 class SVDQuantBypassLinear(torch.nn.Module):
     """Flat-keyed frozen quantized linear + BF16 SVDQuant bypass + dynamic LoRA/delta adapters (zero repack).
 
@@ -401,7 +487,7 @@ class SVDQuantBypassLinear(torch.nn.Module):
             return length
         return int(self.out_features)
 
-    def add_lora_adapter(
+    def _prepare_lora_entry(
         self,
         down: torch.Tensor,
         up: torch.Tensor,
@@ -410,9 +496,7 @@ class SVDQuantBypassLinear(torch.nn.Module):
         strength: float = 1.0,
         out_slice: tuple[int, int] | None = None,
         swap_halves: bool = False,
-        source: str = "orbit",
-    ) -> None:
-        """Attach a runtime LoRA branch without modifying or repacking quantized `self.base`."""
+    ) -> tuple[torch.Tensor, torch.Tensor, float, tuple[int, int] | None]:
         rank = int(down.shape[0])
         if rank <= 0:
             raise ValueError(f"LoRA rank must be positive, got shape {tuple(down.shape)}")
@@ -437,10 +521,28 @@ class SVDQuantBypassLinear(torch.nn.Module):
             if up_t.device != target_dev:
                 up_t = up_t.to(device=target_dev)
         eff_scale = float(strength) * (float(alpha) / float(rank) if alpha is not None else 1.0)
-        self._lora_adapters.append((down_t, up_t, eff_scale, out_slice))
+        return (down_t, up_t, eff_scale, out_slice)
+
+    def add_lora_adapter(
+        self,
+        down: torch.Tensor,
+        up: torch.Tensor,
+        *,
+        alpha: float | None = None,
+        strength: float = 1.0,
+        out_slice: tuple[int, int] | None = None,
+        swap_halves: bool = False,
+        source: str = "orbit",
+    ) -> None:
+        """Attach a runtime LoRA branch without modifying or repacking quantized `self.base`."""
+        self._lora_adapters.append(
+            self._prepare_lora_entry(
+                down, up, alpha=alpha, strength=strength, out_slice=out_slice, swap_halves=swap_halves
+            )
+        )
         self._lora_sources.append(str(source))
 
-    def add_delta_adapter(
+    def _prepare_delta_entry(
         self,
         delta_weight: torch.Tensor | None = None,
         delta_bias: torch.Tensor | None = None,
@@ -448,9 +550,7 @@ class SVDQuantBypassLinear(torch.nn.Module):
         strength: float = 1.0,
         out_slice: tuple[int, int] | None = None,
         swap_halves: bool = False,
-        source: str = "orbit",
-    ) -> None:
-        """Attach a runtime weight/bias delta (LoHa/LoKr/DoRA/diff) without touching quantized `self.base`."""
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, float, tuple[int, int] | None]:
         if delta_weight is None and delta_bias is None:
             raise ValueError("add_delta_adapter requires at least one of delta_weight or delta_bias")
         expected_out = self._validate_out_slice(out_slice)
@@ -482,17 +582,27 @@ class SVDQuantBypassLinear(torch.nn.Module):
             if target_dev is not None and db_t.device != target_dev:
                 db_t = db_t.to(device=target_dev)
 
-        self._delta_adapters.append((dw_t, db_t, float(strength), out_slice))
+        return (dw_t, db_t, float(strength), out_slice)
+
+    def add_delta_adapter(
+        self,
+        delta_weight: torch.Tensor | None = None,
+        delta_bias: torch.Tensor | None = None,
+        *,
+        strength: float = 1.0,
+        out_slice: tuple[int, int] | None = None,
+        swap_halves: bool = False,
+        source: str = "orbit",
+    ) -> None:
+        """Attach a runtime weight/bias delta (LoHa/LoKr/DoRA/diff) without touching quantized `self.base`."""
+        self._delta_adapters.append(
+            self._prepare_delta_entry(
+                delta_weight, delta_bias, strength=strength, out_slice=out_slice, swap_halves=swap_halves
+            )
+        )
         self._delta_sources.append(str(source))
 
-    def set_weight_override(
-        self,
-        weight: torch.Tensor,
-        *,
-        swap_halves: bool = False,
-        source: str = "native",
-    ) -> None:
-        """Replace forward base weight dynamically (e.g. pi-H3 DWD block 46-49 'set' patch) without touching QuantizedTensor."""
+    def _prepare_weight_override(self, weight: torch.Tensor, *, swap_halves: bool = False) -> torch.Tensor:
         if weight.ndim != 2 or int(weight.shape[0]) != int(self.out_features) or int(weight.shape[1]) != int(self.in_features):
             raise ValueError(
                 f"Weight override shape mismatch: {tuple(weight.shape)} vs expected=({int(self.out_features)}, {int(self.in_features)})"
@@ -504,7 +614,17 @@ class SVDQuantBypassLinear(torch.nn.Module):
         target_dev = self._target_adapter_device()
         if target_dev is not None and w_t.device != target_dev:
             w_t = w_t.to(device=target_dev)
-        self._weight_override = w_t
+        return w_t
+
+    def set_weight_override(
+        self,
+        weight: torch.Tensor,
+        *,
+        swap_halves: bool = False,
+        source: str = "native",
+    ) -> None:
+        """Replace forward base weight dynamically (e.g. pi-H3 DWD block 46-49 'set' patch) without touching QuantizedTensor."""
+        self._weight_override = self._prepare_weight_override(weight, swap_halves=swap_halves)
         self._weight_override_source = str(source)
 
     def _apply(self, fn, recurse: bool = True):
@@ -583,8 +703,72 @@ class SVDQuantBypassLinear(torch.nn.Module):
             self._delta_sources = [s for _, s in keep_d]
         return removed
 
+    def _apply_lora_and_delta_bypass(
+        self,
+        x: torch.Tensor,
+        x_2d: torch.Tensor,
+        out_2d: torch.Tensor,
+        lora_adapters: list[tuple[torch.Tensor, torch.Tensor, float, tuple[int, int] | None]],
+        delta_adapters: list[tuple[torch.Tensor | None, torch.Tensor | None, float, tuple[int, int] | None]],
+    ) -> None:
+        if lora_adapters:
+            grouped: dict[tuple[int, int] | None, list[tuple[torch.Tensor, torch.Tensor, float]]] = {}
+            for down_raw, up_raw, eff_scale, slc in lora_adapters:
+                if eff_scale == 0.0:
+                    continue
+                a = (
+                    down_raw
+                    if (down_raw.device == x.device and down_raw.dtype == x.dtype)
+                    else down_raw.to(device=x.device, dtype=x.dtype)
+                )
+                b = (
+                    up_raw
+                    if (up_raw.device == x.device and up_raw.dtype == x.dtype)
+                    else up_raw.to(device=x.device, dtype=x.dtype)
+                )
+                h = x_2d @ a.t()
+                grouped.setdefault(slc, []).append((h, b, float(eff_scale)))
+            for slc, items in grouped.items():
+                target_out = out_2d if slc is None else out_2d[:, slc[0] : slc[0] + slc[1]]
+                if len(items) == 1:
+                    h0, b0, s0 = items[0]
+                    target_out.addmm_(h0, b0.t(), alpha=s0)
+                else:
+                    h_cat = torch.cat([h * s for h, _, s in items], dim=-1)
+                    up_cat = torch.cat([b for _, b, _ in items], dim=1)
+                    target_out.addmm_(h_cat, up_cat.t())
+        for dw_raw, db_raw, eff_scale, slc in delta_adapters:
+            if eff_scale == 0.0:
+                continue
+            target_out = out_2d if slc is None else out_2d[:, slc[0] : slc[0] + slc[1]]
+            if dw_raw is not None:
+                dw = dw_raw if (dw_raw.device == x.device and dw_raw.dtype == x.dtype) else dw_raw.to(device=x.device, dtype=x.dtype)
+                target_out.addmm_(x_2d, dw.t(), alpha=eff_scale)
+            if db_raw is not None:
+                db = db_raw if (db_raw.device == x.device and db_raw.dtype == x.dtype) else db_raw.to(device=x.device, dtype=x.dtype)
+                target_out.add_(db.unsqueeze(0), alpha=eff_scale)
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        self._sync_base_tensors()
+        req_ctx = _ACTIVE_LORA_REQUEST_CTX.get()
+        if req_ctx is None:
+            self._sync_base_tensors()
+            weight_override = self._weight_override
+            lora_adapters = self._lora_adapters
+            delta_adapters = self._delta_adapters
+        else:
+            req_state = req_ctx.get_module_state(self)
+            base_lora = self._lora_adapters if req_ctx.inherit_module_adapters else []
+            base_delta = self._delta_adapters if req_ctx.inherit_module_adapters else []
+            base_override = self._weight_override if req_ctx.inherit_module_adapters else None
+            if req_state is not None:
+                weight_override = req_state["override"] if req_state["override"] is not None else base_override
+                lora_adapters = base_lora + req_state["lora"]
+                delta_adapters = base_delta + req_state["delta"]
+            else:
+                weight_override = base_override
+                lora_adapters = base_lora
+                delta_adapters = base_delta
+
         dev_ctx = (
             torch.cuda.device(x.device)
             if (x.is_cuda and x.device.index is not None and torch.cuda.current_device() != x.device.index)
@@ -592,11 +776,11 @@ class SVDQuantBypassLinear(torch.nn.Module):
         )
         with dev_ctx:
             x_2d = x.reshape(-1, x.shape[-1])
-            if self._weight_override is not None:
+            if weight_override is not None:
                 ow = (
-                    self._weight_override
-                    if (self._weight_override.device == x.device and self._weight_override.dtype == x.dtype)
-                    else self._weight_override.to(device=x.device, dtype=x.dtype)
+                    weight_override
+                    if (weight_override.device == x.device and weight_override.dtype == x.dtype)
+                    else weight_override.to(device=x.device, dtype=x.dtype)
                 )
                 bias_raw = self._parameters.get("bias")
                 bias_t = (
@@ -621,42 +805,7 @@ class SVDQuantBypassLinear(torch.nn.Module):
                         else self.lora_B.to(device=x.device, dtype=x.dtype)
                     )
                     out_2d.addmm_(x_2d @ a.t(), b.t(), alpha=self.scale)
-            if self._lora_adapters:
-                grouped: dict[tuple[int, int] | None, list[tuple[torch.Tensor, torch.Tensor, float]]] = {}
-                for down_raw, up_raw, eff_scale, slc in self._lora_adapters:
-                    if eff_scale == 0.0:
-                        continue
-                    a = (
-                        down_raw
-                        if (down_raw.device == x.device and down_raw.dtype == x.dtype)
-                        else down_raw.to(device=x.device, dtype=x.dtype)
-                    )
-                    b = (
-                        up_raw
-                        if (up_raw.device == x.device and up_raw.dtype == x.dtype)
-                        else up_raw.to(device=x.device, dtype=x.dtype)
-                    )
-                    h = x_2d @ a.t()
-                    grouped.setdefault(slc, []).append((h, b, float(eff_scale)))
-                for slc, items in grouped.items():
-                    target_out = out_2d if slc is None else out_2d[:, slc[0] : slc[0] + slc[1]]
-                    if len(items) == 1:
-                        h0, b0, s0 = items[0]
-                        target_out.addmm_(h0, b0.t(), alpha=s0)
-                    else:
-                        h_cat = torch.cat([h * s for h, _, s in items], dim=-1)
-                        up_cat = torch.cat([b for _, b, _ in items], dim=1)
-                        target_out.addmm_(h_cat, up_cat.t())
-            for dw_raw, db_raw, eff_scale, slc in self._delta_adapters:
-                if eff_scale == 0.0:
-                    continue
-                target_out = out_2d if slc is None else out_2d[:, slc[0] : slc[0] + slc[1]]
-                if dw_raw is not None:
-                    dw = dw_raw if (dw_raw.device == x.device and dw_raw.dtype == x.dtype) else dw_raw.to(device=x.device, dtype=x.dtype)
-                    target_out.addmm_(x_2d, dw.t(), alpha=eff_scale)
-                if db_raw is not None:
-                    db = db_raw if (db_raw.device == x.device and db_raw.dtype == x.dtype) else db_raw.to(device=x.device, dtype=x.dtype)
-                    target_out.add_(db.unsqueeze(0), alpha=eff_scale)
+            self._apply_lora_and_delta_bypass(x, x_2d, out_2d, lora_adapters, delta_adapters)
             return out_2d.view_as(out) if out_2d.data_ptr() != out.data_ptr() else out
 
 

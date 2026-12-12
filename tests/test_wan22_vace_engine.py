@@ -168,3 +168,44 @@ def test_dual_expert_vace_stepcache_hits_misses_and_restore() -> None:
     assert "forward_vace" not in lo.__dict__
     assert hi.forward_vace == orig_hi_vace
     assert lo.forward_vace == orig_lo_vace
+
+
+def test_dual_expert_auto_co_resident_vs_tight_eviction() -> None:
+    torch.manual_seed(11)
+    hi = _ToyVaceWanModel(dim=16, num_blocks=4, num_vace_blocks=2).eval()
+    lo = _ToyVaceWanModel(dim=16, num_blocks=4, num_vace_blocks=2).eval()
+    x = torch.randn(2, 16)
+    vctx = torch.randn(2, 16)
+
+    cfg_coresident = Wan22DualExpertConfig(
+        boundary_ratio=0.5,
+        vram_budget_gb=48.0,
+        co_resident_reserve_gb=6.0,
+        mlp_chunk_size=0,
+        dual_expert_co_resident="auto",
+    )
+    with Wan22DualExpertAdapter(hi, lo, cfg_coresident, device="cpu", pin_host=False, total_steps=4) as adp:
+        assert adp.stats["co_resident_enabled"] is True
+        adp.forward(900.0, x, vace_context=vctx)
+        adp.forward(200.0, x, vace_context=vctx)
+        adp.forward(900.0, x, vace_context=vctx)
+        st = adp.stats
+        assert st["handoff_count"] == 2
+        assert st["handoff_evictions"] == 0
+        assert st["co_resident_experts"] == 2
+    assert adp.stats["co_resident_experts"] == 0
+
+    cfg_tight = Wan22DualExpertConfig(
+        boundary_ratio=0.5,
+        vram_budget_gb=12.0,
+        keep_gpu_blocks=2,
+        mlp_chunk_size=0,
+        dual_expert_co_resident="auto",
+    )
+    with Wan22DualExpertAdapter(hi, lo, cfg_tight, device="cpu", pin_host=False, total_steps=4) as adp_tight:
+        assert adp_tight.stats["co_resident_enabled"] is False
+        adp_tight.forward(900.0, x, vace_context=vctx)
+        adp_tight.forward(200.0, x, vace_context=vctx)
+        st_tight = adp_tight.stats
+        assert st_tight["handoff_count"] == 1
+        assert st_tight["handoff_evictions"] == 1

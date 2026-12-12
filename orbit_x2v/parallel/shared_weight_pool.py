@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import queue
 import threading
 import time
@@ -45,6 +46,7 @@ class SharedWeightInferencePool:
         self._pool = ThreadPoolExecutor(max_workers=self.max_workers, thread_name_prefix="orbit-sw-pool")
         self._lock = threading.Lock()
         self._completed = 0
+        self._isolated_lora_requests = 0
         self._total_worker_ms = 0.0
         self._peak_alloc_bytes = 0
         self._closed = False
@@ -57,11 +59,18 @@ class SharedWeightInferencePool:
                 "max_workers": self.max_workers,
                 "device": str(self.device),
                 "completed_requests": self._completed,
+                "isolated_lora_requests": self._isolated_lora_requests,
                 "avg_worker_ms": round(avg_ms, 3),
                 "peak_allocated_mib": round(self._peak_alloc_bytes / (1024.0**2), 2),
             }
 
-    def submit(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Future[Any]:
+    def submit(
+        self,
+        fn: Callable[..., Any],
+        *args: Any,
+        lora_context: Any = None,
+        **kwargs: Any,
+    ) -> Future[Any]:
         if self._closed:
             raise RuntimeError("SharedWeightInferencePool has been closed")
 
@@ -70,20 +79,25 @@ class SharedWeightInferencePool:
             t0 = time.perf_counter()
             try:
                 stream = self._streams[slot]
+                lora_cm = lora_context if lora_context is not None else nullcontext()
                 if self.is_cuda and stream is not None:
                     with self.runtime.device_context(self.device):
                         with self.runtime.stream_context(stream):
                             with torch.inference_mode():
-                                res = fn(self.model, *args, **kwargs)
+                                with lora_cm:
+                                    res = fn(self.model, *args, **kwargs)
                         stream.synchronize()
                         alloc = self.runtime.max_memory_allocated(self.device)
                 else:
                     with torch.inference_mode():
-                        res = fn(self.model, *args, **kwargs)
+                        with lora_cm:
+                            res = fn(self.model, *args, **kwargs)
                     alloc = 0
                 dt_ms = (time.perf_counter() - t0) * 1000.0
                 with self._lock:
                     self._completed += 1
+                    if lora_context is not None:
+                        self._isolated_lora_requests += 1
                     self._total_worker_ms += dt_ms
                     self._peak_alloc_bytes = max(self._peak_alloc_bytes, alloc)
                 return res

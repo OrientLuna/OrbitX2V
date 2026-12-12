@@ -196,6 +196,8 @@ class Wan22DualExpertConfig:
     vace_stepcache_warmup_steps: int = 2
     vace_stepcache_cooldown_steps: int = 2
     prefetch_next_expert_pinned: bool = True
+    dual_expert_co_resident: bool | Literal["auto"] = "auto"
+    co_resident_reserve_gb: float = 6.0
 
     def __post_init__(self) -> None:
         if not (0.0 <= float(self.boundary_ratio) <= 1.0):
@@ -250,9 +252,11 @@ class Wan22DualExpertAdapter:
         self._prefetch_executor: ThreadPoolExecutor | None = None
         self._prefetch_future: Future[Any] | None = None
         self._pinned_experts: set[str] = set()
+        self._resident_experts: set[Literal["high", "low"]] = set()
         self.vace_resident_bytes: int = 0
 
         self.handoff_count = 0
+        self.handoff_evictions = 0
         self.handoff_ms: list[float] = []
         self.high_steps = 0
         self.low_steps = 0
@@ -271,15 +275,35 @@ class Wan22DualExpertAdapter:
             "active_expert": self._active_name,
             "boundary_timestep": self.boundary_timestep,
             "handoff_count": self.handoff_count,
+            "handoff_evictions": self.handoff_evictions,
             "handoff_ms": list(self.handoff_ms),
             "high_steps": self.high_steps,
             "low_steps": self.low_steps,
             "vram_budget_gb": float(self.config.vram_budget_gb),
+            "co_resident_enabled": bool(self._should_co_reside_experts()),
+            "co_resident_experts": len(self._resident_experts),
             "vace_resident_bytes": int(self.vace_resident_bytes),
             "vace_stepcache_enabled": bool(self.config.vace_stepcache_enabled),
             "vace_cache_hits": int(self._vace_cache.hits),
             "vace_cache_misses": int(self._vace_cache.misses),
         }
+
+    def _should_co_reside_experts(self) -> bool:
+        mode = self.config.dual_expert_co_resident
+        if mode is True:
+            return True
+        if mode is False:
+            return False
+        if self.config.keep_gpu_blocks is not None:
+            for exp in self.experts.values():
+                _, blks = _find_block_container(exp)
+                n_blks = len(blks) if blks is not None else 0
+                if n_blks > 0 and int(self.config.keep_gpu_blocks) < n_blks:
+                    return False
+        hi_bytes = _measure_module_tree_bytes(self.experts["high"])
+        lo_bytes = _measure_module_tree_bytes(self.experts["low"])
+        total_gib = float(hi_bytes + lo_bytes) / (1024.0**3)
+        return (total_gib + float(self.config.co_resident_reserve_gb)) <= float(self.config.vram_budget_gb)
 
     def select_expert(self, timestep: float | torch.Tensor) -> Literal["high", "low"]:
         t_val = float(timestep.reshape(-1)[0].item()) if torch.is_tensor(timestep) else float(timestep)
@@ -318,18 +342,20 @@ class Wan22DualExpertAdapter:
 
         self._prefetch_future = self._prefetch_executor.submit(_pin_cpu_fixed)
 
-    def _deactivate_current(self) -> None:
+    def _deactivate_current(self, *, evict_weights: bool = True) -> None:
         if self._active_name is None:
             return
         mod = self.experts[self._active_name]
         VaceHintStepCache.restore_vace_forward(mod)
-        if self._active_streamer is not None:
-            self._active_streamer.close()
-            self._active_streamer = None
-        if self.device.type != "cpu":
-            _move_module_to_device(mod, torch.device("cpu"))
-            gc.collect()
-            self.runtime.empty_cache()
+        if evict_weights:
+            if self._active_streamer is not None:
+                self._active_streamer.close()
+                self._active_streamer = None
+            if self.device.type != "cpu":
+                _move_module_to_device(mod, torch.device("cpu"))
+                gc.collect()
+                self.runtime.empty_cache()
+            self._resident_experts.discard(self._active_name)
         self.vace_resident_bytes = 0
         self._active_name = None
 
@@ -344,9 +370,13 @@ class Wan22DualExpertAdapter:
                 pass
             self._prefetch_future = None
 
+        co_reside = self._should_co_reside_experts()
         was_active = self._active_name is not None
         if was_active:
-            self._deactivate_current()
+            evict_prev = not co_reside
+            self._deactivate_current(evict_weights=evict_prev)
+            if evict_prev:
+                self.handoff_evictions += 1
             self._vace_cache.invalidate()
 
         mod = self.experts[target]
@@ -356,42 +386,50 @@ class Wan22DualExpertAdapter:
         vace_bytes = _measure_vace_bytes(mod)
         _, blocks = _find_block_container(mod)
         n_blocks = len(blocks) if blocks is not None else 0
-        if n_blocks > 0:
-            fixed_b, blk_b = measure_model_block_bytes(mod)
-            model_bytes = fixed_b + sum(blk_b)
-            unet_size_gib = float(model_bytes) / (1024.0**3)
-            keep = resolve_keep_gpu_blocks(
-                self.config.vram_budget_gb,
-                n_blocks,
-                self.config.keep_gpu_blocks,
-                unet_size_gib=(unet_size_gib if unet_size_gib > 0.0 else None),
-                block_bytes=blk_b,
-                fixed_bytes=fixed_b,
-            )
-        else:
-            keep = 0
 
-        if n_blocks > 0 and keep < n_blocks:
-            # FixedSlotBlockStreamer keeps vace_blocks (part of fixed_b) resident when vace_keep_resident=True
-            # and streams main transformer .blocks across fixed GPU ring slots.
-            streamer = FixedSlotBlockStreamer(
-                mod,
-                keep_gpu_blocks=keep,
-                device=self.device,
-                pin_host=self.pin_host,
-                pack_workers=int(self.config.pack_workers),
-            )
-            self._active_streamer = streamer
-        else:
-            _move_module_to_device(mod, self.device)
+        if target in self._resident_experts and co_reside:
+            # Already resident on target device: zero-eviction fast switch
             self._active_streamer = None
+        else:
+            if n_blocks > 0:
+                fixed_b, blk_b = measure_model_block_bytes(mod)
+                model_bytes = fixed_b + sum(blk_b)
+                unet_size_gib = float(model_bytes) / (1024.0**3)
+                keep = resolve_keep_gpu_blocks(
+                    self.config.vram_budget_gb,
+                    n_blocks,
+                    self.config.keep_gpu_blocks,
+                    unet_size_gib=(unet_size_gib if unet_size_gib > 0.0 else None),
+                    block_bytes=blk_b,
+                    fixed_bytes=fixed_b,
+                )
+            else:
+                keep = 0
+
+            if n_blocks > 0 and keep < n_blocks and not co_reside:
+                # FixedSlotBlockStreamer keeps vace_blocks (part of fixed_b) resident when vace_keep_resident=True
+                # and streams main transformer .blocks across fixed GPU ring slots.
+                streamer = FixedSlotBlockStreamer(
+                    mod,
+                    keep_gpu_blocks=keep,
+                    device=self.device,
+                    pin_host=self.pin_host,
+                    pack_workers=int(self.config.pack_workers),
+                )
+                self._active_streamer = streamer
+            else:
+                _move_module_to_device(mod, self.device)
+                self._active_streamer = None
+                if co_reside:
+                    self._resident_experts.add(target)
 
         self.vace_resident_bytes = vace_bytes if self.config.vace_keep_resident else 0
         if self.config.vace_stepcache_enabled:
             self._vace_cache.wrap_vace_forward(mod, expert_name=target)
 
         self._active_name = target
-        self._schedule_prefetch_other(target)
+        if not co_reside:
+            self._schedule_prefetch_other(target)
         if was_active:
             self.handoff_count += 1
             self.handoff_ms.append(round((time.perf_counter() - t0) * 1000.0, 2))
@@ -425,7 +463,17 @@ class Wan22DualExpertAdapter:
         if self._prefetch_executor is not None:
             self._prefetch_executor.shutdown(wait=True)
             self._prefetch_executor = None
-        self._deactivate_current()
+        self._deactivate_current(evict_weights=True)
+        if self._resident_experts:
+            for exp_name in list(self._resident_experts):
+                mod = self.experts[exp_name]
+                VaceHintStepCache.restore_vace_forward(mod)
+                if self.device.type != "cpu":
+                    _move_module_to_device(mod, torch.device("cpu"))
+            self._resident_experts.clear()
+            if self.device.type != "cpu":
+                gc.collect()
+                self.runtime.empty_cache()
 
     def __enter__(self) -> "Wan22DualExpertAdapter":
         return self
