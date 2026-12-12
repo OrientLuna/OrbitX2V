@@ -879,4 +879,183 @@ def test_svdquant_bypass_apply_swap_fallback(monkeypatch) -> None:
     assert wrap._weight_override is not None and wrap._weight_override.dtype == torch.bfloat16
 
 
+def test_materialize_runner_set_patches_handles_svdq_and_quantized_tensor() -> None:
+    from types import SimpleNamespace
+    from orbit_x2v.dense.loader import SVDQuantBypassLinear
+    from orbit_x2v.dense.pi_h3 import _materialize_runner_set_patches
+
+    class _FakeQuantizedTensor(torch.Tensor):
+        @staticmethod
+        def __new__(cls, shape):
+            return torch.Tensor._make_subclass(cls, torch.zeros(shape, dtype=torch.int8), require_grad=False)
+
+        def copy_(self, *_args, **_kwargs):
+            raise NotImplementedError("QuantizedTensor.copy_ unsupported")
+
+    class _MockMixedOp(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.quant_format = "asym_w4a8_int8"
+            self.layout_type = "SymmW4A8"
+            self.comfy_cast_weights = False
+            self._parameters["weight"] = nn.Parameter(_FakeQuantizedTensor((4, 6)), requires_grad=False)
+
+    svdq = SVDQuantBypassLinear(nn.Linear(6, 4, bias=False, dtype=torch.bfloat16))
+    mixed = _MockMixedOp()
+    plain = nn.Linear(6, 4, bias=False, dtype=torch.bfloat16)
+    blk = nn.Module()
+    blk.svdq = svdq
+    blk.mixed = mixed
+    blk.plain = plain
+    dm = nn.Module()
+    dm.transformer_blocks = nn.ModuleList([blk])
+
+    w_svdq = torch.randn((4, 6), dtype=torch.bfloat16)
+    w_mixed = torch.randn((4, 6), dtype=torch.bfloat16)
+    w_plain = torch.randn((4, 6), dtype=torch.bfloat16)
+
+    patched_mp = SimpleNamespace(
+        model=SimpleNamespace(diffusion_model=dm),
+        patches={
+            "diffusion_model.transformer_blocks.0.svdq.weight": [(1.0, ("set", (w_svdq,)), 0.0, None, {})],
+            "diffusion_model.transformer_blocks.0.mixed.weight": [(1.0, ("set", (w_mixed,)), 0.0, None, {})],
+            "diffusion_model.transformer_blocks.0.plain.weight": [(1.0, ("set", (w_plain,)), 0.0, None, {})],
+        },
+    )
+
+    applied = _materialize_runner_set_patches(patched_mp)
+    assert applied == 3
+    assert patched_mp.patches == {}
+    assert svdq._weight_override is not None
+    assert torch.allclose(svdq._weight_override.float(), w_svdq.float())
+    assert type(mixed._parameters["weight"].data) is torch.Tensor
+    assert mixed.weight.dtype == torch.bfloat16
+    assert mixed.quant_format is None
+    assert mixed.layout_type is None
+    assert mixed.comfy_cast_weights is True
+    assert torch.allclose(mixed.weight.float(), w_mixed.float())
+    assert torch.allclose(plain.weight.float(), w_plain.float())
+
+
+def test_two_stage_regen2k_cli_wiring_and_center_crop(monkeypatch, tmp_path) -> None:
+    import types
+    from pathlib import Path
+    import orbit_x2v.cli as cli
+    import orbit_x2v.dense.runner as runner_mod
+    from orbit_x2v.dense.runner import DenseGenerationResult, _center_crop_frames_hw
+
+    # 1. Center crop helper strips 1088 -> 1080 cleanly from both borders
+    frames = torch.arange(2 * 1088 * 1920 * 3, dtype=torch.float32).reshape(2, 1088, 1920, 3)
+    cropped = _center_crop_frames_hw(frames, 1920, 1080)
+    assert tuple(cropped.shape) == (2, 1080, 1920, 3)
+    assert torch.equal(cropped, frames[:, 4:1084, :, :])
+
+    # 2. _cmd_dense resolves two-stage Regen2K assets and forwards regen_sigmas instead of Stage-1 custom_sigmas
+    models = tmp_path / "models"
+    (models / "diffusion_models_pruned").mkdir(parents=True)
+    (models / "regen_2k/latent_upsampler").mkdir(parents=True)
+    (models / "regen_2k/vae_fast").mkdir(parents=True)
+    stage1_u = models / "diffusion_models_pruned/minimini-h3-fl2va-svdq-v1.1.safetensors"
+    regen_u = models / "diffusion_models_pruned/minimini-h3-regen2k-svdq-v1.1.safetensors"
+    up_p = models / "regen_2k/latent_upsampler/minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors"
+    fast_v = models / "regen_2k/vae_fast/fast_h3_vae_noncausal_24l_bf16.safetensors"
+    for f in (stage1_u, regen_u, up_p, fast_v):
+        f.write_bytes(b"0")
+
+    captured: dict[str, Any] = {}
+
+    class _FakeRunner:
+        def __init__(self, **_kwargs) -> None:
+            pass
+
+        def generate(self, **kwargs):
+            captured.update(kwargs)
+            return DenseGenerationResult(
+                output_mp4=str(kwargs["output_mp4"]),
+                width=1920,
+                height=1080,
+                frames=124,
+                steps=3,
+                seed=9202,
+                audio_sample_rate=32000,
+                vram_budget_gb=20.0,
+                stage1_encode_s=1.0,
+                stage2_denoise_s=2.0,
+                stage3_decode_s=1.0,
+                total_seconds=4.0,
+                stage1_peak_allocated_mb=100.0,
+                stage2_peak_allocated_mb=100.0,
+                stage3_peak_allocated_mb=100.0,
+                torch_peak_allocated_mb=100.0,
+                torch_peak_reserved_mb=120.0,
+            )
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(runner_mod, "MiniMaxH3Runner", _FakeRunner)
+    args = types.SimpleNamespace(
+        preset=str(Path(__file__).resolve().parents[1] / "configs/minimini_h3_regen2k_svdq_16g.json"),
+        unet=None,
+        regen_unet="minimini-h3-regen2k-svdq-v1.1.safetensors",
+        latent_upscaler=None,
+        regen_width=None,
+        regen_height=None,
+        regen_seed=None,
+        comfyui_root=str(tmp_path),
+        models_dir=str(models),
+        vram_budget_gb=20.0,
+        prompt="Test rain alley",
+        prompt_file=None,
+        first_frame=None,
+        last_frame=None,
+        task=None,
+        is_ph3=False,
+        regen_profile=None,
+        ref_image=None,
+        ref_video=None,
+        no_ref_video_audio=False,
+        ref_audio=None,
+        ref_image_size=None,
+        stage1_vram_budget_gb=None,
+        fast_disk=False,
+        width=None,
+        height=None,
+        length=None,
+        steps=4,
+        sampler=None,
+        scheduler=None,
+        seed=None,
+        clip_name=None,
+        clip_path=None,
+        video_vae=None,
+        video_vae_path=None,
+        audio_vae=None,
+        no_pruned_loader=False,
+        keep_gpu_blocks="auto",
+        mlp_chunk_size=None,
+        resident=False,
+        sage_fp8=False,
+        step_cache_thresh=None,
+        fast_vae=None,
+        ffmpeg_preset=None,
+        pi_h3_adapter="pi_h3.safetensors",
+        pi_h3_strength=None,
+        no_pi_h3_dwd=False,
+        pi_h3_final_step_scale=None,
+        pi_h3_skip_mismatched_lora=False,
+        output=str(tmp_path / "out.mp4"),
+    )
+    cli._cmd_dense(args)
+    assert Path(captured["unet_path"]) == stage1_u.resolve()
+    assert Path(captured["regen_unet_path"]) == regen_u.resolve()
+    assert Path(captured["latent_upscaler_path"]) == up_p.resolve()
+    assert Path(captured["fast_video_vae_path"]) == fast_v.resolve()
+    assert captured["width"] == 1024 and captured["height"] == 576
+    assert captured["regen_width"] == 1920 and captured["regen_height"] == 1080
+    assert captured["custom_sigmas"] is None
+    assert captured["regen_sigmas"] == [0.5, 0.3, 0.12, 0.0]
+
+
+
 

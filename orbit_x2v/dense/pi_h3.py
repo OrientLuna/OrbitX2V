@@ -421,14 +421,50 @@ def _materialize_runner_set_patches(patched_mp: Any) -> int:
             owner, attr_name = dm, rel
         if owner is None:
             continue
+        new_t = val_tuple[0]
+        if attr_name == "weight" and hasattr(owner, "set_weight_override"):
+            out_f = getattr(owner, "out_features", None)
+            in_f = getattr(owner, "in_features", None)
+            if (
+                new_t.ndim != 2
+                or out_f is None
+                or in_f is None
+                or tuple(new_t.shape) != (int(out_f), int(in_f))
+            ):
+                continue
+            with torch.no_grad():
+                owner.set_weight_override(new_t, swap_halves=False, source="pi_h3_set")
+            patches.pop(patch_key, None)
+            applied += 1
+            continue
         old_param = owner._parameters.get(attr_name) if hasattr(owner, "_parameters") else getattr(owner, attr_name, None)
         if not isinstance(old_param, torch.Tensor):
             continue
-        new_t = val_tuple[0]
         with torch.no_grad():
             if tuple(old_param.shape) != tuple(new_t.shape):
                 continue
-            old_param.data.copy_(new_t.to(device=old_param.device, dtype=old_param.dtype))
+            old_data = old_param.data
+            is_quantized_weight = (
+                getattr(old_param, "_qdata", None) is not None
+                or getattr(old_data, "_qdata", None) is not None
+                or "QuantizedTensor" in type(old_param).__name__
+                or "QuantizedTensor" in type(old_data).__name__
+                or (attr_name == "weight" and getattr(owner, "quant_format", None) is not None)
+            )
+            if is_quantized_weight:
+                dense_param = torch.nn.Parameter(
+                    new_t.detach().to(device=old_param.device, dtype=torch.bfloat16).contiguous(),
+                    requires_grad=False,
+                )
+                setattr(owner, attr_name, dense_param)
+                if hasattr(owner, "quant_format"):
+                    owner.quant_format = None
+                if hasattr(owner, "layout_type"):
+                    owner.layout_type = None
+                if hasattr(owner, "comfy_cast_weights"):
+                    owner.comfy_cast_weights = True
+            else:
+                old_param.data.copy_(new_t.to(device=old_param.device, dtype=old_param.dtype))
         patches.pop(patch_key, None)
         applied += 1
     return applied

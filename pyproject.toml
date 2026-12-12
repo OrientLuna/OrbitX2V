@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "orbit-x2v"
-version = "0.5.0.1"
+version = "0.5.1"
 description = "Finite-VRAM and Unified-Memory streaming engine for generative video and audio-video models (MiniMax-H3/MiniMini-H3, Wan2.2, HunyuanVideo, LTX-2.5, LingBot-30B, MAGI-2-114B)."
 readme = "README.md"
 license = { file = "LICENSE" }

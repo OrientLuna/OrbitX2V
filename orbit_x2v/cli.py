@@ -533,6 +533,25 @@ def _resolve_dense_vae_and_resident_opts(
     return str(raw_video_vae), (str(fast_vae) if fast_vae is not None else None), resident_mode
 
 
+def _resolve_model_subpath(
+    raw_path: str | Path | None,
+    models_dir: str | Path,
+    subdirs: tuple[str, ...],
+) -> str | None:
+    if raw_path is None:
+        return None
+    cand = Path(raw_path)
+    if cand.is_absolute():
+        return str(cand)
+    if cand.exists():
+        return str(cand.resolve())
+    root = Path(models_dir)
+    for rel_cand in (root / cand, *(root / sub / cand.name for sub in subdirs)):
+        if rel_cand.exists():
+            return str(rel_cand.resolve())
+    return str(raw_path)
+
+
 def _cmd_dense(args: argparse.Namespace) -> None:
     from .dense.runner import DEFAULT_COMFYUI_ROOT, DEFAULT_MODELS_DIR, MiniMaxH3Runner
 
@@ -559,22 +578,23 @@ def _cmd_dense(args: argparse.Namespace) -> None:
 
     models_dir = str(args.models_dir or os.environ.get("ORBIT_X2V_H3_MODELS_DIR") or cfg.get("models_dir") or DEFAULT_MODELS_DIR)
     comfyui_root = str(args.comfyui_root or os.environ.get("ORBIT_X2V_COMFYUI_ROOT") or cfg.get("comfyui_root") or DEFAULT_COMFYUI_ROOT)
-    unet_path = args.unet or cfg.get("unet_path")
+    unet_path = _resolve_model_subpath(
+        args.unet or cfg.get("unet_path"),
+        models_dir,
+        ("diffusion_models", "diffusion_models_pruned"),
+    )
     if not unet_path:
         raise ValueError("Missing --unet or preset unet_path.")
-    unet_cand = Path(unet_path)
-    if not unet_cand.is_absolute():
-        if unet_cand.exists():
-            unet_path = str(unet_cand.resolve())
-        else:
-            for rel_cand in (
-                Path(models_dir) / unet_cand,
-                Path(models_dir) / "diffusion_models" / unet_cand.name,
-                Path(models_dir) / "diffusion_models_pruned" / unet_cand.name,
-            ):
-                if rel_cand.exists():
-                    unet_path = str(rel_cand.resolve())
-                    break
+    regen_unet_path = _resolve_model_subpath(
+        getattr(args, "regen_unet", None) or cfg.get("regen_unet_path"),
+        models_dir,
+        ("diffusion_models_pruned", "diffusion_models"),
+    )
+    latent_upscaler_path = _resolve_model_subpath(
+        getattr(args, "latent_upscaler", None) or cfg.get("latent_upscaler_path"),
+        models_dir,
+        ("regen_2k/latent_upsampler", "latent_upscale_models"),
+    )
 
     raw_keep = args.keep_gpu_blocks if args.keep_gpu_blocks is not None else cfg.get("keep_gpu_blocks")
     if isinstance(raw_keep, str) and raw_keep.strip().lstrip("+-").isdigit():
@@ -783,7 +803,21 @@ def _cmd_dense(args: argparse.Namespace) -> None:
                 args.step_cache_thresh if args.step_cache_thresh is not None else cfg.get("step_cache_thresh", 0.0)
             ),
             ffmpeg_preset=str(args.ffmpeg_preset or cfg.get("ffmpeg_preset", "slow")),
-            custom_sigmas=custom_sigmas,
+            custom_sigmas=None if regen_unet_path is not None else custom_sigmas,
+            regen_unet_path=regen_unet_path,
+            latent_upscaler_path=latent_upscaler_path,
+            regen_width=int(
+                args.regen_width if getattr(args, "regen_width", None) is not None else cfg.get("regen_width", 1920)
+            ),
+            regen_height=int(
+                args.regen_height if getattr(args, "regen_height", None) is not None else cfg.get("regen_height", 1080)
+            ),
+            regen_seed=(
+                int(args.regen_seed)
+                if getattr(args, "regen_seed", None) is not None
+                else (int(cfg["regen_seed"]) if cfg.get("regen_seed") is not None else None)
+            ),
+            regen_sigmas=custom_sigmas if regen_unet_path is not None else None,
             pi_h3_adapter=pi_h3_adapter,
             pi_h3_strength=pi_h3_strength,
             pi_h3_dwd=pi_h3_dwd,
@@ -1073,6 +1107,11 @@ def main() -> None:
     p_dense.add_argument("--task", choices=["auto", "fl2va", "ref2va", "image"], default=None)
     p_dense.add_argument("--is-ph3", action="store_true", help="Enable P-H3 image conditioning for P-H3 image checkpoints")
     p_dense.add_argument("--regen-profile", default=None, help="Select custom sigma profile (balanced, text_preserve, creative, or none)")
+    p_dense.add_argument("--regen-unet", default=None, help="Stage-2 Regen2K UNET safetensors for 2-stage latent upscale + refine")
+    p_dense.add_argument("--latent-upscaler", default=None, help="MiniMax-H3 latent upscaler safetensors for 2-stage Regen2K")
+    p_dense.add_argument("--regen-width", type=int, default=None, help="Target width after Stage-2 Regen2K (default 1920)")
+    p_dense.add_argument("--regen-height", type=int, default=None, help="Target height after Stage-2 Regen2K (default 1080)")
+    p_dense.add_argument("--regen-seed", type=int, default=None, help="Optional noise seed for Stage-2 Regen2K refiner")
     p_dense.add_argument("--ref-image", action="append", default=None, help="Repeatable reference image (<Picture 1..N>)")
     p_dense.add_argument("--ref-video", action="append", default=None, help="Repeatable reference video (<Video 1..3>, 24 fps, 2-15s)")
     p_dense.add_argument("--no-ref-video-audio", action="store_true", help="Do not extract embedded audio track from --ref-video inputs")

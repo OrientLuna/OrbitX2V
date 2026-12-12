@@ -2,6 +2,19 @@
 
 All notable changes to **OrbitX2V (`orbit-x2v`)** are documented in this file.
 
+## [0.5.1] - 2026-12-12
+
+### Added
+- **2-Stage `Regen2K` CLI Pipeline (`dense/runner.py`, `cli.py`, `configs/minimini_h3_regen2k_svdq_16g.json`)**:
+  - Added native `Stage-1 FL2VA -> MiniMaxH3LatentUpscaler -> Stage-2 Regen2K -> Fast 24L VAE` end-to-end execution via `--regen-unet`, `--latent-upscaler`, `--regen-width`, `--regen-height`, and `--regen-seed`, with automatic border center-cropping (`1088 -> 1080`).
+  - Real-machine verified on **RTX 3080 20GB** (`1920×1080×124f`, `pi-H3` 4-step Stage-1 + 3-step `Regen2K v1.1`, `943.66 s`, `peak_nvidia_smi_gib=19.355 GiB`, `zero_skipped_lora=true`).
+- **`v1.1` Presets**: Aligned `configs/minimini_h3_fl2va_svdq_16g.json` and `configs/minimini_h3_regen2k_svdq_16g.json` to `v1.1` checkpoints.
+
+### Fixed
+- **`pi-H3 DWD` `'set'` Weight Patch Materialization (`dense/pi_h3.py`)**:
+  - Fixed `_materialize_runner_set_patches` to route `SVDQuantBypassLinear` layers via `set_weight_override(..., source="pi_h3_set")` and replace `QuantizedTensor`-backed `MixedPrecisionOp` parameters with dense `bfloat16` `nn.Parameter` without triggering `NotImplementedError: QuantizedTensor.copy_`.
+  - Real-GPU verified end-to-end (`1024×576×124f`, `zero_skipped_lora=true`) on **RTX 3080 20GB** (`207.03 s`, `18.301 GiB`) and **RTX 5060 Ti 16GB (Blackwell `cu130`)** (`235.07 s`, `11.12 GiB` peak reserved).
+
 ## [0.5.0.1] - 2026-12-12
 
 ### Added

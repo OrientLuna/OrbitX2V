@@ -1136,7 +1136,7 @@ def test_v043_prerelease_hardening_guards(monkeypatch, tmp_path: Path) -> None:
     from orbit_x2v.tiers import LayerExpertPayload, TieredExpertStore
     from orbit_x2v.uma import install_uma_mem_info_patch, resolve_runtime_policy, uninstall_uma_mem_info_patch
 
-    assert orbit_x2v.__version__ == "0.5.0.1"
+    assert orbit_x2v.__version__ == "0.5.1"
 
     # 1. Double MiniMaxH3Runner.close() & empty-owner close() must NOT evict third-party ComfyUI models
     unrelated_detached: list[bool] = []

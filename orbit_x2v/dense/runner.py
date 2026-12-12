@@ -222,6 +222,62 @@ def _write_wav_pcm16(path: Path, waveform: np.ndarray, sample_rate: int) -> None
         wf.writeframes(interleaved.tobytes())
 
 
+def _center_crop_frames_hw(images: torch.Tensor, target_w: int, target_h: int) -> torch.Tensor:
+    """Center-crop decoded [T, H, W, C] frames when latent grid alignment padded H/W (e.g. 1088 -> 1080)."""
+    cur_h, cur_w = int(images.shape[1]), int(images.shape[2])
+    if cur_h > int(target_h) and int(target_h) > 0:
+        h0 = (cur_h - int(target_h)) // 2
+        images = images[:, h0 : h0 + int(target_h), :, :]
+    if cur_w > int(target_w) and int(target_w) > 0:
+        w0 = (cur_w - int(target_w)) // 2
+        images = images[:, :, w0 : w0 + int(target_w), :]
+    return images
+
+
+def _run_latent_upscale_stage(
+    upscaler_path: Path,
+    samples_dict: dict[str, Any],
+    *,
+    target_w: int,
+    target_h: int,
+    device: torch.device,
+) -> tuple[dict[str, Any], int, int]:
+    """Run MiniMaxH3LatentUpscaler on Stage-1 video latent while passing audio latent through unchanged."""
+    import comfy.nested_tensor
+    import comfy.ops
+    import comfy.utils
+    from comfy.ldm.minimax.latent_upscaler import MiniMaxH3LatentUpscaler
+
+    up_w = max(32, ((int(target_w) + 31) // 32) * 32)
+    up_h = max(32, ((int(target_h) + 31) // 32) * 32)
+    sd_up = comfy.utils.load_torch_file(str(upscaler_path))
+    upscaler = MiniMaxH3LatentUpscaler(
+        in_channels=sd_up["conv_in.weight"].shape[1],
+        channels=sd_up["conv_in.weight"].shape[0],
+        in_blocks=len({k.split(".")[1] for k in sd_up if k.startswith("in_blocks.") and ".in_layers." in k}),
+        out_blocks=len({k.split(".")[1] for k in sd_up if k.startswith("out_blocks.") and ".in_layers." in k}),
+        temporal_kernel=sd_up["in_blocks.1.dwconv.weight"].shape[2],
+        dtype=torch.bfloat16,
+        operations=comfy.ops.disable_weight_init,
+    )
+    upscaler.load_state_dict(sd_up, strict=True)
+    del sd_up
+    upscaler = upscaler.to(device=device, dtype=torch.bfloat16).eval()
+    try:
+        samples_t = samples_dict["samples"]
+        is_nested = bool(getattr(samples_t, "is_nested", False))
+        vid_lat = samples_t.tensors[0] if is_nested else samples_t
+        aud_lat = samples_t.tensors[1] if is_nested else None
+        target_size = (int(vid_lat.shape[2]), up_h // 16, up_w // 16)
+        z_up = upscaler(vid_lat.to(device=device, dtype=torch.bfloat16), target_size).detach().cpu().to(vid_lat.dtype)
+        out = samples_dict.copy()
+        out["samples"] = comfy.nested_tensor.NestedTensor((z_up, aud_lat)) if aud_lat is not None else z_up
+        out.pop("noise_mask", None)
+        return out, up_w, up_h
+    finally:
+        del upscaler
+
+
 def _mux_mp4(
     frames_u8: np.ndarray,
     waveform: np.ndarray,
@@ -714,6 +770,208 @@ class MiniMaxH3Runner:
             self._resident_cache[key] = mp
         return mp
 
+    def _resolve_asset_path(
+        self,
+        raw_path: str | Path,
+        *,
+        subdirs: tuple[str, ...],
+        folder_key: str | None = None,
+    ) -> Path:
+        import folder_paths
+
+        p = Path(raw_path)
+        if p.is_absolute():
+            if not p.exists():
+                raise FileNotFoundError(f"Asset not found: {p}")
+            return p.resolve()
+        cands = [Path(self.models_dir) / p, *(Path(self.models_dir) / sub / p.name for sub in subdirs)]
+        for cand in cands:
+            if cand.exists():
+                return cand.resolve()
+        if folder_key is not None:
+            try:
+                fp = folder_paths.get_full_path(folder_key, p.name)
+                if fp and Path(fp).exists():
+                    return Path(fp).resolve()
+            except Exception:
+                pass
+        raise FileNotFoundError(f"Asset {raw_path!r} not found under models_dir={self.models_dir} ({subdirs})")
+
+    def _run_dit_stage(
+        self,
+        *,
+        unet_p: Path,
+        pruned_loader: bool,
+        parallel_workers: int,
+        policy: Any,
+        eff_chunk_size: int,
+        keep_gpu_blocks: int | str | None,
+        conditioning: Any,
+        latent: dict[str, Any],
+        seed: int,
+        steps: int,
+        sampler_name: str,
+        scheduler_name: str,
+        custom_sigmas: Sequence[float] | None,
+        width: int,
+        height: int,
+        length: int,
+        sage_fp8_attention: bool,
+        step_cache_thresh: float,
+        step_cache_warmup: int,
+        step_cache_tail: int,
+        step_cache_max_skips: int,
+        pi_h3_adapter: str | Path | None = None,
+        pi_h3_strength: float = 1.0,
+        pi_h3_dwd: bool = True,
+        pi_h3_final_step_scale: float = 0.5,
+        pi_h3_skip_mismatched_lora: bool = False,
+    ) -> tuple[dict[str, Any], Any, int, int, int, float, float]:
+        from comfy_extras.nodes_custom_sampler import BasicGuider, BasicScheduler, KSamplerSelect, RandomNoise, SamplerCustomAdvanced
+        from .fast_attention import install_dense_sage_fp8
+        from .loader import detect_storage_kind
+        from .step_cache import install_dense_step_cache
+        from .streaming import FixedSlotBlockStreamer, _find_block_container, install_sequence_chunked_mlp
+
+        self.runtime.reset_peak_memory_stats(self.device)
+        eff_parallel_workers = 1 if detect_storage_kind(unet_p) != "non_rotational" else int(parallel_workers)
+        model_patcher = self._get_unet(unet_p, pruned_loader=pruned_loader, parallel_workers=eff_parallel_workers)
+
+        pi_contract = None
+        if pi_h3_adapter is not None:
+            from .pi_h3 import apply_pi_h3_adapter
+
+            model_patcher, pi_contract = apply_pi_h3_adapter(
+                model_patcher,
+                pi_h3_adapter,
+                strength=float(pi_h3_strength),
+                steps=int(steps),
+                enable_dwd=bool(pi_h3_dwd),
+                comfyui_root=self.comfyui_root,
+                skip_mismatched_lora=bool(pi_h3_skip_mismatched_lora),
+                materialize_patches=True,
+            )
+            self._track_owned(model_patcher)
+
+        dm = model_patcher.model.diffusion_model
+        _, blocks_raw = _find_block_container(dm)
+        blocks = blocks_raw if blocks_raw is not None else []
+        if blocks and (
+            eff_chunk_size > 0
+            or any(hasattr(getattr(blocks[0], a, None), "chunk_size") for a in ("mlp", "ffn", "ff", "audio_ff", "img_mlp", "txt_mlp"))
+        ):
+            install_sequence_chunked_mlp(model_patcher, chunk_size=eff_chunk_size)
+        n_blocks = len(blocks)
+        unet_size_gib = unet_p.stat().st_size / (1024.0**3) if unet_p.exists() else None
+        eff_budget_gb = self.vram_budget_gb
+        if not self.resident and self.runtime.backend_name in ("cuda", "rocm") and self.runtime.is_available():
+            try:
+                free_b, _ = self.runtime.mem_get_info(self.device)
+                eff_budget_gb = min(eff_budget_gb, float(free_b) / (1024.0**3) + 0.5)
+            except Exception:
+                pass
+        if pi_contract is not None:
+            extra_pi_gib = float(pi_contract.adapter_patch_size_gib) + (
+                float(pi_contract.dwd_size_gib) if (bool(pi_h3_dwd) and pi_contract.is_dwd) else 0.0
+            )
+            eff_budget_gb = max(1.0, eff_budget_gb - extra_pi_gib)
+        resolved_keep = resolve_keep_gpu_blocks(
+            eff_budget_gb,
+            n_blocks,
+            keep_gpu_blocks,
+            runtime_paradigm=policy.paradigm,
+            unet_size_gib=unet_size_gib,
+            width=int(width),
+            height=int(height),
+            length=int(length),
+            chunked_mlp=(eff_chunk_size > 0),
+        )
+        streamer = None
+        sage_handle = None
+        cache_handle = None
+        orig_load = model_patcher.load
+        orig_model_size = model_patcher.model_size
+        cache_skipped = 0
+        eff_steps = len(custom_sigmas) - 1 if (custom_sigmas is not None and len(custom_sigmas) >= 2) else int(steps)
+        cache_total = int(eff_steps)
+        dwd_loaded: list[Any] = []
+        try:
+            if policy.offload and resolved_keep < n_blocks:
+                streamer = FixedSlotBlockStreamer(dm, keep_gpu_blocks=resolved_keep, device=self.device)
+                # Prevent ComfyUI load_models_gpu() inside SamplerCustomAdvanced from pulling offloaded blocks to VRAM.
+                model_patcher.load = lambda *a, **kw: None
+                model_patcher.model_size = lambda: 0
+
+            if pi_contract is not None and bool(pi_h3_dwd) and pi_contract.is_dwd and hasattr(model_patcher, "get_additional_models_with_key"):
+                dwd_loaded = list(model_patcher.get_additional_models_with_key("lakonlab_dwd") or ())
+                if dwd_loaded:
+                    import comfy.model_management
+
+                    comfy.model_management.load_models_gpu(dwd_loaded)
+
+            if sage_fp8_attention:
+                sage_handle = install_dense_sage_fp8(model_patcher)
+            if float(step_cache_thresh) > 0.0:
+                cache_handle = install_dense_step_cache(
+                    model_patcher,
+                    thresh=float(step_cache_thresh),
+                    warmup_steps=int(step_cache_warmup),
+                    tail_steps=int(step_cache_tail),
+                    max_consecutive_skips=int(step_cache_max_skips),
+                    total_steps=int(eff_steps),
+                )
+
+            if custom_sigmas is not None and len(custom_sigmas) >= 2:
+                sigmas = torch.tensor([float(s) for s in custom_sigmas], dtype=torch.float32)
+            elif pi_contract is not None:
+                from .pi_h3 import build_pi_h3_sigmas
+
+                sigmas = build_pi_h3_sigmas(
+                    model_patcher.get_model_object("model_sampling"),
+                    steps=int(steps),
+                    min_raw_t=0.0,
+                    max_raw_t=1.0,
+                    final_step_size_scale=float(pi_h3_final_step_scale),
+                )
+            else:
+                sigmas = BasicScheduler.execute(model_patcher, scheduler_name, int(steps), 1.0)[0]
+            sampler = KSamplerSelect.execute(sampler_name)[0]
+            noise = RandomNoise.execute(int(seed))[0]
+            guider = BasicGuider.execute(model_patcher, conditioning)[0]
+            out_latent, _ = SamplerCustomAdvanced.execute(noise, guider, sampler, sigmas, latent)
+            if cache_handle is not None:
+                st = cache_handle.stats
+                cache_skipped = st.steps_cached
+                cache_total = st.steps_total
+        finally:
+            if dwd_loaded:
+                for dm_head in dwd_loaded:
+                    if hasattr(dm_head, "unpatch_model"):
+                        try:
+                            dm_head.unpatch_model(self.device if self.resident else torch.device("cpu"), unpatch_weights=True)
+                        except Exception:
+                            pass
+            if cache_handle is not None:
+                cache_handle.uninstall()
+            if sage_handle is not None:
+                sage_handle.uninstall()
+            model_patcher.load = orig_load
+            model_patcher.model_size = orig_model_size
+            if streamer is not None:
+                streamer.close()
+        alloc_mb = self.runtime.max_memory_allocated(self.device) / (1024**2)
+        res_mb = self.runtime.max_memory_reserved(self.device) / (1024**2)
+        del guider, noise, sampler, sigmas
+        if not self.resident:
+            del blocks, blocks_raw, orig_load, orig_model_size, streamer, sage_handle, cache_handle, dm, model_patcher
+            self._clear_vram(
+                discard_models=True,
+                drop_cache_paths=[unet_p],
+                owned_model_ids=self._owned_model_ids if self._owned_model_ids else None,
+                runtime=self.runtime,
+            )
+        return out_latent, pi_contract, eff_steps, cache_skipped, cache_total, alloc_mb, res_mb
+
     @torch.no_grad()
     def generate(
         self,
@@ -754,6 +1012,12 @@ class MiniMaxH3Runner:
         parallel_workers: int = 8,
         ffmpeg_preset: str = "slow",
         custom_sigmas: Sequence[float] | None = None,
+        regen_unet_path: str | Path | None = None,
+        latent_upscaler_path: str | Path | None = None,
+        regen_width: int = 1920,
+        regen_height: int = 1080,
+        regen_seed: int | None = None,
+        regen_sigmas: Sequence[float] | None = None,
         pi_h3_adapter: str | Path | None = None,
         pi_h3_strength: float = 1.0,
         pi_h3_dwd: bool = True,
@@ -765,12 +1029,8 @@ class MiniMaxH3Runner:
         import folder_paths
         import nodes
         from comfy_extras.nodes_audio import vae_decode_audio
-        from comfy_extras.nodes_custom_sampler import BasicGuider, BasicScheduler, KSamplerSelect, RandomNoise, SamplerCustomAdvanced
         from comfy_extras.nodes_minimax_h3 import MiniMaxH3ImageToVideo, MiniMaxH3ReferenceToVideo
         from ..uma import resolve_runtime_policy
-        from .fast_attention import install_dense_sage_fp8
-        from .step_cache import install_dense_step_cache
-        from .streaming import FixedSlotBlockStreamer, install_sequence_chunked_mlp
 
         ref_imgs_list = [p for p in (ref_images or ()) if p]
         ref_vids_list = [p for p in (ref_videos or ()) if p]
@@ -922,6 +1182,7 @@ class MiniMaxH3Runner:
                     clip, video_vae, prompt, width, height, length, first_frame=ff_t, last_frame=lf_t
                 )
                 del ff_t, lf_t
+            regen_positive = clip.encode_from_tokens_scheduled(clip.tokenize(prompt, images=[])) if regen_unet_path is not None else None
             s1_alloc_mb = self.runtime.max_memory_allocated(self.device) / (1024**2)
             s1_res_mb = self.runtime.max_memory_reserved(self.device) / (1024**2)
         finally:
@@ -947,149 +1208,102 @@ class MiniMaxH3Runner:
             )
         s1_time = time.perf_counter() - t1
 
-        # Stage 2: Load Pruned+SVDQuant UNET cleanly and denoise (with optional SageFP8 + Step-Cache)
+        # Stage 2: Load Pruned+SVDQuant UNET cleanly and denoise (+ optional 2-stage LatentUpscaler + Regen2K refine)
         t2 = time.perf_counter()
-        self.runtime.reset_peak_memory_stats(self.device)
-        unet_p = Path(unet_path)
-        if not unet_p.is_absolute():
-            unet_p = Path(folder_paths.get_full_path_or_raise("diffusion_models", str(unet_path)))
-        from .loader import detect_storage_kind
-
-        eff_parallel_workers = 1 if detect_storage_kind(unet_p) != "non_rotational" else int(parallel_workers)
-        model_patcher = self._get_unet(unet_p, pruned_loader=pruned_loader, parallel_workers=eff_parallel_workers)
-
-        pi_contract = None
-        if pi_h3_adapter is not None:
-            from .pi_h3 import apply_pi_h3_adapter
-
-            model_patcher, pi_contract = apply_pi_h3_adapter(
-                model_patcher,
-                pi_h3_adapter,
-                strength=float(pi_h3_strength),
-                steps=int(steps),
-                enable_dwd=bool(pi_h3_dwd),
-                comfyui_root=self.comfyui_root,
-                skip_mismatched_lora=bool(pi_h3_skip_mismatched_lora),
-                materialize_patches=True,
-            )
-            self._track_owned(model_patcher)
-
-        dm = model_patcher.model.diffusion_model
-        from .streaming import _find_block_container
-
-        _, blocks_raw = _find_block_container(dm)
-        blocks = blocks_raw if blocks_raw is not None else []
-        if blocks and (eff_chunk_size > 0 or any(hasattr(getattr(blocks[0], a, None), "chunk_size") for a in ("mlp", "ffn", "ff", "audio_ff", "img_mlp", "txt_mlp"))):
-            install_sequence_chunked_mlp(model_patcher, chunk_size=eff_chunk_size)
-        n_blocks = len(blocks)
-        unet_size_gib = unet_p.stat().st_size / (1024.0**3) if unet_p.exists() else None
-        eff_budget_gb = self.vram_budget_gb
-        if not self.resident and self.runtime.backend_name in ("cuda", "rocm") and self.runtime.is_available():
-            try:
-                free_b, _ = self.runtime.mem_get_info(self.device)
-                eff_budget_gb = min(eff_budget_gb, float(free_b) / (1024.0**3) + 0.5)
-            except Exception:
-                pass
-        if pi_contract is not None:
-            extra_pi_gib = float(pi_contract.adapter_patch_size_gib) + (
-                float(pi_contract.dwd_size_gib) if (bool(pi_h3_dwd) and pi_contract.is_dwd) else 0.0
-            )
-            eff_budget_gb = max(1.0, eff_budget_gb - extra_pi_gib)
-        resolved_keep = resolve_keep_gpu_blocks(
-            eff_budget_gb,
-            n_blocks,
-            keep_gpu_blocks,
-            runtime_paradigm=policy.paradigm,
-            unet_size_gib=unet_size_gib,
+        unet_p = self._resolve_asset_path(
+            unet_path,
+            subdirs=("diffusion_models", "diffusion_models_pruned"),
+            folder_key="diffusion_models",
+        )
+        two_stage_regen = regen_unet_path is not None
+        out_latent, pi_contract, eff_steps, cache_skipped, cache_total, s2_alloc_mb, s2_res_mb = self._run_dit_stage(
+            unet_p=unet_p,
+            pruned_loader=pruned_loader,
+            parallel_workers=parallel_workers,
+            policy=policy,
+            eff_chunk_size=eff_chunk_size,
+            keep_gpu_blocks=keep_gpu_blocks,
+            conditioning=positive,
+            latent=latent,
+            seed=int(seed),
+            steps=int(steps),
+            sampler_name=sampler_name,
+            scheduler_name=scheduler_name,
+            custom_sigmas=None if two_stage_regen else custom_sigmas,
             width=int(width),
             height=int(height),
             length=int(length),
-            chunked_mlp=(eff_chunk_size > 0),
+            sage_fp8_attention=sage_fp8_attention,
+            step_cache_thresh=step_cache_thresh,
+            step_cache_warmup=step_cache_warmup,
+            step_cache_tail=step_cache_tail,
+            step_cache_max_skips=step_cache_max_skips,
+            pi_h3_adapter=pi_h3_adapter,
+            pi_h3_strength=pi_h3_strength,
+            pi_h3_dwd=bool(pi_h3_dwd) and (not two_stage_regen),
+            pi_h3_final_step_scale=pi_h3_final_step_scale,
+            pi_h3_skip_mismatched_lora=pi_h3_skip_mismatched_lora,
         )
-        streamer = None
-        sage_handle = None
-        cache_handle = None
-        orig_load = model_patcher.load
-        orig_model_size = model_patcher.model_size
-        cache_skipped = 0
-        eff_steps = len(custom_sigmas) - 1 if (custom_sigmas is not None and len(custom_sigmas) >= 2) else int(steps)
-        cache_total = int(eff_steps)
-        dwd_loaded: list[Any] = []
-        try:
-            if policy.offload and resolved_keep < n_blocks:
-                streamer = FixedSlotBlockStreamer(dm, keep_gpu_blocks=resolved_keep, device=self.device)
-                # Prevent ComfyUI load_models_gpu() inside SamplerCustomAdvanced from pulling offloaded blocks to VRAM.
-                model_patcher.load = lambda *a, **kw: None
-                model_patcher.model_size = lambda: 0
+        del positive, latent
 
-            if pi_contract is not None and bool(pi_h3_dwd) and pi_contract.is_dwd and hasattr(model_patcher, "get_additional_models_with_key"):
-                dwd_loaded = list(model_patcher.get_additional_models_with_key("lakonlab_dwd") or ())
-                if dwd_loaded:
-                    import comfy.model_management
-
-                    comfy.model_management.load_models_gpu(dwd_loaded)
-
-            if sage_fp8_attention:
-                sage_handle = install_dense_sage_fp8(model_patcher)
-            if float(step_cache_thresh) > 0.0:
-                cache_handle = install_dense_step_cache(
-                    model_patcher,
-                    thresh=float(step_cache_thresh),
-                    warmup_steps=int(step_cache_warmup),
-                    tail_steps=int(step_cache_tail),
-                    max_consecutive_skips=int(step_cache_max_skips),
-                    total_steps=int(eff_steps),
-                )
-
-            if custom_sigmas is not None and len(custom_sigmas) >= 2:
-                sigmas = torch.tensor([float(s) for s in custom_sigmas], dtype=torch.float32)
-            elif pi_contract is not None:
-                from .pi_h3 import build_pi_h3_sigmas
-
-                sigmas = build_pi_h3_sigmas(
-                    model_patcher.get_model_object("model_sampling"),
-                    steps=int(steps),
-                    min_raw_t=0.0,
-                    max_raw_t=1.0,
-                    final_step_size_scale=float(pi_h3_final_step_scale),
-                )
-            else:
-                sigmas = BasicScheduler.execute(model_patcher, scheduler_name, int(steps), 1.0)[0]
-            sampler = KSamplerSelect.execute(sampler_name)[0]
-            noise = RandomNoise.execute(int(seed))[0]
-            guider = BasicGuider.execute(model_patcher, positive)[0]
-            out_latent, _ = SamplerCustomAdvanced.execute(noise, guider, sampler, sigmas, latent)
-            if cache_handle is not None:
-                st = cache_handle.stats
-                cache_skipped = st.steps_cached
-                cache_total = st.steps_total
-        finally:
-            if dwd_loaded:
-                for dm_head in dwd_loaded:
-                    if hasattr(dm_head, "unpatch_model"):
-                        try:
-                            dm_head.unpatch_model(self.device if self.resident else torch.device("cpu"), unpatch_weights=True)
-                        except Exception:
-                            pass
-            if cache_handle is not None:
-                cache_handle.uninstall()
-            if sage_handle is not None:
-                sage_handle.uninstall()
-            model_patcher.load = orig_load
-            model_patcher.model_size = orig_model_size
-            if streamer is not None:
-                streamer.close()
-        s2_alloc_mb = self.runtime.max_memory_allocated(self.device) / (1024**2)
-        s2_res_mb = self.runtime.max_memory_reserved(self.device) / (1024**2)
-        del guider, noise, sampler, sigmas, positive, latent
-        if not self.resident:
-            del blocks, blocks_raw, orig_load, orig_model_size, streamer, sage_handle, cache_handle, dm, model_patcher
-            self._clear_vram(
-                discard_models=True,
-                drop_cache_paths=[unet_p],
-                owned_model_ids=self._owned_model_ids if self._owned_model_ids else None,
-                runtime=self.runtime,
+        stage1_out_latent = None
+        if two_stage_regen:
+            stage1_out_latent = out_latent
+            upscaler_p = self._resolve_asset_path(
+                latent_upscaler_path or "minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors",
+                subdirs=("regen_2k/latent_upsampler", "latent_upscale_models"),
+                folder_key="latent_upscale_models",
             )
+            self.runtime.reset_peak_memory_stats(self.device)
+            upscaled_latent, up_w, up_h = _run_latent_upscale_stage(
+                upscaler_p,
+                stage1_out_latent,
+                target_w=int(regen_width),
+                target_h=int(regen_height),
+                device=self.device,
+            )
+            s2_up_alloc_mb = self.runtime.max_memory_allocated(self.device) / (1024**2)
+            s2_up_res_mb = self.runtime.max_memory_reserved(self.device) / (1024**2)
+            if not self.resident:
+                self._clear_vram(discard_models=True, drop_cache_paths=[upscaler_p], runtime=self.runtime)
+
+            regen_unet_p = self._resolve_asset_path(
+                regen_unet_path,
+                subdirs=("diffusion_models_pruned", "diffusion_models"),
+                folder_key="diffusion_models",
+            )
+            eff_regen_chunk = (
+                16384
+                if (policy.paradigm != "uma_resident" and self.vram_budget_gb < 32.0 and mlp_chunk_size is None)
+                else eff_chunk_size
+            )
+            eff_regen_sigmas = regen_sigmas or custom_sigmas or (0.5, 0.3, 0.12, 0.0)
+            out_latent, _, eff_steps, cache_skipped, cache_total, s2r_alloc_mb, s2r_res_mb = self._run_dit_stage(
+                unet_p=regen_unet_p,
+                pruned_loader=pruned_loader,
+                parallel_workers=parallel_workers,
+                policy=policy,
+                eff_chunk_size=eff_regen_chunk,
+                keep_gpu_blocks=keep_gpu_blocks,
+                conditioning=regen_positive,
+                latent=upscaled_latent,
+                seed=int(regen_seed if regen_seed is not None else seed),
+                steps=len(eff_regen_sigmas) - 1,
+                sampler_name=sampler_name,
+                scheduler_name=scheduler_name,
+                custom_sigmas=eff_regen_sigmas,
+                width=up_w,
+                height=up_h,
+                length=int(length),
+                sage_fp8_attention=sage_fp8_attention,
+                step_cache_thresh=0.0,
+                step_cache_warmup=step_cache_warmup,
+                step_cache_tail=step_cache_tail,
+                step_cache_max_skips=step_cache_max_skips,
+            )
+            del upscaled_latent, regen_positive
+            s2_alloc_mb = max(s2_alloc_mb, s2_up_alloc_mb, s2r_alloc_mb)
+            s2_res_mb = max(s2_res_mb, s2_up_res_mb, s2r_res_mb)
         s2_time = time.perf_counter() - t2
 
         # Stage 3: Video VAE decode (DWD pixel head, Fast 24L, custom H3-VAE-MT, or Std 36L) + Audio VAE decode -> mux MP4
@@ -1097,7 +1311,7 @@ class MiniMaxH3Runner:
         self.runtime.reset_peak_memory_stats(self.device)
         used_dwd = False
         images = None
-        if pi_contract is not None and bool(pi_h3_dwd) and pi_contract.is_dwd:
+        if (not two_stage_regen) and pi_contract is not None and bool(pi_h3_dwd) and pi_contract.is_dwd:
             from .pi_h3 import decode_pi_h3_video_pixels
 
             try:
@@ -1108,6 +1322,8 @@ class MiniMaxH3Runner:
             dec_vae = self._get_decode_video_vae(video_vae_name, fast_video_vae_path, video_vae_path=video_vae_path)
             images = nodes.VAEDecode().decode(dec_vae, out_latent)[0]
         assert images is not None
+        if two_stage_regen:
+            images = _center_crop_frames_hw(images, int(regen_width), int(regen_height))
         frames_u8 = (torch.clamp(images, 0.0, 1.0) * 255.0).round().to(torch.uint8).cpu().numpy()
         del images
         if not self.resident and not used_dwd:
@@ -1121,12 +1337,12 @@ class MiniMaxH3Runner:
             )
 
         audio_vae = self._get_audio_vae(audio_vae_name)
-        audio_out = vae_decode_audio(audio_vae, out_latent)
+        audio_out = vae_decode_audio(audio_vae, stage1_out_latent if stage1_out_latent is not None else out_latent)
         waveform = audio_out["waveform"][0].detach().float().cpu().numpy()
         sr = int(audio_out["sample_rate"])
         s3_alloc_mb = self.runtime.max_memory_allocated(self.device) / (1024**2)
         s3_res_mb = self.runtime.max_memory_reserved(self.device) / (1024**2)
-        del audio_out, out_latent
+        del audio_out, out_latent, stage1_out_latent
         if not self.resident:
             del audio_vae
             self._clear_vram(
