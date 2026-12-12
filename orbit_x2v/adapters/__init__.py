@@ -2,7 +2,7 @@
 
 from .lingbot import LingBotMoEAdapter
 from .magi2 import Magi2DualGPUPipelineAdapter, Magi2MoEAdapter
-from .wan22 import Wan22DualExpertAdapter, Wan22DualExpertConfig
+from .wan22 import VaceHintStepCache, Wan22DualExpertAdapter, Wan22DualExpertConfig
 
 ADAPTER_REGISTRY: dict[str, type] = {
     "lingbot": LingBotMoEAdapter,
@@ -15,6 +15,7 @@ __all__ = [
     "LingBotMoEAdapter",
     "Magi2DualGPUPipelineAdapter",
     "Magi2MoEAdapter",
+    "VaceHintStepCache",
     "Wan22DualExpertAdapter",
     "Wan22DualExpertConfig",
 ]

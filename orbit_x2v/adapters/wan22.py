@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import Future, ThreadPoolExecutor
 import gc
 import time
 from dataclasses import dataclass
@@ -13,10 +14,169 @@ from ..dense.runner import resolve_keep_gpu_blocks
 from ..dense.streaming import (
     FixedSlotBlockStreamer,
     _find_block_container,
+    _measure_module_tree_bytes,
     _move_module_to_device,
     install_sequence_chunked_mlp,
     measure_model_block_bytes,
 )
+
+
+def _measure_vace_bytes(mod: Any) -> int:
+    """Measure resident parameter/buffer/SVDQuant-LoRA bytes of ``mod.vace_blocks`` if present."""
+    vace_blocks = getattr(mod, "vace_blocks", None)
+    if vace_blocks is None:
+        return 0
+    return int(_measure_module_tree_bytes(vace_blocks))
+
+
+def _clone_hint_tree(val: Any) -> Any:
+    """Recursively detach/clone tensor outputs so callers never mutate cached VACE hints."""
+    if torch.is_tensor(val):
+        return val.detach().clone()
+    if isinstance(val, tuple):
+        return tuple(_clone_hint_tree(v) for v in val)
+    if isinstance(val, list):
+        return [_clone_hint_tree(v) for v in val]
+    if isinstance(val, dict):
+        return {k: _clone_hint_tree(v) for k, v in val.items()}
+    return val
+
+
+def _extract_vace_signature(args: tuple[Any, ...], kwargs: dict[str, Any]) -> torch.Tensor | None:
+    """Extract a lightweight FP32 CPU/device signature tensor from VACE forward inputs."""
+    candidates: list[Any] = []
+    for key in ("vace_context", "x", "hidden_states", "context", "t", "timestep"):
+        if key in kwargs:
+            candidates.append(kwargs[key])
+    candidates.extend(args)
+    candidates.extend(kwargs.values())
+
+    parts: list[torch.Tensor] = []
+    for item in candidates:
+        if torch.is_tensor(item) and item.numel() > 0:
+            flat = item.detach().reshape(-1)
+            if flat.is_floating_point():
+                if flat.numel() > 256:
+                    stride = max(1, flat.numel() // 256)
+                    flat = flat[::stride][:256]
+                parts.append(flat.to(dtype=torch.float32))
+                if len(parts) >= 2:
+                    break
+    if not parts:
+        return None
+    if len(parts) == 1:
+        return parts[0]
+    return torch.cat([p.to(device=parts[0].device) for p in parts], dim=0)
+
+
+class VaceHintStepCache:
+    """Conservative step cache for ``WanModel.forward_vace`` / ``VaceWanModel.forward_vace`` control hints.
+
+    Guarantees full recomputation during warmup steps, cooldown steps, immediately after an
+    expert boundary switch, or whenever input relative-L1 drift meets/exceeds ``threshold``.
+    """
+
+    def __init__(
+        self,
+        *,
+        threshold: float = 0.08,
+        warmup_steps: int = 2,
+        cooldown_steps: int = 2,
+        total_steps: int | None = None,
+    ) -> None:
+        self.threshold = float(threshold)
+        self.warmup_steps = max(0, int(warmup_steps))
+        self.cooldown_steps = max(0, int(cooldown_steps))
+        self.total_steps = int(total_steps) if total_steps is not None else None
+
+        self.step_index: int = 0
+        self.last_expert_name: str | None = None
+        self._cached_hints: Any = None
+        self._cached_sig: torch.Tensor | None = None
+        self.hits: int = 0
+        self.misses: int = 0
+
+    def reset(self, total_steps: int | None = None) -> None:
+        self.step_index = 0
+        self.last_expert_name = None
+        self._cached_hints = None
+        self._cached_sig = None
+        if total_steps is not None:
+            self.total_steps = int(total_steps)
+
+    def invalidate(self) -> None:
+        self._cached_hints = None
+        self._cached_sig = None
+
+    def should_reuse(
+        self,
+        sig: torch.Tensor | None,
+        *,
+        expert_name: str | None = None,
+        step_idx: int | None = None,
+    ) -> bool:
+        idx = self.step_index if step_idx is None else int(step_idx)
+        if self.threshold <= 0.0:
+            return False
+        if idx < self.warmup_steps:
+            return False
+        if self.total_steps is not None and self.cooldown_steps > 0 and idx >= (self.total_steps - self.cooldown_steps):
+            return False
+        if self.last_expert_name is not None and expert_name != self.last_expert_name:
+            return False
+        if self._cached_hints is None or self._cached_sig is None or sig is None:
+            return False
+        if sig.shape != self._cached_sig.shape or sig.device != self._cached_sig.device:
+            return False
+        denom = float(self._cached_sig.abs().sum().item())
+        if denom < 1e-6:
+            return float((sig - self._cached_sig).abs().sum().item()) < self.threshold * 1e-6
+        rel_drift = float((sig - self._cached_sig).abs().sum().item()) / denom
+        return rel_drift < self.threshold
+
+    def wrap_vace_forward(self, mod: Any, expert_name: str | None = None) -> bool:
+        """Wrap ``mod.forward_vace`` if present; return True if installed."""
+        orig = getattr(mod, "forward_vace", None)
+        if not callable(orig) or getattr(mod, "_orbit_vace_wrapped", False):
+            return False
+
+        had_instance_attr = "forward_vace" in getattr(mod, "__dict__", {})
+        saved_instance_attr = mod.__dict__.get("forward_vace") if had_instance_attr else None
+        cache = self
+
+        def _wrapped_forward_vace(*args: Any, **kwargs: Any) -> Any:
+            sig = _extract_vace_signature(args, kwargs)
+            cur_step = cache.step_index
+            if cache.should_reuse(sig, expert_name=expert_name, step_idx=cur_step):
+                cache.hits += 1
+                cache.step_index += 1
+                cache.last_expert_name = expert_name
+                return _clone_hint_tree(cache._cached_hints)
+
+            cache.misses += 1
+            out = orig(*args, **kwargs)
+            cache._cached_hints = _clone_hint_tree(out)
+            cache._cached_sig = sig.detach().clone() if sig is not None else None
+            cache.last_expert_name = expert_name
+            cache.step_index += 1
+            return out
+
+        mod._orbit_vace_restore = (had_instance_attr, saved_instance_attr)
+        mod._orbit_vace_wrapped = True
+        mod.forward_vace = _wrapped_forward_vace
+        return True
+
+    @staticmethod
+    def restore_vace_forward(mod: Any) -> None:
+        if not getattr(mod, "_orbit_vace_wrapped", False):
+            return
+        had_instance_attr, saved_instance_attr = getattr(mod, "_orbit_vace_restore", (False, None))
+        if had_instance_attr:
+            mod.forward_vace = saved_instance_attr
+        else:
+            getattr(mod, "__dict__", {}).pop("forward_vace", None)
+        getattr(mod, "__dict__", {}).pop("_orbit_vace_restore", None)
+        getattr(mod, "__dict__", {}).pop("_orbit_vace_wrapped", None)
 
 
 @dataclass(frozen=True)
@@ -30,12 +190,22 @@ class Wan22DualExpertConfig:
     mlp_chunk_size: int = 16384
     pack_workers: int = 4
     prefetch_lead_steps: int = 1
+    vace_keep_resident: bool = True
+    vace_stepcache_enabled: bool = False
+    vace_stepcache_threshold: float = 0.08
+    vace_stepcache_warmup_steps: int = 2
+    vace_stepcache_cooldown_steps: int = 2
+    prefetch_next_expert_pinned: bool = True
 
     def __post_init__(self) -> None:
         if not (0.0 <= float(self.boundary_ratio) <= 1.0):
             raise ValueError(f"boundary_ratio must be in [0, 1], got {self.boundary_ratio}")
         if int(self.num_train_timesteps) <= 0:
             raise ValueError(f"num_train_timesteps must be > 0, got {self.num_train_timesteps}")
+        if float(self.vace_stepcache_threshold) < 0.0:
+            raise ValueError(
+                f"vace_stepcache_threshold must be >= 0, got {self.vace_stepcache_threshold}"
+            )
 
 
 class Wan22DualExpertAdapter:
@@ -54,6 +224,7 @@ class Wan22DualExpertAdapter:
         *,
         device: str | torch.device | None = None,
         pin_host: bool = True,
+        total_steps: int | None = None,
     ) -> None:
         self.experts: dict[Literal["high", "low"], torch.nn.Module] = {
             "high": high_noise_expert,
@@ -70,6 +241,16 @@ class Wan22DualExpertAdapter:
 
         self._active_name: Literal["high", "low"] | None = None
         self._active_streamer: FixedSlotBlockStreamer | None = None
+        self._vace_cache = VaceHintStepCache(
+            threshold=self.config.vace_stepcache_threshold,
+            warmup_steps=self.config.vace_stepcache_warmup_steps,
+            cooldown_steps=self.config.vace_stepcache_cooldown_steps,
+            total_steps=total_steps,
+        )
+        self._prefetch_executor: ThreadPoolExecutor | None = None
+        self._prefetch_future: Future[Any] | None = None
+        self._pinned_experts: set[str] = set()
+        self.vace_resident_bytes: int = 0
 
         self.handoff_count = 0
         self.handoff_ms: list[float] = []
@@ -94,16 +275,54 @@ class Wan22DualExpertAdapter:
             "high_steps": self.high_steps,
             "low_steps": self.low_steps,
             "vram_budget_gb": float(self.config.vram_budget_gb),
+            "vace_resident_bytes": int(self.vace_resident_bytes),
+            "vace_stepcache_enabled": bool(self.config.vace_stepcache_enabled),
+            "vace_cache_hits": int(self._vace_cache.hits),
+            "vace_cache_misses": int(self._vace_cache.misses),
         }
 
     def select_expert(self, timestep: float | torch.Tensor) -> Literal["high", "low"]:
         t_val = float(timestep.reshape(-1)[0].item()) if torch.is_tensor(timestep) else float(timestep)
         return "high" if t_val >= self.boundary_timestep else "low"
 
+    def _schedule_prefetch_other(self, active_target: Literal["high", "low"]) -> None:
+        if not (self.pin_host and self.config.prefetch_next_expert_pinned):
+            return
+        other: Literal["high", "low"] = "low" if active_target == "high" else "high"
+        if other in self._pinned_experts:
+            return
+        if self._prefetch_executor is None:
+            self._prefetch_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="wan22-pin")
+
+        def _pin_cpu_fixed() -> None:
+            mod = self.experts[other]
+            vace_mod = getattr(mod, "vace_blocks", None)
+            target_mods = [vace_mod] if vace_mod is not None else [mod]
+            for tree in target_mods:
+                for sub in tree.modules():
+                    for pname, p in list(sub._parameters.items()):
+                        if p is not None and p.device.type == "cpu" and not p.is_pinned():
+                            try:
+                                sub._parameters[pname] = torch.nn.Parameter(
+                                    p.data.pin_memory(), requires_grad=False
+                                )
+                            except Exception:
+                                pass
+                    for bname, b in list(sub._buffers.items()):
+                        if b is not None and b.device.type == "cpu" and not b.is_pinned():
+                            try:
+                                sub._buffers[bname] = b.pin_memory()
+                            except Exception:
+                                pass
+            self._pinned_experts.add(other)
+
+        self._prefetch_future = self._prefetch_executor.submit(_pin_cpu_fixed)
+
     def _deactivate_current(self) -> None:
         if self._active_name is None:
             return
         mod = self.experts[self._active_name]
+        VaceHintStepCache.restore_vace_forward(mod)
         if self._active_streamer is not None:
             self._active_streamer.close()
             self._active_streamer = None
@@ -111,20 +330,30 @@ class Wan22DualExpertAdapter:
             _move_module_to_device(mod, torch.device("cpu"))
             gc.collect()
             self.runtime.empty_cache()
+        self.vace_resident_bytes = 0
         self._active_name = None
 
     def _activate(self, target: Literal["high", "low"]) -> None:
         if self._active_name == target:
             return
         t0 = time.perf_counter()
+        if self._prefetch_future is not None:
+            try:
+                self._prefetch_future.result()
+            except Exception:
+                pass
+            self._prefetch_future = None
+
         was_active = self._active_name is not None
         if was_active:
             self._deactivate_current()
+            self._vace_cache.invalidate()
 
         mod = self.experts[target]
         if int(self.config.mlp_chunk_size) > 0:
             install_sequence_chunked_mlp(mod, chunk_size=int(self.config.mlp_chunk_size))
 
+        vace_bytes = _measure_vace_bytes(mod)
         _, blocks = _find_block_container(mod)
         n_blocks = len(blocks) if blocks is not None else 0
         if n_blocks > 0:
@@ -143,7 +372,8 @@ class Wan22DualExpertAdapter:
             keep = 0
 
         if n_blocks > 0 and keep < n_blocks:
-            # FixedSlotBlockStreamer installs generic forward pre/post hooks automatically for non-_run_blocks DiTs.
+            # FixedSlotBlockStreamer keeps vace_blocks (part of fixed_b) resident when vace_keep_resident=True
+            # and streams main transformer .blocks across fixed GPU ring slots.
             streamer = FixedSlotBlockStreamer(
                 mod,
                 keep_gpu_blocks=keep,
@@ -156,7 +386,12 @@ class Wan22DualExpertAdapter:
             _move_module_to_device(mod, self.device)
             self._active_streamer = None
 
+        self.vace_resident_bytes = vace_bytes if self.config.vace_keep_resident else 0
+        if self.config.vace_stepcache_enabled:
+            self._vace_cache.wrap_vace_forward(mod, expert_name=target)
+
         self._active_name = target
+        self._schedule_prefetch_other(target)
         if was_active:
             self.handoff_count += 1
             self.handoff_ms.append(round((time.perf_counter() - t0) * 1000.0, 2))
@@ -181,6 +416,15 @@ class Wan22DualExpertAdapter:
     __call__ = forward
 
     def close(self) -> None:
+        if self._prefetch_future is not None:
+            try:
+                self._prefetch_future.result()
+            except Exception:
+                pass
+            self._prefetch_future = None
+        if self._prefetch_executor is not None:
+            self._prefetch_executor.shutdown(wait=True)
+            self._prefetch_executor = None
         self._deactivate_current()
 
     def __enter__(self) -> "Wan22DualExpertAdapter":
