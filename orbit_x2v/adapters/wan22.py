@@ -135,46 +135,117 @@ class VaceHintStepCache:
         return rel_drift < self.threshold
 
     def wrap_vace_forward(self, mod: Any, expert_name: str | None = None) -> bool:
-        """Wrap ``mod.forward_vace`` if present; return True if installed."""
-        orig = getattr(mod, "forward_vace", None)
-        if not callable(orig) or getattr(mod, "_orbit_vace_wrapped", False):
+        """Wrap ``mod.forward_vace`` or ComfyUI ``mod.vace_blocks`` if present; return True if installed."""
+        if getattr(mod, "_orbit_vace_wrapped", False):
             return False
 
-        had_instance_attr = "forward_vace" in getattr(mod, "__dict__", {})
-        saved_instance_attr = mod.__dict__.get("forward_vace") if had_instance_attr else None
-        cache = self
+        orig = getattr(mod, "forward_vace", None)
+        if callable(orig):
+            had_instance_attr = "forward_vace" in getattr(mod, "__dict__", {})
+            saved_instance_attr = mod.__dict__.get("forward_vace") if had_instance_attr else None
+            cache = self
 
-        def _wrapped_forward_vace(*args: Any, **kwargs: Any) -> Any:
-            sig = _extract_vace_signature(args, kwargs)
-            cur_step = cache.step_index
-            if cache.should_reuse(sig, expert_name=expert_name, step_idx=cur_step):
-                cache.hits += 1
-                cache.step_index += 1
+            def _wrapped_forward_vace(*args: Any, **kwargs: Any) -> Any:
+                sig = _extract_vace_signature(args, kwargs)
+                cur_step = cache.step_index
+                if cache.should_reuse(sig, expert_name=expert_name, step_idx=cur_step):
+                    cache.hits += 1
+                    cache.step_index += 1
+                    cache.last_expert_name = expert_name
+                    return _clone_hint_tree(cache._cached_hints)
+
+                cache.misses += 1
+                out = orig(*args, **kwargs)
+                cache._cached_hints = _clone_hint_tree(out)
+                cache._cached_sig = sig.detach().clone() if sig is not None else None
                 cache.last_expert_name = expert_name
-                return _clone_hint_tree(cache._cached_hints)
+                cache.step_index += 1
+                return out
 
-            cache.misses += 1
-            out = orig(*args, **kwargs)
-            cache._cached_hints = _clone_hint_tree(out)
-            cache._cached_sig = sig.detach().clone() if sig is not None else None
-            cache.last_expert_name = expert_name
-            cache.step_index += 1
-            return out
+            mod._orbit_vace_restore = ("method", had_instance_attr, saved_instance_attr)
+            mod._orbit_vace_wrapped = True
+            mod.forward_vace = _wrapped_forward_vace
+            return True
 
-        mod._orbit_vace_restore = (had_instance_attr, saved_instance_attr)
+        vace_blocks = getattr(mod, "vace_blocks", None)
+        if vace_blocks is None or len(vace_blocks) == 0:
+            return False
+
+        cache = self
+        restores: list[tuple[Any, bool, Any]] = []
+        step_ctx: dict[str, Any] = {"hit": False, "sig": None, "blocks": {}}
+
+        for blk_idx, vb in enumerate(vace_blocks):
+            orig_vb = getattr(vb, "forward", None)
+            if not callable(orig_vb):
+                continue
+            had_attr = "forward" in getattr(vb, "__dict__", {})
+            saved_attr = vb.__dict__.get("forward") if had_attr else None
+            restores.append((vb, had_attr, saved_attr))
+
+            def _make_vb_wrapper(idx: int, fn: Any):
+                def _wrapped_vb(*args: Any, **kwargs: Any) -> Any:
+                    if idx == 0:
+                        # Prefer latent/timestep signature (x, e) for drift detection across steps.
+                        sig = _extract_vace_signature((), {k: kwargs[k] for k in ("x", "e") if k in kwargs})
+                        if sig is None:
+                            sig = _extract_vace_signature(args, kwargs)
+                        cur_step = cache.step_index
+                        if cache.should_reuse(sig, expert_name=expert_name, step_idx=cur_step) and isinstance(
+                            cache._cached_hints, dict
+                        ):
+                            cache.hits += 1
+                            cache.step_index += 1
+                            cache.last_expert_name = expert_name
+                            step_ctx["hit"] = True
+                            step_ctx["sig"] = sig
+                            step_ctx["blocks"] = cache._cached_hints
+                        else:
+                            cache.misses += 1
+                            cache.step_index += 1
+                            cache.last_expert_name = expert_name
+                            step_ctx["hit"] = False
+                            step_ctx["sig"] = sig.detach().clone() if sig is not None else None
+                            step_ctx["blocks"] = {}
+                            cache._cached_hints = step_ctx["blocks"]
+                            cache._cached_sig = step_ctx["sig"]
+
+                    if step_ctx["hit"] and idx in step_ctx["blocks"]:
+                        return _clone_hint_tree(step_ctx["blocks"][idx])
+
+                    out = fn(*args, **kwargs)
+                    step_ctx["blocks"][idx] = _clone_hint_tree(out)
+                    return out
+
+                return _wrapped_vb
+
+            vb.forward = _make_vb_wrapper(blk_idx, orig_vb)
+
+        if not restores:
+            return False
+        mod._orbit_vace_restore = ("blocks", restores)
         mod._orbit_vace_wrapped = True
-        mod.forward_vace = _wrapped_forward_vace
         return True
 
     @staticmethod
     def restore_vace_forward(mod: Any) -> None:
         if not getattr(mod, "_orbit_vace_wrapped", False):
             return
-        had_instance_attr, saved_instance_attr = getattr(mod, "_orbit_vace_restore", (False, None))
-        if had_instance_attr:
-            mod.forward_vace = saved_instance_attr
-        else:
-            getattr(mod, "__dict__", {}).pop("forward_vace", None)
+        restore_spec = getattr(mod, "_orbit_vace_restore", None)
+        if isinstance(restore_spec, tuple) and restore_spec:
+            kind = restore_spec[0]
+            if kind == "method" and len(restore_spec) == 3:
+                _, had_instance_attr, saved_instance_attr = restore_spec
+                if had_instance_attr:
+                    mod.forward_vace = saved_instance_attr
+                else:
+                    getattr(mod, "__dict__", {}).pop("forward_vace", None)
+            elif kind == "blocks" and len(restore_spec) == 2:
+                for vb, had_attr, saved_attr in restore_spec[1]:
+                    if had_attr:
+                        vb.forward = saved_attr
+                    else:
+                        getattr(vb, "__dict__", {}).pop("forward", None)
         getattr(mod, "__dict__", {}).pop("_orbit_vace_restore", None)
         getattr(mod, "__dict__", {}).pop("_orbit_vace_wrapped", None)
 

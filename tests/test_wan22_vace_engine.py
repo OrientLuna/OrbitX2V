@@ -209,3 +209,64 @@ def test_dual_expert_auto_co_resident_vs_tight_eviction() -> None:
         st_tight = adp_tight.stats
         assert st_tight["handoff_count"] == 1
         assert st_tight["handoff_evictions"] == 1
+
+
+class _ComfyStyleVaceBlock(torch.nn.Module):
+    def __init__(self, dim: int) -> None:
+        super().__init__()
+        self.proj = torch.nn.Linear(dim, dim, bias=False)
+        self.calls = 0
+
+    def forward(self, c: torch.Tensor, x: torch.Tensor, e: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        self.calls += 1
+        h = self.proj(c + 0.05 * x + 0.05 * e)
+        return h, c + 0.1 * h
+
+
+class _ComfyStyleVaceWanModel(torch.nn.Module):
+    """ComfyUI VaceWanModel call pattern without forward_vace: calls vace_blocks[i](c, x=..., e=...)."""
+
+    def __init__(self, dim: int = 16) -> None:
+        super().__init__()
+        self.blocks = torch.nn.ModuleList([_ToyVaceBlock(dim) for _ in range(4)])
+        self.vace_blocks = torch.nn.ModuleList([_ComfyStyleVaceBlock(dim) for _ in range(2)])
+
+    def forward(self, x: torch.Tensor, e: torch.Tensor, vctx: torch.Tensor) -> torch.Tensor:
+        c = vctx
+        h = x
+        for bi, blk in enumerate(self.blocks):
+            h = blk(h)
+            if bi < len(self.vace_blocks):
+                c_skip, c = self.vace_blocks[bi](c, x=x, e=e)
+                h = h + 0.1 * c_skip
+        return h
+
+
+def test_comfy_style_vace_blocks_stepcache_and_restore() -> None:
+    torch.manual_seed(19)
+    hi = _ComfyStyleVaceWanModel(dim=16).eval()
+    lo = _ComfyStyleVaceWanModel(dim=16).eval()
+    cfg = Wan22DualExpertConfig(
+        boundary_ratio=0.5,
+        vram_budget_gb=48.0,
+        mlp_chunk_size=0,
+        vace_stepcache_enabled=True,
+        vace_stepcache_threshold=0.10,
+        vace_stepcache_warmup_steps=1,
+        vace_stepcache_cooldown_steps=1,
+    )
+    x = torch.ones(2, 16)
+    e0 = torch.ones(2, 16) * 2.0
+    vctx = torch.ones(2, 16)
+    schedule = [(900.0, e0), (800.0, e0 * 1.01), (700.0, e0 * 1.02), (400.0, e0), (300.0, e0 * 1.01), (100.0, e0 * 1.01)]
+    with Wan22DualExpertAdapter(hi, lo, cfg, device="cpu", pin_host=False, total_steps=len(schedule)) as adp:
+        with torch.inference_mode():
+            for t, e in schedule:
+                adp.forward(t, x, e, vctx)
+        st = adp.stats
+        # misses: step 0 (warmup), step 3 (expert switch), step 5 (cooldown) -> 3; hits: steps 1, 2, 4 -> 3
+        assert st["vace_cache_hits"] == 3
+        assert st["vace_cache_misses"] == 3
+        assert hi.vace_blocks[0].calls + lo.vace_blocks[0].calls == 3
+    for vb in list(hi.vace_blocks) + list(lo.vace_blocks):
+        assert "forward" not in vb.__dict__
