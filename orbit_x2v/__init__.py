@@ -44,6 +44,10 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "compute_magi2_tier1_slots_per_layer": (".adapters.magi2", "compute_magi2_tier1_slots_per_layer"),
     "plan_magi2_pruned_placement": (".adapters.magi2", "plan_magi2_pruned_placement"),
     "Wan22DualExpertAdapter": (".adapters.wan22", "Wan22DualExpertAdapter"),
+    "BlackwellNVFP4Linear": (".kernels_nvfp4", "BlackwellNVFP4Linear"),
+    "convert_linear_modules_to_nvfp4": (".kernels_nvfp4", "convert_linear_modules_to_nvfp4"),
+    "nvfp4_linear": (".kernels_nvfp4", "nvfp4_linear"),
+    "supports_blackwell_nvfp4": (".kernels_nvfp4", "supports_blackwell_nvfp4"),
     "triton_tiered_nvfp4_mh_moe_fwd": (".kernels_nvfp4", "triton_tiered_nvfp4_mh_moe_fwd"),
     "unswizzle_nvfp4_to_device_layout": (".kernels_nvfp4", "unswizzle_nvfp4_to_device_layout"),
     # Hardware probe, model family, LoRA mapper, and policy recommender plugins

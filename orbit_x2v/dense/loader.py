@@ -99,13 +99,66 @@ def validate_w3a8_int8_runtime(metadata: dict[str, Any] | None, unet_path: str =
     )
 
 
+def validate_nvfp4_runtime(
+    header_or_keys: Mapping[str, Any] | None,
+    metadata: dict[str, Any] | None,
+    unet_path: str = "",
+) -> None:
+    """Validate comfy-kitchen NVFP4 support for NVFP4 diffusion checkpoints and warn on non-Blackwell GPUs."""
+    keys = set(header_or_keys.keys()) if header_or_keys else set()
+    meta = metadata or {}
+    ckpt_label = Path(unet_path).name if unet_path else "checkpoint"
+
+    has_nvfp4_weights = any(k.endswith("._nvfp4_weight") or k.endswith(".weight_scale_2") for k in keys)
+    qmeta_raw = meta.get("_quantization_metadata")
+    if not has_nvfp4_weights and isinstance(qmeta_raw, (str, Mapping)):
+        try:
+            qmeta = json.loads(qmeta_raw) if isinstance(qmeta_raw, str) else qmeta_raw
+        except Exception:
+            qmeta = None
+        if isinstance(qmeta, Mapping):
+            layers = qmeta.get("layers", {})
+            if isinstance(layers, Mapping):
+                has_nvfp4_weights = any(
+                    isinstance(spec, Mapping) and "nvfp4" in str(spec.get("format", "")).lower()
+                    for spec in layers.values()
+                )
+    if not has_nvfp4_weights:
+        return
+
+    try:
+        from comfy_kitchen.tensor import QuantizedTensor  # noqa: F401
+        from comfy_kitchen.tensor.nvfp4 import TensorCoreNVFP4Layout  # noqa: F401
+    except Exception as exc:
+        raise RuntimeError(
+            f"[{ckpt_label}] Checkpoint contains NVFP4 quantized layers (`._nvfp4_weight` / `TensorCoreNVFP4Layout`), "
+            f"which require `comfy-kitchen` with NVFP4 support.\n"
+            f"[中文提示] 该权重包含 Blackwell NVFP4 量化层，需要安装支持 `TensorCoreNVFP4Layout` 的 `comfy-kitchen`。"
+        ) from exc
+
+    try:
+        from ..backends.runtime import KernelDispatcher
+
+        if torch.cuda.is_available() and getattr(torch.version, "hip", None) is None:
+            cc = KernelDispatcher._cuda_compute_capability(None)
+            if cc is not None and cc < (10, 0):
+                logging.warning(
+                    "[%s] NVFP4 checkpoint loaded on SM %d.%d (< SM 10.0 Blackwell); falling back to dequantized linear (slower). "
+                    "[中文提示] 当前显卡为 SM %d.%d（非 Blackwell SM 10.0+），NVFP4 将回退到反量化线性路径。",
+                    ckpt_label, cc[0], cc[1], cc[0], cc[1],
+                )
+    except Exception:
+        pass
+
+
 def validate_h3_checkpoint_runtime(
     header_or_keys: Mapping[str, Any] | None,
     metadata: dict[str, Any] | None,
     unet_path: str = "",
 ) -> None:
-    """Fail fast on checkpoints requiring newer ComfyUI/comfy-kitchen ops (w3a8_int8, adaln_curve_grid, int8_convrot)."""
+    """Fail fast on checkpoints requiring newer ComfyUI/comfy-kitchen ops (w3a8_int8, adaln_curve_grid, int8_convrot, nvfp4)."""
     validate_w3a8_int8_runtime(metadata, unet_path)
+    validate_nvfp4_runtime(header_or_keys, metadata, unet_path)
     ckpt_label = Path(unet_path).name if unet_path else "checkpoint"
     keys = set(header_or_keys.keys()) if header_or_keys else set()
     meta = metadata or {}

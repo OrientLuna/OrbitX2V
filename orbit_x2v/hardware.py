@@ -43,6 +43,25 @@ class HardwareProfile:
         except Exception:
             return False
 
+    @property
+    def supports_nvfp4(self) -> bool:
+        """Whether the selected NVIDIA GPU supports native Blackwell NVFP4 Tensor Cores (SM 10.0+)."""
+        if getattr(torch.version, "hip", None) is not None:
+            return False
+        if self.compute_capability >= (10, 0):
+            return True
+        if self.compute_capability == (0, 0) and self.gpu_name.lower().startswith("cpu"):
+            return False
+        if self.compute_capability != (0, 0):
+            return False
+        try:
+            if not torch.cuda.is_available():
+                return False
+            major, minor = torch.cuda.get_device_capability(self.gpu_index)
+            return (int(major), int(minor)) >= (10, 0)
+        except Exception:
+            return False
+
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 

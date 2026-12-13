@@ -514,10 +514,29 @@ class KernelDispatcher:
         }
 
     @staticmethod
-    def supports_sage_fp8(device: torch.device | str | int | None = None) -> bool:
+    def _cuda_compute_capability(device: torch.device | str | int | None = None) -> tuple[int, int] | None:
+        if getattr(torch.version, "hip", None) is not None or not torch.cuda.is_available():
+            return None
+        if device is not None and not isinstance(device, int):
+            if isinstance(device, str) and device.strip().lower().split(":", 1)[0] in (
+                "rocm", "hip", "mps", "xpu", "npu", "cpu",
+            ):
+                return None
+            dev = torch.device(device) if isinstance(device, str) else device
+            if dev.type != "cuda":
+                return None
+            idx = int(dev.index) if dev.index is not None else int(torch.cuda.current_device())
+        else:
+            idx = int(device) if isinstance(device, int) else int(torch.cuda.current_device())
+        try:
+            major, minor = torch.cuda.get_device_capability(idx)
+            return (int(major), int(minor))
+        except Exception:
+            return None
+
+    @classmethod
+    def supports_sage_fp8(cls, device: torch.device | str | int | None = None) -> bool:
         """Return True only for NVIDIA CUDA sm89+ GPUs with Triton installed (excludes ROCm & CPU/MPS)."""
-        if getattr(torch.version, "hip", None) is not None:
-            return False
         try:
             from ..fusion_kernels import HAS_TRITON
 
@@ -525,20 +544,20 @@ class KernelDispatcher:
                 return False
         except Exception:
             return False
-        if not torch.cuda.is_available():
+        cc = cls._cuda_compute_capability(device)
+        return cc is not None and cc >= (8, 9)
+
+    @classmethod
+    def supports_nvfp4(cls, device: torch.device | str | int | None = None) -> bool:
+        """Return True only for NVIDIA Blackwell (SM 10.0+) GPUs with comfy-kitchen NVFP4 layout installed."""
+        cc = cls._cuda_compute_capability(device)
+        if cc is None or cc < (10, 0):
             return False
-        if device is not None and not isinstance(device, int):
-            if isinstance(device, str) and device.strip().lower().split(":", 1)[0] in ("rocm", "hip", "mps", "xpu", "npu", "cpu"):
-                return False
-            dev = torch.device(device) if isinstance(device, str) else device
-            if dev.type != "cuda":
-                return False
-            idx = int(dev.index) if dev.index is not None else int(torch.cuda.current_device())
-        else:
-            idx = int(device) if isinstance(device, int) else int(torch.cuda.current_device())
         try:
-            major, minor = torch.cuda.get_device_capability(idx)
-            return (int(major), int(minor)) >= (8, 9)
+            from comfy_kitchen.tensor import QuantizedTensor  # noqa: F401
+            from comfy_kitchen.tensor.nvfp4 import TensorCoreNVFP4Layout  # noqa: F401
+
+            return True
         except Exception:
             return False
 
@@ -571,6 +590,8 @@ class KernelDispatcher:
         backend = cls.detect_backend_for_device(device)
         if op == "sage_fp8_attention":
             return backend == "cuda" and cls.supports_sage_fp8(device)
+        if op == "nvfp4_linear":
+            return backend == "cuda" and cls.supports_nvfp4(device)
         entry = cls._registry.get((op, backend))
         if entry is None:
             return False
@@ -722,6 +743,21 @@ def _init_builtin_kernels() -> None:
         lambda *args, **kwargs: __import__("orbit_x2v.fusion_kernels", fromlist=["triton_sage_fp8_full_attn"]).triton_sage_fp8_full_attn(*args, **kwargs),
         fallback=_sdpa_fallback,
         predicate=lambda dev: KernelDispatcher.supports_sage_fp8(dev),
+    )
+
+    def _nvfp4_linear_dispatch(*args: Any, **kwargs: Any) -> torch.Tensor:
+        from ..kernels_nvfp4 import nvfp4_linear
+
+        return nvfp4_linear(*args, **kwargs)
+
+    for be_name in ("cpu", "rocm", "mps"):
+        KernelDispatcher.register("nvfp4_linear", be_name, _nvfp4_linear_dispatch, fallback=_nvfp4_linear_dispatch)
+    KernelDispatcher.register(
+        "nvfp4_linear",
+        "cuda",
+        _nvfp4_linear_dispatch,
+        fallback=_nvfp4_linear_dispatch,
+        predicate=lambda dev: KernelDispatcher.supports_nvfp4(dev),
     )
 
 
