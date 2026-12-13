@@ -1,4 +1,4 @@
-# OrbitX2V (`orbit-x2v`) · `v0.5.1`
+# OrbitX2V (`orbit-x2v`) · `v0.5.2`
 
 **English** | [简体中文](README_zh.md)
 

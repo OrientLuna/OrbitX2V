@@ -2,6 +2,18 @@
 
 All notable changes to **OrbitX2V (`orbit-x2v`)** are documented in this file.
 
+## [0.5.2] - 2026-12-13
+
+### Added
+- **Full-Width `Ref2VA v1.1` Preset (`configs/minimini_h3_ref2va_svdq_16g.json`)**: Aligned `Ref2VA` preset to `minimini-h3-ref2va-fullwidth-svdq-v1.1.safetensors` (`14336` FFN width across all 50 blocks, `0` skipped LoRA/`pi-H3` keys).
+- **`linear_2slot` Sub-Block & Linear-Group Streaming (`dense/streaming.py`)**: Added `StreamingGranularity` (`BLOCK`, `SUBBLOCK`, `LINEAR_GROUP`), `partition_block_submodules`, `FixedSlotBlockStreamer(..., granularity=..., linear_group_size=...)`, and `memory_summary` (cutting 2-slot GPU arena bytes by `22.2%–48.2%` on H3 blocks with `0.0` forward error).
+- **3-Tier Weight Residency, File-Backed Safetensors Reader & Wan2.2 Host RAM Eviction (`residency.py`, `adapters/wan22.py`)**: Added `ResidencyBudget`, `plan_weight_residency`, `SafetensorsShardIndex`, `FileBackedWeightReader` (`pread`/`mmap`), `BoundedHostStagingPool`, `VaceHintStepCache` (`cpu_offload=True` + ComfyUI `VaceWanModel.vace_blocks` hook), auto dual-expert co-residency, and lazy single-expert Host RAM eviction for `Wan22DualExpertAdapter`.
+- **Blackwell `NVFP4` & Experimental `NVFP4A8` (`kernels_nvfp4.py`)**: Added `BlackwellNVFP4Linear`, `nvfp4_linear`, `convert_linear_modules_to_nvfp4`, `validate_nvfp4_runtime`, `QuantizationPolicy`, `quantize_mxfp8_e4m3`, `dequantize_mxfp8_e4m3`, `supports_blackwell_nvfp4a8`, and `nvfp4a8_linear` (FP4 weights × MXFP8 activations without persistent FP8 weight copies).
+- **Bounded CPU LRU Conditioning Cache (`conditioning_cache.py`, `dense/runner.py`)**: Added thread-safe byte-capped Stage-1 conditioning reuse keyed by encoder/media fingerprints and conditioning parameters (`conditioning_cache_hit`).
+
+### Fixed
+- **Concurrency, `pi-H3` Resident Restore & `--ref-video` Hardening**: Resolved Codex P0/P1/P2 audit items (`SharedWeightInferencePool` event/stream sync, `VaceHintStepCache` signature dedup + 2-slot LRU + `close()`, `pi-H3` resident UNET restoration via `restore_pi_h3_materialized_patches`, `ContextVar`-isolated `LoRARequestContext`, and FFmpeg `-map 0:<idx>` / rotation / `-t` audio duration cap in `dense/runner.py`).
+
 ## [0.5.1] - 2026-12-12
 
 ### Added
