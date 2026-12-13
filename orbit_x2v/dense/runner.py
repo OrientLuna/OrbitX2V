@@ -473,6 +473,7 @@ class DenseGenerationResult:
     cache_total_steps: int = 0
     sage_fp8: bool = False
     resident: bool = False
+    conditioning_cache_hit: bool = False
 
 
 class MiniMaxH3Runner:
@@ -497,8 +498,11 @@ class MiniMaxH3Runner:
         projection_path: str | Path | None = None,
         projection_mlp_act: str = "gelu",
         weight_quant: str = "auto",
+        conditioning_cache: Any | None = None,
+        conditioning_cache_max_mb: float = 512.0,
     ) -> None:
         from ..backends.runtime import get_device_runtime
+        from ..conditioning_cache import BoundedConditioningCache
 
         self.comfyui_root = Path(comfyui_root).resolve()
         self.models_dir = Path(models_dir).resolve()
@@ -514,6 +518,14 @@ class MiniMaxH3Runner:
         self.projection_path = Path(projection_path).resolve() if projection_path else None
         self.projection_mlp_act = str(projection_mlp_act)
         self.weight_quant = str(weight_quant)
+        if conditioning_cache is not None:
+            self.conditioning_cache = conditioning_cache
+        elif float(conditioning_cache_max_mb) > 0.0:
+            self.conditioning_cache = BoundedConditioningCache(
+                max_bytes=int(float(conditioning_cache_max_mb) * 1024.0 * 1024.0)
+            )
+        else:
+            self.conditioning_cache = None
         self.runtime = get_device_runtime(device if device is not None else "auto")
         self.device = self.runtime.normalize_device(device)
         self.device_index = int(self.device.index) if self.device.index is not None else 0
@@ -1102,7 +1114,12 @@ class MiniMaxH3Runner:
         import folder_paths
         import nodes
         from comfy_extras.nodes_audio import vae_decode_audio
-        from comfy_extras.nodes_minimax_h3 import MiniMaxH3ImageToVideo, MiniMaxH3ReferenceToVideo
+        import comfy_extras.nodes_minimax_h3 as _h3_nodes
+
+        MiniMaxH3ImageToVideo = _h3_nodes.MiniMaxH3ImageToVideo
+        MiniMaxH3ReferenceToVideo = _h3_nodes.MiniMaxH3ReferenceToVideo
+        _empty_av_latent_fn = getattr(_h3_nodes, "_empty_av_latent", None)
+        from ..conditioning_cache import build_conditioning_cache_key, fingerprint_file
         from ..uma import resolve_runtime_policy
 
         ref_imgs_list = _normalize_path_list(ref_images)
@@ -1180,109 +1197,154 @@ class MiniMaxH3Runner:
             if self.strict_admission:
                 enforce_stage1_mode_policy(s1_cfg, contract=self.budget_contract)
 
-        # Stage 1: Qwen3-VL text/vision encode + keyframe/ref VAE encode (reserve extra VRAM on physical 16G GPUs)
+        # Stage 1: Qwen3-VL text/vision encode + keyframe/ref VAE encode (with bounded CPU LRU cache reuse)
         t1 = time.perf_counter()
-        if not self.resident:
-            self._clear_vram(runtime=self.runtime)
-            s1_reserve = resolve_stage_reserve_vram_gb(
-                self._total_vram_gb,
-                self.vram_budget_gb,
-                stage=1,
-                stage1_vram_budget_gb=self.stage1_vram_budget_gb,
-                runtime_paradigm=policy.paradigm,
+        cond_cache_hit = False
+        cond_cache_key: str | None = None
+        cached_stage1: Any | None = None
+        if self.conditioning_cache is not None:
+            enc_id = (
+                fingerprint_file(clip_file)
+                if te_mode == "fidelity_32b"
+                else f"{fingerprint_file(self.donor_model_path)}|{fingerprint_file(self.projection_path)}"
             )
-            _apply_comfy_reserve_vram_gb(s1_reserve)
-        self.runtime.reset_peak_memory_stats(self.device)
-        try:
-            if te_mode == "lightweight_plato":
-                clip = LightweightPlatoClipProxy(s1_cfg)
-            else:
-                clip = self._get_clip(clip_name, clip_path=clip_path)
-                if not self.resident and clip_file is not None:
+            media_fps: list[str] = []
+            if first_frame is not None:
+                media_fps.append(f"ff:{fingerprint_file(first_frame)}")
+            if last_frame is not None:
+                media_fps.append(f"lf:{fingerprint_file(last_frame)}")
+            media_fps.extend(f"img:{fingerprint_file(p)}" for p in ref_imgs_list)
+            media_fps.extend(f"vid:{fingerprint_file(p)}" for p in ref_vids_list)
+            media_fps.extend(f"aud:{fingerprint_file(p)}" for p in ref_auds_list)
+            cond_cache_key = build_conditioning_cache_key(
+                encoder_identity=enc_id,
+                prompt=prompt,
+                ref_media_fingerprints=media_fps,
+                quant_and_precision=f"{te_mode}|pf={self.preserve_fidelity}|wq={self.weight_quant}|act={self.projection_mlp_act}",
+                conditioning_cfg={
+                    "task": eff_task,
+                    "width": int(width),
+                    "height": int(height),
+                    "length": int(length),
+                    "ref_image_size": str(ref_image_size),
+                    "include_ref_video_audio": bool(include_ref_video_audio),
+                    "std_vae": fingerprint_file(std_vae_file),
+                    "aud_vae": fingerprint_file(audio_vae_file) if (ref_auds_list or ref_vids_list) else "none",
+                    "has_regen": bool(regen_unet_path is not None),
+                },
+            )
+            cached_stage1 = self.conditioning_cache.get(cond_cache_key)
+
+        if cached_stage1 is not None and _empty_av_latent_fn is not None:
+            positive, regen_positive = cached_stage1
+            latent, _ = _empty_av_latent_fn(int(width), int(height), int(length))
+            s1_alloc_mb = 0.0
+            s1_res_mb = 0.0
+            cond_cache_hit = True
+        else:
+            if not self.resident:
+                self._clear_vram(runtime=self.runtime)
+                s1_reserve = resolve_stage_reserve_vram_gb(
+                    self._total_vram_gb,
+                    self.vram_budget_gb,
+                    stage=1,
+                    stage1_vram_budget_gb=self.stage1_vram_budget_gb,
+                    runtime_paradigm=policy.paradigm,
+                )
+                _apply_comfy_reserve_vram_gb(s1_reserve)
+            self.runtime.reset_peak_memory_stats(self.device)
+            try:
+                if te_mode == "lightweight_plato":
+                    clip = LightweightPlatoClipProxy(s1_cfg)
+                else:
+                    clip = self._get_clip(clip_name, clip_path=clip_path)
+                    if not self.resident and clip_file is not None:
+                        from .loader import _should_drop_page_cache
+                        from ..pinned_memory import fadvise_dontneed
+
+                        if _should_drop_page_cache(clip_file):
+                            fadvise_dontneed(clip_file)
+                video_vae = self._get_std_video_vae(video_vae_name, video_vae_path=video_vae_path)
+                if not self.resident and std_vae_file is not None:
                     from .loader import _should_drop_page_cache
                     from ..pinned_memory import fadvise_dontneed
 
-                    if _should_drop_page_cache(clip_file):
-                        fadvise_dontneed(clip_file)
-            video_vae = self._get_std_video_vae(video_vae_name, video_vae_path=video_vae_path)
-            if not self.resident and std_vae_file is not None:
-                from .loader import _should_drop_page_cache
-                from ..pinned_memory import fadvise_dontneed
-
-                if _should_drop_page_cache(std_vae_file):
-                    fadvise_dontneed(std_vae_file)
-            if eff_task == "ref2va":
-                ref_img_map = {f"ref_image_{i + 1}": _load_image_tensor_raw(p) for i, p in enumerate(ref_imgs_list)}
-                aligned_len = _align_h3_target_frame_count(length)
-                ref_vid_map: dict[str, torch.Tensor] = {}
-                ref_vid_aud_map: dict[str, dict[str, Any]] = {}
-                for i, p in enumerate(ref_vids_list):
-                    v_frames, v_aud = _load_video_tensor_and_audio(
-                        p,
-                        target_fps=24,
-                        target_sr=32000,
-                        max_frames=aligned_len,
-                        include_audio=bool(include_ref_video_audio),
-                        align_h3_grid=True,
+                    if _should_drop_page_cache(std_vae_file):
+                        fadvise_dontneed(std_vae_file)
+                if eff_task == "ref2va":
+                    ref_img_map = {f"ref_image_{i + 1}": _load_image_tensor_raw(p) for i, p in enumerate(ref_imgs_list)}
+                    aligned_len = _align_h3_target_frame_count(length)
+                    ref_vid_map: dict[str, torch.Tensor] = {}
+                    ref_vid_aud_map: dict[str, dict[str, Any]] = {}
+                    for i, p in enumerate(ref_vids_list):
+                        v_frames, v_aud = _load_video_tensor_and_audio(
+                            p,
+                            target_fps=24,
+                            target_sr=32000,
+                            max_frames=aligned_len,
+                            include_audio=bool(include_ref_video_audio),
+                            align_h3_grid=True,
+                        )
+                        idx = i + 1
+                        ref_vid_map[f"ref_video_{idx}"] = v_frames
+                        if v_aud is not None:
+                            ref_vid_aud_map[f"ref_video_audio_{idx}"] = v_aud
+                    ref_aud_map = {f"ref_audio_{i + 1}": _load_audio_tensor_dict(p) for i, p in enumerate(ref_auds_list)}
+                    s1_audio_vae = self._get_audio_vae(audio_vae_name) if (ref_aud_map or ref_vid_aud_map) else None
+                    positive, latent = MiniMaxH3ReferenceToVideo.execute(
+                        clip,
+                        prompt,
+                        width,
+                        height,
+                        length,
+                        ref_image_size=str(ref_image_size),
+                        vae=video_vae,
+                        audio_vae=s1_audio_vae,
+                        ref_images=ref_img_map or None,
+                        ref_videos=ref_vid_map or None,
+                        ref_video_audios=ref_vid_aud_map or None,
+                        ref_audios=ref_aud_map or None,
                     )
-                    idx = i + 1
-                    ref_vid_map[f"ref_video_{idx}"] = v_frames
-                    if v_aud is not None:
-                        ref_vid_aud_map[f"ref_video_audio_{idx}"] = v_aud
-                ref_aud_map = {f"ref_audio_{i + 1}": _load_audio_tensor_dict(p) for i, p in enumerate(ref_auds_list)}
-                s1_audio_vae = self._get_audio_vae(audio_vae_name) if (ref_aud_map or ref_vid_aud_map) else None
-                positive, latent = MiniMaxH3ReferenceToVideo.execute(
-                    clip,
-                    prompt,
-                    width,
-                    height,
-                    length,
-                    ref_image_size=str(ref_image_size),
-                    vae=video_vae,
-                    audio_vae=s1_audio_vae,
-                    ref_images=ref_img_map or None,
-                    ref_videos=ref_vid_map or None,
-                    ref_video_audios=ref_vid_aud_map or None,
-                    ref_audios=ref_aud_map or None,
-                )
-                del ref_img_map, ref_vid_map, ref_vid_aud_map, ref_aud_map
-                if "v_frames" in locals():
-                    del v_frames
-                if "v_aud" in locals():
-                    del v_aud
-                if not self.resident and s1_audio_vae is not None:
-                    del s1_audio_vae
-            else:
-                ff_t = _prepare_image_tensor(first_frame, width, height) if first_frame is not None else None
-                lf_t = _prepare_image_tensor(last_frame, width, height) if last_frame is not None else None
-                positive, latent = MiniMaxH3ImageToVideo.execute(
-                    clip, video_vae, prompt, width, height, length, first_frame=ff_t, last_frame=lf_t
-                )
-                del ff_t, lf_t
-            regen_positive = clip.encode_from_tokens_scheduled(clip.tokenize(prompt, images=[])) if regen_unet_path is not None else None
-            s1_alloc_mb = self.runtime.max_memory_allocated(self.device) / (1024**2)
-            s1_res_mb = self.runtime.max_memory_reserved(self.device) / (1024**2)
-        finally:
+                    del ref_img_map, ref_vid_map, ref_vid_aud_map, ref_aud_map
+                    if "v_frames" in locals():
+                        del v_frames
+                    if "v_aud" in locals():
+                        del v_aud
+                    if not self.resident and s1_audio_vae is not None:
+                        del s1_audio_vae
+                else:
+                    ff_t = _prepare_image_tensor(first_frame, width, height) if first_frame is not None else None
+                    lf_t = _prepare_image_tensor(last_frame, width, height) if last_frame is not None else None
+                    positive, latent = MiniMaxH3ImageToVideo.execute(
+                        clip, video_vae, prompt, width, height, length, first_frame=ff_t, last_frame=lf_t
+                    )
+                    del ff_t, lf_t
+                regen_positive = clip.encode_from_tokens_scheduled(clip.tokenize(prompt, images=[])) if regen_unet_path is not None else None
+                if self.conditioning_cache is not None and cond_cache_key is not None:
+                    self.conditioning_cache.put(cond_cache_key, (positive, regen_positive))
+                s1_alloc_mb = self.runtime.max_memory_allocated(self.device) / (1024**2)
+                s1_res_mb = self.runtime.max_memory_reserved(self.device) / (1024**2)
+            finally:
+                if not self.resident:
+                    _apply_comfy_reserve_vram_gb(
+                        resolve_stage_reserve_vram_gb(
+                            self._total_vram_gb,
+                            self.vram_budget_gb,
+                            stage=2,
+                            runtime_paradigm=policy.paradigm,
+                        )
+                    )
             if not self.resident:
-                _apply_comfy_reserve_vram_gb(
-                    resolve_stage_reserve_vram_gb(
-                        self._total_vram_gb,
-                        self.vram_budget_gb,
-                        stage=2,
-                        runtime_paradigm=policy.paradigm,
-                    )
+                del clip, video_vae
+                s1_drop = [p for p in (clip_file, std_vae_file) if p is not None]
+                if eff_task == "ref2va" and ref_auds_list and audio_vae_file is not None:
+                    s1_drop.append(audio_vae_file)
+                self._clear_vram(
+                    discard_models=True,
+                    drop_cache_paths=s1_drop,
+                    owned_model_ids=self._owned_model_ids if self._owned_model_ids else None,
+                    runtime=self.runtime,
                 )
-        if not self.resident:
-            del clip, video_vae
-            s1_drop = [p for p in (clip_file, std_vae_file) if p is not None]
-            if eff_task == "ref2va" and ref_auds_list and audio_vae_file is not None:
-                s1_drop.append(audio_vae_file)
-            self._clear_vram(
-                discard_models=True,
-                drop_cache_paths=s1_drop,
-                owned_model_ids=self._owned_model_ids if self._owned_model_ids else None,
-                runtime=self.runtime,
-            )
         s1_time = time.perf_counter() - t1
 
         # Stage 2: Load Pruned+SVDQuant UNET cleanly and denoise (+ optional 2-stage LatentUpscaler + Regen2K refine)
@@ -1468,6 +1530,7 @@ class MiniMaxH3Runner:
             cache_total_steps=cache_total,
             sage_fp8=bool(sage_fp8_attention),
             resident=bool(self.resident),
+            conditioning_cache_hit=cond_cache_hit,
         )
 
     @torch.no_grad()

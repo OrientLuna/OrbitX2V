@@ -5,12 +5,13 @@ from __future__ import annotations
 from contextlib import nullcontext
 import ctypes
 import dataclasses
+from enum import Enum
 import mmap
 import os
 import types
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import torch
 
@@ -394,6 +395,101 @@ def _iter_params_fields(params_obj: Any) -> list[tuple[str, Any]]:
         return []
 
 
+def _module_has_tensors(mod: torch.nn.Module) -> bool:
+    """Return True when ``mod`` or any descendant owns parameters, buffers, overrides, or adapters."""
+    for sub in mod.modules():
+        if any(p is not None for p in getattr(sub, "_parameters", {}).values()):
+            return True
+        if any(b is not None for b in getattr(sub, "_buffers", {}).values()):
+            return True
+        if getattr(sub, "_lora_adapters", None) or getattr(sub, "_delta_adapters", None):
+            return True
+        if torch.is_tensor(getattr(sub, "_weight_override", None)):
+            return True
+    return False
+
+
+def _direct_module_has_tensors(mod: torch.nn.Module) -> bool:
+    """Return True when ``mod`` directly (non-recursively) owns parameters, buffers, overrides, or adapters."""
+    if any(p is not None for p in getattr(mod, "_parameters", {}).values()):
+        return True
+    if any(b is not None for b in getattr(mod, "_buffers", {}).values()):
+        return True
+    if getattr(mod, "_lora_adapters", None) or getattr(mod, "_delta_adapters", None):
+        return True
+    if torch.is_tensor(getattr(mod, "_weight_override", None)):
+        return True
+    return False
+
+
+class StreamingGranularity(str, Enum):
+    """Scheduling unit granularity for :class:`FixedSlotBlockStreamer`."""
+
+    BLOCK = "block"
+    SUBBLOCK = "subblock"
+    LINEAR_GROUP = "linear_group"
+
+
+_ATTN_NAME_HINTS = ("attn", "qkv", "norm1", "ada", "rope", "cross", "self")
+_MLP_NAME_HINTS = ("mlp", "ffn", "ff", "feed_forward", "fc", "norm2", "swiglu", "geglu")
+
+
+def partition_block_submodules(
+    blk: torch.nn.Module,
+    granularity: StreamingGranularity | str = StreamingGranularity.BLOCK,
+    *,
+    linear_group_size: int = 4,
+) -> list[list[torch.nn.Module]]:
+    """Partition one transformer block into ordered execution groups for sub-block streaming.
+
+    Args:
+        blk: Single transformer block module.
+        granularity: ``"block"``, ``"subblock"`` (attention/MLP split), or ``"linear_group"``
+            (contiguous groups of up to ``linear_group_size`` parameterized leaf modules).
+        linear_group_size: Maximum number of leaf modules grouped per slot in ``LINEAR_GROUP`` mode.
+    """
+    mode = StreamingGranularity(granularity)
+    if mode == StreamingGranularity.BLOCK:
+        return [[blk]]
+
+    if mode == StreamingGranularity.SUBBLOCK:
+        children = [(name, ch) for name, ch in blk.named_children() if _module_has_tensors(ch)]
+        if len(children) >= 2:
+            attn_grp: list[torch.nn.Module] = []
+            mlp_grp: list[torch.nn.Module] = []
+            other_grp: list[torch.nn.Module] = []
+            for name, ch in children:
+                low = name.lower()
+                if any(tok in low for tok in _ATTN_NAME_HINTS):
+                    attn_grp.append(ch)
+                elif any(tok in low for tok in _MLP_NAME_HINTS):
+                    mlp_grp.append(ch)
+                else:
+                    other_grp.append(ch)
+            buckets = [g for g in (attn_grp, mlp_grp, other_grp) if g]
+            if len(buckets) >= 2:
+                return buckets
+            mid = (len(children) + 1) // 2
+            return [[ch for _, ch in children[:mid]], [ch for _, ch in children[mid:]]]
+
+    # LINEAR_GROUP (and fallback for single-child containers in SUBBLOCK):
+    leaves: list[torch.nn.Module] = []
+    for sub in blk.modules():
+        if sub is blk:
+            continue
+        if len(getattr(sub, "_modules", {})) == 0 and _direct_module_has_tensors(sub):
+            leaves.append(sub)
+    if not leaves:
+        return [[blk]]
+    if mode == StreamingGranularity.SUBBLOCK:
+        if len(leaves) >= 2:
+            mid = (len(leaves) + 1) // 2
+            return [leaves[:mid], leaves[mid:]]
+        return [leaves]
+    g_size = max(1, int(linear_group_size))
+    return [leaves[i : i + g_size] for i in range(0, len(leaves), g_size)]
+
+
 def _move_tensor_obj(obj: Any, device: torch.device) -> Any:
     if _is_quantized_tensor(obj):
         from comfy_kitchen.tensor.base import QuantizedTensor
@@ -445,7 +541,7 @@ def _move_module_to_device(mod: torch.nn.Module, device: torch.device) -> None:
 
 
 class FixedSlotBlockStreamer:
-    """2-slot fixed-address arena ring-buffer streamer for homogeneous or heterogeneous DiT blocks."""
+    """2-slot fixed-address arena ring-buffer streamer for blocks, sub-blocks, or linear groups."""
 
     def __init__(
         self,
@@ -456,10 +552,14 @@ class FixedSlotBlockStreamer:
         device: str | torch.device | None = None,
         pin_host: bool = True,
         pack_workers: int | None = None,
+        granularity: StreamingGranularity | str = StreamingGranularity.BLOCK,
+        linear_group_size: int = 4,
     ) -> None:
         self.dm = dm
         self.keep = max(0, int(keep_gpu_blocks))
         self.align_bytes = int(align_bytes)
+        self.granularity = StreamingGranularity(granularity)
+        self.linear_group_size = max(1, int(linear_group_size))
         self._adapter: BlockSequenceProtocol = resolve_block_sequence_adapter(dm)
         self._block_container_attrs = self._adapter.child_container_attrs()
         self._blocks_attr = self._adapter.container_attrs[0]
@@ -467,6 +567,16 @@ class FixedSlotBlockStreamer:
         self.n_blocks = len(self._blocks)
         self._generic_hook_handles: list[Any] = []
         self._prefetched_idx: int | None = None
+        self._active_group_id: int | None = None
+        self._prefetched_group_id: int | None = None
+        self._stream_groups: list[tuple[int, list[torch.nn.Module]]] = []
+        self.group_host_packed: dict[int, torch.Tensor] = {}
+        self.group_nbytes: dict[int, int] = {}
+        self.group_orig_refs: dict[int, list[tuple[torch.nn.Module, str, str, Any]]] = {}
+        self._group_specs: dict[int, list[tuple[torch.nn.Module, str, str, dict[str, Any]]]] = {}
+        self.group_slot_bindings: dict[int, list[list[tuple[torch.nn.Module, str, str, Any]]]] = {}
+        self._unpartitioned_orig_refs: list[tuple[torch.nn.Module, str, str, Any]] = []
+        self.max_block_bytes = 0
 
         rt = get_device_runtime(device if device is not None else "auto")
         self.runtime = rt
@@ -529,31 +639,76 @@ class FixedSlotBlockStreamer:
             except OSError:
                 ckpt_fd = None
 
-        try:
-            for i in offload_indices:
-                _, packed, blk_bytes, specs, did_pin, release_spans = self._pack_single_block(
-                    i, self._blocks[i], pin_memory=can_pin, collect_mmap_spans=bool(mmap_ranges)
-                )
-                host_views = self._build_arena_bindings(packed, specs)
-                self._apply_bindings(host_views)
-                if mmap_ranges and release_spans:
-                    for span_ptr, span_bytes in release_spans:
-                        _release_mmap_tensor_pages(span_ptr, span_bytes, mmap_ranges, ckpt_fd)
-                self.host_packed[i] = packed
-                self.block_nbytes[i] = blk_bytes
-                self.orig_refs[i] = host_views
-                self._block_specs[i] = specs
-                all_pinned = all_pinned and did_pin
-                max_bytes = max(max_bytes, blk_bytes)
-        finally:
-            if ckpt_fd is not None:
-                try:
-                    os.close(ckpt_fd)
-                except OSError:
-                    pass
+        if self.granularity == StreamingGranularity.BLOCK:
+            try:
+                for i in offload_indices:
+                    _, packed, blk_bytes, specs, did_pin, release_spans = self._pack_single_block(
+                        i, self._blocks[i], pin_memory=can_pin, collect_mmap_spans=bool(mmap_ranges)
+                    )
+                    host_views = self._build_arena_bindings(packed, specs)
+                    self._apply_bindings(host_views)
+                    if mmap_ranges and release_spans:
+                        for span_ptr, span_bytes in release_spans:
+                            _release_mmap_tensor_pages(span_ptr, span_bytes, mmap_ranges, ckpt_fd)
+                    self.host_packed[i] = packed
+                    self.block_nbytes[i] = blk_bytes
+                    self.orig_refs[i] = host_views
+                    self._block_specs[i] = specs
+                    all_pinned = all_pinned and did_pin
+                    max_bytes = max(max_bytes, blk_bytes)
+            finally:
+                if ckpt_fd is not None:
+                    try:
+                        os.close(ckpt_fd)
+                    except OSError:
+                        pass
+            self.max_block_bytes = max_bytes
+        else:
+            # Sub-block / linear_group streaming (`linear_2slot`): pack each execution group
+            # independently so GPU slot arenas are sized to max(group_bytes) rather than max(block_bytes).
+            try:
+                gid = 0
+                for i in offload_indices:
+                    blk = self._blocks[i]
+                    self.max_block_bytes = max(self.max_block_bytes, self._estimate_block_pack_bytes(blk))
+                    groups = partition_block_submodules(
+                        blk,
+                        self.granularity,
+                        linear_group_size=self.linear_group_size,
+                    )
+                    covered_subs: set[int] = set()
+                    for grp in groups:
+                        for root in grp:
+                            for sub in root.modules():
+                                covered_subs.add(id(sub))
+                    # Move any direct ungrouped block-root tensors to target device and remember CPU refs.
+                    self._move_ungrouped_subtree_to_device(blk, covered_subs)
+                    for grp in groups:
+                        self._stream_groups.append((i, grp))
+                        _, packed, grp_bytes, specs, did_pin, release_spans = self._pack_modules(
+                            gid, grp, pin_memory=can_pin, collect_mmap_spans=bool(mmap_ranges)
+                        )
+                        host_views = self._build_arena_bindings(packed, specs)
+                        self._apply_bindings(host_views)
+                        if mmap_ranges and release_spans:
+                            for span_ptr, span_bytes in release_spans:
+                                _release_mmap_tensor_pages(span_ptr, span_bytes, mmap_ranges, ckpt_fd)
+                        self.group_host_packed[gid] = packed
+                        self.group_nbytes[gid] = grp_bytes
+                        self.group_orig_refs[gid] = host_views
+                        self._group_specs[gid] = specs
+                        all_pinned = all_pinned and did_pin
+                        max_bytes = max(max_bytes, grp_bytes)
+                        gid += 1
+            finally:
+                if ckpt_fd is not None:
+                    try:
+                        os.close(ckpt_fd)
+                    except OSError:
+                        pass
         self.pinned_host = bool(all_pinned)
 
-        # 3. Allocate 2 fixed-address slot arenas & pre-carve zero-copy view bindings for every streamed block
+        # 3. Allocate 2 fixed-address slot arenas & pre-carve zero-copy view bindings for streamed units
         self.slot_bytes = max_bytes
         self.slot_arenas: list[torch.Tensor] = []
         self.slot_bindings: dict[int, list[list[tuple[torch.nn.Module, str, str, Any]]]] = {}
@@ -563,8 +718,12 @@ class FixedSlotBlockStreamer:
                 torch.empty(max_bytes, dtype=torch.uint8, device=self.device),
                 torch.empty(max_bytes, dtype=torch.uint8, device=self.device),
             ]
-            for i in range(self.keep, self.n_blocks):
-                self.slot_bindings[i] = self._build_block_slot_bindings(self._block_specs[i])
+            if self.granularity == StreamingGranularity.BLOCK:
+                for i in range(self.keep, self.n_blocks):
+                    self.slot_bindings[i] = self._build_block_slot_bindings(self._block_specs[i])
+            else:
+                for gid in range(len(self._stream_groups)):
+                    self.group_slot_bindings[gid] = self._build_block_slot_bindings(self._group_specs[gid])
 
         if self.has_streams:
             with rt.device_context(self.device):
@@ -579,7 +738,11 @@ class FixedSlotBlockStreamer:
             self.ev_h2d_done = []
             self.ev_compute_done = []
 
-        if self._adapter.uses_run_blocks_hook:
+        if self.granularity != StreamingGranularity.BLOCK:
+            self._orig_run_blocks = None
+            if self.keep < self.n_blocks:
+                self._install_subblock_hooks()
+        elif self._adapter.uses_run_blocks_hook:
             cur_rb = getattr(dm, "_run_blocks", None)
             if hasattr(dm, "_orbit_step_cache_orig_run_blocks"):
                 self._orig_run_blocks = dm._orbit_step_cache_orig_run_blocks
@@ -598,6 +761,140 @@ class FixedSlotBlockStreamer:
             if self.keep < self.n_blocks:
                 self._install_generic_block_hooks()
         dm._orbit_block_streamer = self
+
+    def _move_ungrouped_subtree_to_device(self, blk: torch.nn.Module, covered_subs: set[int]) -> None:
+        """Move tensors on block-level scaffolding outside grouped leaves to ``self.device``."""
+        for sub in blk.modules():
+            if id(sub) in covered_subs:
+                continue
+            for pname, p in list(sub._parameters.items()):
+                if p is None:
+                    continue
+                self._unpartitioned_orig_refs.append((sub, "param", pname, p))
+                moved = _move_tensor_obj(p.data, self.device)
+                if moved is not p.data:
+                    sub._parameters[pname] = torch.nn.Parameter(moved, requires_grad=False)
+            for bname, buf in list(sub._buffers.items()):
+                if buf is None:
+                    continue
+                self._unpartitioned_orig_refs.append((sub, "buffer", bname, buf))
+                moved = _move_tensor_obj(buf, self.device)
+                if moved is not buf:
+                    sub._buffers[bname] = moved
+            for attr in ("_lora_adapters", "_delta_adapters"):
+                adapters = getattr(sub, attr, None)
+                if isinstance(adapters, list) and adapters:
+                    self._unpartitioned_orig_refs.append((sub, "attr", attr, list(adapters)))
+                    setattr(
+                        sub,
+                        attr,
+                        [
+                            (
+                                t0.to(device=self.device) if torch.is_tensor(t0) else t0,
+                                t1.to(device=self.device) if torch.is_tensor(t1) else t1,
+                                eff_scale,
+                                slc,
+                            )
+                            for t0, t1, eff_scale, slc in adapters
+                        ],
+                    )
+            w_ov = getattr(sub, "_weight_override", None)
+            if torch.is_tensor(w_ov):
+                self._unpartitioned_orig_refs.append((sub, "attr", "_weight_override", w_ov))
+                if w_ov.device != self.device:
+                    sub._weight_override = w_ov.to(device=self.device)
+
+    def _fill_group_slot(self, gid: int, slot: int) -> None:
+        nb = self.group_nbytes[gid]
+        src = self.group_host_packed[gid]
+        dst = self.slot_arenas[slot][:nb]
+        if self.has_streams:
+            if self.copy_stream is None:
+                raise RuntimeError("copy_stream is not initialized")
+            self.copy_stream.wait_event(self.ev_compute_done[slot])
+            with self.runtime.stream_context(self.copy_stream):
+                dst.copy_(src, non_blocking=True)
+            self.ev_h2d_done[slot].record(self.copy_stream)
+        else:
+            dst.copy_(src)
+
+    def _activate_group(self, gid: int) -> None:
+        if self._active_group_id == gid:
+            return
+        total_groups = len(self._stream_groups)
+        with self.runtime.device_context(self.device):
+            compute_stream = self.runtime.current_stream(self.device) if self.has_streams else None
+            if self._active_group_id is not None and self.has_streams and compute_stream is not None:
+                self.ev_compute_done[self._active_group_id % 2].record(compute_stream)
+            slot = gid % 2
+            if self._prefetched_group_id != gid:
+                self._fill_group_slot(gid, slot)
+            if self.has_streams and compute_stream is not None:
+                compute_stream.wait_event(self.ev_h2d_done[slot])
+            self._apply_bindings(self.group_slot_bindings[gid][slot])
+            self._active_group_id = gid
+            if gid + 1 < total_groups:
+                nxt = gid + 1
+                self._fill_group_slot(nxt, nxt % 2)
+                self._prefetched_group_id = nxt
+            else:
+                self._prefetched_group_id = None
+
+    def _install_subblock_hooks(self) -> None:
+        streamer = self
+        n_blocks = self.n_blocks
+        keep = self.keep
+
+        def _make_group_pre(gid: int):
+            def _pre(_mod, _inputs):
+                streamer._activate_group(gid)
+
+            return _pre
+
+        for gid, (_blk_idx, grp) in enumerate(self._stream_groups):
+            pre_fn = _make_group_pre(gid)
+            for mod in grp:
+                self._generic_hook_handles.append(mod.register_forward_pre_hook(pre_fn))
+
+        def _make_block_post(blk_idx: int):
+            def _post(_mod, _inputs, output):
+                if streamer._active_group_id is not None and streamer.has_streams:
+                    with streamer.runtime.device_context(streamer.device):
+                        compute_stream = streamer.runtime.current_stream(streamer.device)
+                        if compute_stream is not None:
+                            streamer.ev_compute_done[streamer._active_group_id % 2].record(compute_stream)
+                streamer._active_group_id = None
+                if blk_idx + 1 == n_blocks:
+                    streamer._prefetched_group_id = None
+                return output
+
+            return _post
+
+        for idx in range(keep, n_blocks):
+            self._generic_hook_handles.append(self._blocks[idx].register_forward_hook(_make_block_post(idx)))
+
+    @property
+    def memory_summary(self) -> dict[str, Any]:
+        """Return slot/arena sizing telemetry including savings vs full-block 2-slot mode."""
+        arena_bytes = 2 * int(self.slot_bytes) if self.slot_arenas else 0
+        block_mode_arena_bytes = 2 * int(self.max_block_bytes)
+        return {
+            "granularity": self.granularity.value,
+            "linear_group_size": int(self.linear_group_size),
+            "n_blocks": int(self.n_blocks),
+            "keep_gpu_blocks": int(self.keep),
+            "num_stream_groups": (
+                len(self._stream_groups)
+                if self.granularity != StreamingGranularity.BLOCK
+                else max(0, int(self.n_blocks) - int(self.keep))
+            ),
+            "max_block_bytes": int(self.max_block_bytes),
+            "slot_bytes": int(self.slot_bytes),
+            "arena_total_bytes": arena_bytes,
+            "block_mode_arena_bytes": block_mode_arena_bytes,
+            "slot_savings_bytes": max(0, block_mode_arena_bytes - arena_bytes) if self.slot_arenas else 0,
+            "pinned_host": bool(getattr(self, "pinned_host", False)),
+        }
 
     def _install_generic_block_hooks(self) -> None:
         streamer = self
@@ -706,6 +1003,28 @@ class FixedSlotBlockStreamer:
         bool,
         list[tuple[int, int]],
     ]:
+        return self._pack_modules(
+            blk_idx,
+            (blk,),
+            pin_memory=pin_memory,
+            collect_mmap_spans=collect_mmap_spans,
+        )
+
+    def _pack_modules(
+        self,
+        unit_idx: int,
+        mods: Sequence[torch.nn.Module],
+        *,
+        pin_memory: bool = False,
+        collect_mmap_spans: bool = False,
+    ) -> tuple[
+        int,
+        torch.Tensor,
+        int,
+        list[tuple[torch.nn.Module, str, str, dict[str, Any]]],
+        bool,
+        list[tuple[int, int]],
+    ]:
         cursor = 0
         entries: list[tuple[torch.Tensor, int, int]] = []
         specs: list[tuple[torch.nn.Module, str, str, dict[str, Any]]] = []
@@ -741,37 +1060,42 @@ class FixedSlotBlockStreamer:
                     "kind": "tensor", "t": (t_off, t_shape, t_dtype, t_nb),
                 }))
 
-        for sub in blk.modules():
-            for pname, p in list(sub._parameters.items()):
-                if p is not None:
-                    t_obj = p if (_is_quantized_tensor(p) and not _is_quantized_tensor(p.data)) else p.data
-                    collect_spec(sub, "param", pname, t_obj)
-            for bname, b in list(sub._buffers.items()):
-                if b is not None:
-                    collect_spec(sub, "buffer", bname, b)
-            adapters = getattr(sub, "_lora_adapters", None)
-            if isinstance(adapters, list) and adapters:
-                items = [
-                    (add_tensor(d), add_tensor(u), float(eff_scale), slc)
-                    for d, u, eff_scale, slc in adapters
-                ]
-                specs.append((sub, "attr", "_lora_adapters", {"kind": "lora_adapters", "items": items}))
-            deltas = getattr(sub, "_delta_adapters", None)
-            if isinstance(deltas, list) and deltas:
-                d_items = [
-                    (
-                        add_tensor(dw) if dw is not None else None,
-                        add_tensor(db) if db is not None else None,
-                        float(eff_scale),
-                        slc,
-                    )
-                    for dw, db, eff_scale, slc in deltas
-                ]
-                specs.append((sub, "attr", "_delta_adapters", {"kind": "delta_adapters", "items": d_items}))
-            w_ov = getattr(sub, "_weight_override", None)
-            if torch.is_tensor(w_ov):
-                ov_off, ov_shape, ov_dtype, ov_nb = add_tensor(w_ov)
-                specs.append((sub, "attr", "_weight_override", {"kind": "tensor", "t": (ov_off, ov_shape, ov_dtype, ov_nb)}))
+        seen_subs: set[int] = set()
+        for root in mods:
+            for sub in root.modules():
+                if id(sub) in seen_subs:
+                    continue
+                seen_subs.add(id(sub))
+                for pname, p in list(sub._parameters.items()):
+                    if p is not None:
+                        t_obj = p if (_is_quantized_tensor(p) and not _is_quantized_tensor(p.data)) else p.data
+                        collect_spec(sub, "param", pname, t_obj)
+                for bname, b in list(sub._buffers.items()):
+                    if b is not None:
+                        collect_spec(sub, "buffer", bname, b)
+                adapters = getattr(sub, "_lora_adapters", None)
+                if isinstance(adapters, list) and adapters:
+                    items = [
+                        (add_tensor(d), add_tensor(u), float(eff_scale), slc)
+                        for d, u, eff_scale, slc in adapters
+                    ]
+                    specs.append((sub, "attr", "_lora_adapters", {"kind": "lora_adapters", "items": items}))
+                deltas = getattr(sub, "_delta_adapters", None)
+                if isinstance(deltas, list) and deltas:
+                    d_items = [
+                        (
+                            add_tensor(dw) if dw is not None else None,
+                            add_tensor(db) if db is not None else None,
+                            float(eff_scale),
+                            slc,
+                        )
+                        for dw, db, eff_scale, slc in deltas
+                    ]
+                    specs.append((sub, "attr", "_delta_adapters", {"kind": "delta_adapters", "items": d_items}))
+                w_ov = getattr(sub, "_weight_override", None)
+                if torch.is_tensor(w_ov):
+                    ov_off, ov_shape, ov_dtype, ov_nb = add_tensor(w_ov)
+                    specs.append((sub, "attr", "_weight_override", {"kind": "tensor", "t": (ov_off, ov_shape, ov_dtype, ov_nb)}))
 
         blk_bytes = _align_up(max(1, cursor), self.align_bytes)
         did_pin = False
@@ -796,7 +1120,7 @@ class FixedSlotBlockStreamer:
         entries.clear()
         if pin_memory and not did_pin and self.device.type not in ("cpu", "cuda"):
             packed, did_pin = self.host_mem.pin_tensor(packed, headroom_bytes=2 * (1024**3))
-        return blk_idx, packed, blk_bytes, specs, did_pin, release_spans
+        return unit_idx, packed, blk_bytes, specs, did_pin, release_spans
 
     def _build_arena_bindings(
         self, arena: torch.Tensor, specs_list: list[tuple[torch.nn.Module, str, str, dict[str, Any]]]
@@ -964,6 +1288,10 @@ class FixedSlotBlockStreamer:
         self._apply_bindings(self.slot_bindings[blk_idx][slot])
 
     def restore_host_refs(self) -> None:
+        if self._unpartitioned_orig_refs:
+            self._apply_bindings(self._unpartitioned_orig_refs)
+        for refs in self.group_orig_refs.values():
+            self._apply_bindings(refs)
         for refs in self.orig_refs.values():
             self._apply_bindings(refs)
 
@@ -971,7 +1299,7 @@ class FixedSlotBlockStreamer:
         """Run a single block (streamed via slot arena when idx >= keep, or directly when resident)."""
         blk_idx = int(idx)
         block = self._blocks[blk_idx]
-        if blk_idx < self.keep:
+        if blk_idx < self.keep or self.granularity != StreamingGranularity.BLOCK:
             return run_fn(blk_idx, block)
         with self.runtime.device_context(self.device):
             compute_stream = self.runtime.current_stream(self.device) if self.has_streams else None
@@ -989,6 +1317,16 @@ class FixedSlotBlockStreamer:
         """Execute run_fn(block_idx, block) for blocks[start_idx:] with 2-slot double-buffered prefetch."""
         start = max(0, int(start_idx))
         first_stream = max(self.keep, start)
+        if self.granularity != StreamingGranularity.BLOCK:
+            with self.runtime.device_context(self.device):
+                compute_stream = self.runtime.current_stream(self.device) if self.has_streams else None
+                for i in range(start, self.n_blocks):
+                    run_fn(i, self._blocks[i])
+                if self.has_streams and compute_stream is not None:
+                    if self.copy_stream is not None:
+                        compute_stream.wait_stream(self.copy_stream)
+                    compute_stream.synchronize()
+            return
         with self.runtime.device_context(self.device):
             compute_stream = self.runtime.current_stream(self.device) if self.has_streams else None
             try:
@@ -1028,6 +1366,16 @@ class FixedSlotBlockStreamer:
         import comfy.ldm.minimax.model as mm_model
 
         opts = transformer_options if transformer_options is not None else {}
+        if self.granularity != StreamingGranularity.BLOCK:
+            with self.runtime.device_context(self.device):
+                compute_stream = self.runtime.current_stream(self.device) if self.has_streams else None
+                for i in range(start, self.n_blocks):
+                    run_fn(i, self._blocks[i])
+                if self.has_streams and compute_stream is not None:
+                    if self.copy_stream is not None:
+                        compute_stream.wait_stream(self.copy_stream)
+                    compute_stream.synchronize()
+            return
         with self.runtime.device_context(self.device):
             rope_freqs = mm_model.rope_rotation_table(self.dm.rope_freqs(layout.position_ids, h.device), h.dtype)
             blocks_replace = opts.get("patches_replace", {}).get("dit", {})
@@ -1074,6 +1422,8 @@ class FixedSlotBlockStreamer:
         if hasattr(self, "_generic_hook_handles"):
             self._generic_hook_handles.clear()
         self._prefetched_idx = None
+        self._active_group_id = None
+        self._prefetched_group_id = None
         if getattr(self, "dm", None) is not None and getattr(self.dm, "_orbit_block_streamer", None) is self:
             delattr(self.dm, "_orbit_block_streamer")
         if getattr(self, "_orig_run_blocks", None) is not None and getattr(self, "dm", None) is not None:
@@ -1094,9 +1444,16 @@ class FixedSlotBlockStreamer:
                 pass
         self.restore_host_refs()
         self.slot_bindings.clear()
+        self.group_slot_bindings.clear()
         self.slot_arenas.clear()
         self.host_packed.clear()
+        self.group_host_packed.clear()
         self.block_nbytes.clear()
+        self.group_nbytes.clear()
+        self.orig_refs.clear()
+        self.group_orig_refs.clear()
+        self._unpartitioned_orig_refs.clear()
+        self._stream_groups.clear()
         pin_pool = getattr(self, "_exact_pin_pool", None)
         if pin_pool is not None:
             pin_pool.unregister_all()

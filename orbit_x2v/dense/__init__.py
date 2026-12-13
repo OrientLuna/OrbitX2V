@@ -16,8 +16,10 @@ from .streaming import (
     FixedSlotBlockStreamer,
     MmapHostPinnedRegion,
     SequenceChunkedMLP,
+    StreamingGranularity,
     install_sequence_chunked_mlp,
     measure_model_block_bytes,
+    partition_block_submodules,
 )
 
 __all__ = [
@@ -33,8 +35,10 @@ __all__ = [
     "load_safetensors_parallel",
     "read_safetensors_header",
     "SequenceChunkedMLP",
+    "StreamingGranularity",
     "install_sequence_chunked_mlp",
     "measure_model_block_bytes",
+    "partition_block_submodules",
     "MmapHostPinnedRegion",
     "FixedSlotBlockStreamer",
     "DenseSageFP8Handle",

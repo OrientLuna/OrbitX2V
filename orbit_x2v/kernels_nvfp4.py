@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import math
+from typing import Any, Literal
 
 import torch
 
@@ -18,6 +20,81 @@ except Exception:
 
 
 NVFP4_BLOCK = 16
+MXFP8_BLOCK = 32
+_MXFP8_E4M3_MAX = 448.0
+
+
+@dataclass(frozen=True)
+class QuantizationPolicy:
+    """Decoupled storage weight format, activation format, and accumulation policy."""
+
+    weight_format: Literal["nvfp4", "bf16"] = "nvfp4"
+    activation_format: Literal["nvfp4", "mxfp8", "bf16"] = "nvfp4"
+    accumulation_dtype: Literal["fp32", "bf16"] = "fp32"
+
+
+def quantize_mxfp8_e4m3(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, int]:
+    """Quantize ``x[..., K]`` into OCP MXFP8 E4M3 with shared per-32 E8M0 block exponents."""
+    orig_prefix = tuple(x.shape[:-1])
+    orig_k = int(x.shape[-1])
+    if orig_k <= 0:
+        raise ValueError(f"Expected non-empty last dimension for MXFP8, got shape {tuple(x.shape)}")
+
+    pad_k = ((orig_k + MXFP8_BLOCK - 1) // MXFP8_BLOCK) * MXFP8_BLOCK
+    x_f32 = x.detach().to(torch.float32)
+    if pad_k != orig_k:
+        x_f32 = torch.nn.functional.pad(x_f32, (0, pad_k - orig_k), mode="constant", value=0.0)
+
+    n_blk = pad_k // MXFP8_BLOCK
+    x_blk = x_f32.reshape(*orig_prefix, n_blk, MXFP8_BLOCK)
+    amax = x_blk.abs().amax(dim=-1, keepdim=True)
+    is_zero = amax <= 0.0
+    ratio = torch.clamp(amax / _MXFP8_E4M3_MAX, min=2.0**-126)
+    exp = torch.ceil(torch.log2(ratio)).clamp(-127.0, 127.0)
+    scale = torch.where(is_zero, torch.ones_like(exp), torch.pow(2.0, exp))
+    e8m0_code = torch.where(
+        is_zero.squeeze(-1),
+        torch.zeros(amax.shape[:-1], dtype=torch.uint8, device=x.device),
+        (exp.squeeze(-1).to(torch.int32) + 127).to(torch.uint8),
+    )
+
+    scaled = torch.where(is_zero, torch.zeros_like(x_blk), x_blk / scale).clamp(-_MXFP8_E4M3_MAX, _MXFP8_E4M3_MAX)
+    if hasattr(torch, "float8_e4m3fn"):
+        q_e4m3 = scaled.to(torch.float8_e4m3fn)
+    else:
+        q_e4m3 = scaled.to(torch.float16)
+    return q_e4m3.reshape(*orig_prefix, pad_k), e8m0_code, orig_k
+
+
+def dequantize_mxfp8_e4m3(
+    q_e4m3: torch.Tensor,
+    scale_e8m0: torch.Tensor,
+    orig_k: int,
+    *,
+    dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    """Dequantize OCP MXFP8 E4M3 codes and E8M0 block exponents back to ``dtype``."""
+    prefix = tuple(q_e4m3.shape[:-1])
+    pad_k = int(q_e4m3.shape[-1])
+    n_blk = pad_k // MXFP8_BLOCK
+    exp = scale_e8m0.to(torch.float32) - 127.0
+    scale = torch.where(scale_e8m0 == 0, torch.zeros_like(exp), torch.pow(2.0, exp)).unsqueeze(-1)
+    vals = q_e4m3.reshape(*prefix, n_blk, MXFP8_BLOCK).to(torch.float32) * scale
+    out = vals.reshape(*prefix, pad_k)[..., :orig_k]
+    return out.to(dtype=dtype)
+
+
+def supports_blackwell_nvfp4a8(device: torch.device | str | int | None = None) -> bool:
+    """Return True only when native hardware NVFP4xMXFP8 TensorCore layout is present."""
+    if not supports_blackwell_nvfp4(device):
+        return False
+    try:
+        import comfy_kitchen
+        import comfy_kitchen.tensor as ck_tensor
+
+        return hasattr(ck_tensor, "TensorCoreNVFP4A8Layout") or hasattr(comfy_kitchen, "nvfp4a8_mm")
+    except Exception:
+        return False
 
 
 def unswizzle_block_scales(b: torch.Tensor, rows: int, cols_div16: int) -> torch.Tensor:
@@ -598,8 +675,52 @@ def nvfp4_linear(
         return torch.nn.functional.linear(x, w, bias_eff)
 
 
+def _resolve_fp4_weight_tensor(
+    weight_src: Any,
+    *,
+    device: torch.device,
+    dtype: torch.dtype,
+    qdata: torch.Tensor | None = None,
+    block_scale: torch.Tensor | None = None,
+    tensor_scale: torch.Tensor | None = None,
+) -> torch.Tensor:
+    if qdata is not None and block_scale is not None and tensor_scale is not None:
+        w = dequantize_nvfp4_e2m1_fallback(qdata, block_scale, tensor_scale, dtype=dtype)
+        return w.to(device=device) if w.device != device else w
+    if hasattr(weight_src, "dequantize"):
+        return weight_src.dequantize().to(device=device, dtype=dtype)
+    return weight_src.to(device=device, dtype=dtype) if torch.is_tensor(weight_src) else weight_src
+
+
+def nvfp4a8_linear(
+    x: torch.Tensor,
+    weight_src: Any,
+    bias: torch.Tensor | None = None,
+    *,
+    qdata: torch.Tensor | None = None,
+    block_scale: torch.Tensor | None = None,
+    tensor_scale: torch.Tensor | None = None,
+    accumulation_dtype: str = "fp32",
+) -> torch.Tensor:
+    """Experimental NVFP4-weight x MXFP8-activation linear without persistent FP8 weight copies."""
+    qx, sc_x, orig_k = quantize_mxfp8_e4m3(x)
+    acc_dt = torch.float32 if str(accumulation_dtype).lower() == "fp32" else x.dtype
+    x_dq = dequantize_mxfp8_e4m3(qx, sc_x, orig_k, dtype=acc_dt)
+    w_dq = _resolve_fp4_weight_tensor(
+        weight_src,
+        device=x.device,
+        dtype=acc_dt,
+        qdata=qdata,
+        block_scale=block_scale,
+        tensor_scale=tensor_scale,
+    )
+    b_eff = bias.to(device=x.device, dtype=acc_dt) if bias is not None else None
+    out = torch.nn.functional.linear(x_dq, w_dq, b_eff)
+    return out.to(dtype=x.dtype) if out.dtype != x.dtype else out
+
+
 class BlackwellNVFP4Linear(torch.nn.Module):
-    """Frozen NVFP4 linear module using ``TensorCoreNVFP4Layout`` on Blackwell+ or E2M1 fallback elsewhere."""
+    """Frozen NVFP4 linear module with selectable W4A4 (NVFP4), experimental W4A8 (MXFP8), or W4A16."""
 
     def __init__(
         self,
@@ -612,10 +733,16 @@ class BlackwellNVFP4Linear(torch.nn.Module):
         tensor_scale: torch.Tensor | None = None,
         bias: torch.Tensor | None = None,
         is_hardware_nvfp4: bool = False,
+        activation_format: Literal["nvfp4", "mxfp8", "bf16"] = "nvfp4",
+        accumulation_dtype: Literal["fp32", "bf16"] = "fp32",
     ) -> None:
         super().__init__()
         self.in_features = int(in_features)
         self.out_features = int(out_features)
+        if activation_format not in ("nvfp4", "mxfp8", "bf16"):
+            raise ValueError(f"Unsupported activation_format={activation_format!r}")
+        self.activation_format: Literal["nvfp4", "mxfp8", "bf16"] = activation_format
+        self.accumulation_dtype: Literal["fp32", "bf16"] = accumulation_dtype
         if self.in_features <= 0 or self.out_features <= 0 or self.in_features % NVFP4_BLOCK != 0:
             raise ValueError(
                 f"BlackwellNVFP4Linear requires positive features and in_features % {NVFP4_BLOCK} == 0, "
@@ -659,7 +786,11 @@ class BlackwellNVFP4Linear(torch.nn.Module):
         *,
         device: torch.device | str | None = None,
         require_blackwell: bool = False,
+        activation_format: Literal["nvfp4", "mxfp8", "bf16"] = "nvfp4",
+        policy: QuantizationPolicy | None = None,
     ) -> "BlackwellNVFP4Linear":
+        eff_act = policy.activation_format if policy is not None else activation_format
+        eff_acc = policy.accumulation_dtype if policy is not None else "fp32"
         in_features = int(getattr(linear, "in_features"))
         out_features = int(getattr(linear, "out_features"))
         if in_features % NVFP4_BLOCK != 0 or out_features % NVFP4_BLOCK != 0:
@@ -693,6 +824,8 @@ class BlackwellNVFP4Linear(torch.nn.Module):
                     weight_qt=qt_w,
                     bias=b_dev,
                     is_hardware_nvfp4=True,
+                    activation_format=eff_act,
+                    accumulation_dtype=eff_acc,
                 )
 
         if require_blackwell:
@@ -711,6 +844,8 @@ class BlackwellNVFP4Linear(torch.nn.Module):
             tensor_scale=tensor_scale,
             bias=b_tgt,
             is_hardware_nvfp4=False,
+            activation_format=eff_act,
+            accumulation_dtype=eff_acc,
         )
 
     def _apply(self, fn, recurse: bool = True):
@@ -744,13 +879,43 @@ class BlackwellNVFP4Linear(torch.nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         bias = self._parameters.get("bias")
+        weight_qt = self._parameters.get("weight") if self.is_hardware_nvfp4 else None
+        qdata = None if self.is_hardware_nvfp4 else self._buffers["qdata"]
+        block_scale = None if self.is_hardware_nvfp4 else self._buffers["block_scale"]
+        tensor_scale = None if self.is_hardware_nvfp4 else self._buffers["tensor_scale"]
+
+        if self.activation_format == "mxfp8":
+            return nvfp4a8_linear(
+                x,
+                weight_qt,
+                bias,
+                qdata=qdata,
+                block_scale=block_scale,
+                tensor_scale=tensor_scale,
+                accumulation_dtype=self.accumulation_dtype,
+            )
+
+        if self.activation_format == "bf16":
+            acc_dt = torch.float32 if self.accumulation_dtype == "fp32" else x.dtype
+            w = _resolve_fp4_weight_tensor(
+                weight_qt,
+                device=x.device,
+                dtype=acc_dt,
+                qdata=qdata,
+                block_scale=block_scale,
+                tensor_scale=tensor_scale,
+            )
+            x_in = x.to(dtype=acc_dt) if x.dtype != acc_dt else x
+            bias_eff = bias.to(device=x.device, dtype=acc_dt) if bias is not None else None
+            out = torch.nn.functional.linear(x_in, w, bias_eff)
+            return out.to(dtype=x.dtype) if out.dtype != x.dtype else out
+
         if self.is_hardware_nvfp4:
-            weight_qt = self._parameters.get("weight")
             return nvfp4_linear(x, weight_qt, bias)
         w = dequantize_nvfp4_e2m1_fallback(
-            self._buffers["qdata"],
-            self._buffers["block_scale"],
-            self._buffers["tensor_scale"],
+            qdata,  # type: ignore[arg-type]
+            block_scale,  # type: ignore[arg-type]
+            tensor_scale,  # type: ignore[arg-type]
             dtype=x.dtype,
         )
         if w.device != x.device:
@@ -766,6 +931,8 @@ def convert_linear_modules_to_nvfp4(
     include_svdquant_base: bool = True,
     device: torch.device | str | None = None,
     require_blackwell: bool = False,
+    activation_format: Literal["nvfp4", "mxfp8", "bf16"] = "nvfp4",
+    policy: QuantizationPolicy | None = None,
     _memo: dict[int, torch.nn.Module] | None = None,
 ) -> int:
     """Recursively convert eligible plain ``nn.Linear`` (and ``SVDQuantBypassLinear`` bases) to ``BlackwellNVFP4Linear``."""
@@ -790,7 +957,11 @@ def convert_linear_modules_to_nvfp4(
                     new_base = memo.get(id(orig_base))
                     if new_base is None:
                         new_base = BlackwellNVFP4Linear.from_linear(
-                            orig_base, device=device, require_blackwell=require_blackwell
+                            orig_base,
+                            device=device,
+                            require_blackwell=require_blackwell,
+                            activation_format=activation_format,
+                            policy=policy,
                         )
                         memo[id(orig_base)] = new_base
                         converted += 1
@@ -817,7 +988,11 @@ def convert_linear_modules_to_nvfp4(
                 rep = memo.get(id(child))
                 if rep is None:
                     rep = BlackwellNVFP4Linear.from_linear(
-                        child, device=device, require_blackwell=require_blackwell
+                        child,
+                        device=device,
+                        require_blackwell=require_blackwell,
+                        activation_format=activation_format,
+                        policy=policy,
                     )
                     memo[id(child)] = rep
                     converted += 1
@@ -830,6 +1005,8 @@ def convert_linear_modules_to_nvfp4(
             include_svdquant_base=include_svdquant_base,
             device=device,
             require_blackwell=require_blackwell,
+            activation_format=activation_format,
+            policy=policy,
             _memo=memo,
         )
     return converted

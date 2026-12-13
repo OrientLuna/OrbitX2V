@@ -8,7 +8,7 @@ import gc
 import threading
 import time
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 import torch
 
@@ -455,6 +455,8 @@ class Wan22DualExpertConfig:
     prefetch_next_expert_pinned: bool = True
     dual_expert_co_resident: bool | Literal["auto"] = "auto"
     co_resident_reserve_gb: float = 6.0
+    host_ram_budget_gb: float | None = None
+    drop_page_cache_on_evict: bool = False
 
     def __post_init__(self) -> None:
         if not (0.0 <= float(self.boundary_ratio) <= 1.0):
@@ -477,17 +479,32 @@ class Wan22DualExpertAdapter:
 
     def __init__(
         self,
-        high_noise_expert: torch.nn.Module,
-        low_noise_expert: torch.nn.Module,
+        high_noise_expert: torch.nn.Module | None = None,
+        low_noise_expert: torch.nn.Module | None = None,
         config: Wan22DualExpertConfig | None = None,
         *,
         device: str | torch.device | None = None,
         pin_host: bool = True,
         total_steps: int | None = None,
+        high_noise_loader: Callable[[], torch.nn.Module] | None = None,
+        low_noise_loader: Callable[[], torch.nn.Module] | None = None,
+        expert_estimated_bytes: dict[str, int] | None = None,
     ) -> None:
-        self.experts: dict[Literal["high", "low"], torch.nn.Module] = {
+        if high_noise_expert is None and high_noise_loader is None:
+            raise ValueError("Wan22DualExpertAdapter requires high_noise_expert or high_noise_loader.")
+        if low_noise_expert is None and low_noise_loader is None:
+            raise ValueError("Wan22DualExpertAdapter requires low_noise_expert or low_noise_loader.")
+        self.experts: dict[Literal["high", "low"], torch.nn.Module | None] = {
             "high": high_noise_expert,
             "low": low_noise_expert,
+        }
+        self._loaders: dict[Literal["high", "low"], Callable[[], torch.nn.Module] | None] = {
+            "high": high_noise_loader,
+            "low": low_noise_loader,
+        }
+        self._expert_estimated_bytes: dict[Literal["high", "low"], int] = {
+            "high": int((expert_estimated_bytes or {}).get("high", 0)),
+            "low": int((expert_estimated_bytes or {}).get("low", 0)),
         }
         self.config = config or Wan22DualExpertConfig()
         from ..backends.runtime import get_device_runtime
@@ -516,6 +533,8 @@ class Wan22DualExpertAdapter:
 
         self.handoff_count = 0
         self.handoff_evictions = 0
+        self.host_evictions = 0
+        self.host_reloads = 0
         self.handoff_ms: list[float] = []
         self.high_steps = 0
         self.low_steps = 0
@@ -535,6 +554,10 @@ class Wan22DualExpertAdapter:
             "boundary_timestep": self.boundary_timestep,
             "handoff_count": self.handoff_count,
             "handoff_evictions": self.handoff_evictions,
+            "host_evictions": self.host_evictions,
+            "host_reloads": self.host_reloads,
+            "host_ram_budget_gb": self.config.host_ram_budget_gb,
+            "materialized_host_experts": sum(1 for v in self.experts.values() if v is not None),
             "handoff_ms": list(self.handoff_ms),
             "high_steps": self.high_steps,
             "low_steps": self.low_steps,
@@ -554,7 +577,31 @@ class Wan22DualExpertAdapter:
             return mode
         return not self._should_co_reside_experts()
 
+    def _expert_bytes(self, name: Literal["high", "low"]) -> int:
+        mod = self.experts.get(name)
+        if mod is not None:
+            measured = _measure_module_tree_bytes(mod)
+            if measured > self._expert_estimated_bytes[name]:
+                self._expert_estimated_bytes[name] = measured
+            return measured
+        return self._expert_estimated_bytes[name]
+
+    def _should_evict_inactive_from_host(self) -> bool:
+        if self._loaders.get("high") is None or self._loaders.get("low") is None:
+            return False
+        budget_gb = self.config.host_ram_budget_gb
+        if budget_gb is None:
+            return False
+        hi_b = self._expert_bytes("high")
+        lo_b = self._expert_bytes("low")
+        combined_gb = float(hi_b + lo_b) / (1024.0**3)
+        if combined_gb > 0.0:
+            return combined_gb > float(budget_gb) * 0.85
+        return float(budget_gb) <= 32.0
+
     def _should_co_reside_experts(self) -> bool:
+        if self._should_evict_inactive_from_host():
+            return False
         mode = self.config.dual_expert_co_resident
         if mode is True:
             return True
@@ -562,12 +609,16 @@ class Wan22DualExpertAdapter:
             return False
         if self.config.keep_gpu_blocks is not None:
             for exp in self.experts.values():
+                if exp is None:
+                    return False
                 _, blks = _find_block_container(exp)
                 n_blks = len(blks) if blks is not None else 0
                 if n_blks > 0 and int(self.config.keep_gpu_blocks) < n_blks:
                     return False
-        hi_bytes = _measure_module_tree_bytes(self.experts["high"])
-        lo_bytes = _measure_module_tree_bytes(self.experts["low"])
+        if self.experts["high"] is None or self.experts["low"] is None:
+            return False
+        hi_bytes = self._expert_bytes("high")
+        lo_bytes = self._expert_bytes("low")
         total_gib = float(hi_bytes + lo_bytes) / (1024.0**3)
         reserve = float(self.config.co_resident_reserve_gb)
         if (total_gib + reserve) > float(self.config.vram_budget_gb):
@@ -594,14 +645,18 @@ class Wan22DualExpertAdapter:
     def _schedule_prefetch_other(self, active_target: Literal["high", "low"]) -> None:
         if not (self.pin_host and self.config.prefetch_next_expert_pinned):
             return
+        if self._should_evict_inactive_from_host():
+            return
         other: Literal["high", "low"] = "low" if active_target == "high" else "high"
-        if other in self._pinned_experts:
+        if other in self._pinned_experts or self.experts.get(other) is None:
             return
         if self._prefetch_executor is None:
             self._prefetch_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="wan22-pin")
 
         def _pin_cpu_fixed() -> None:
-            mod = self.experts[other]
+            mod = self.experts.get(other)
+            if mod is None:
+                return
             vace_mod = getattr(mod, "vace_blocks", None)
             target_mods = [vace_mod] if vace_mod is not None else [mod]
             for tree in target_mods:
@@ -627,17 +682,33 @@ class Wan22DualExpertAdapter:
     def _deactivate_current(self, *, evict_weights: bool = True) -> None:
         if self._active_name is None:
             return
-        mod = self.experts[self._active_name]
-        VaceHintStepCache.restore_vace_forward(mod)
+        active_name = self._active_name
+        mod = self.experts.get(active_name)
+        if mod is not None:
+            VaceHintStepCache.restore_vace_forward(mod)
         if evict_weights:
             if self._active_streamer is not None:
                 self._active_streamer.close()
                 self._active_streamer = None
-            if self.device.type != "cpu":
+            if mod is not None and self.device.type != "cpu":
                 _move_module_to_device(mod, torch.device("cpu"))
                 gc.collect()
                 self.runtime.empty_cache()
-            self._resident_experts.discard(self._active_name)
+            self._resident_experts.discard(active_name)
+            if self._should_evict_inactive_from_host() and self._loaders.get(active_name) is not None and mod is not None:
+                ckpt_path = getattr(mod, "_orbit_ckpt_path", None)
+                self.experts[active_name] = None
+                self._pinned_experts.discard(active_name)
+                del mod
+                gc.collect()
+                if self.config.drop_page_cache_on_evict and ckpt_path:
+                    try:
+                        from ..pinned_memory import fadvise_dontneed
+
+                        fadvise_dontneed(ckpt_path)
+                    except Exception:
+                        pass
+                self.host_evictions += 1
         self.vace_resident_bytes = 0
         self._active_name = None
 
@@ -661,7 +732,15 @@ class Wan22DualExpertAdapter:
                 self.handoff_evictions += 1
             self._vace_cache.invalidate()
 
-        mod = self.experts[target]
+        mod = self.experts.get(target)
+        if mod is None:
+            loader_fn = self._loaders.get(target)
+            if loader_fn is None:
+                raise RuntimeError(f"Expert {target!r} is evicted and has no lazy loader configured")
+            mod = loader_fn()
+            self.experts[target] = mod
+            self.host_reloads += 1
+            self._expert_bytes(target)
         if int(self.config.mlp_chunk_size) > 0:
             install_sequence_chunked_mlp(mod, chunk_size=int(self.config.mlp_chunk_size))
 
@@ -748,6 +827,7 @@ class Wan22DualExpertAdapter:
                 self.low_steps += 1
 
             mod = self.experts[target]
+            assert mod is not None
             st = self._active_streamer
             out = mod(*args, **kwargs)
             if st is not None and self.has_streams and st.keep < st.n_blocks and st.copy_stream is not None:
@@ -772,7 +852,9 @@ class Wan22DualExpertAdapter:
             self._deactivate_current(evict_weights=True)
             if self._resident_experts:
                 for exp_name in list(self._resident_experts):
-                    mod = self.experts[exp_name]
+                    mod = self.experts.get(exp_name)
+                    if mod is None:
+                        continue
                     VaceHintStepCache.restore_vace_forward(mod)
                     if self.device.type != "cpu":
                         _move_module_to_device(mod, torch.device("cpu"))
