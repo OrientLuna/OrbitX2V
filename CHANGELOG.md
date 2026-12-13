@@ -2,6 +2,18 @@
 
 All notable changes to **OrbitX2V (`orbit-x2v`)** are documented in this file.
 
+## [0.5.3] - 2026-12-13
+
+### Added
+- **Stage-2 Dynamic VRAM Admission (`dense/stage_admission.py`, `ComfyUI-OrbitX2V`)**: Added `StageMemorySnapshot`, `StageAdmissionPlan`, `plan_stage2_admission`, and `should_eager_unload_stage1_clip` to replace hardcoded `<24 GiB` / `11.5` / `20.0` cutoffs; prevents 24 GB Stage-1 32B-CLIP + resident DiT overlaps via targeted eviction while co-hosting lightweight `<=4 GiB` encoders and preventing CFG pos/neg double reloads.
+- **`FastH3-Omni` / `Sulphur-3` / `TriPrism` & `StrictLoadAudit` (`dense/fasth3.py`, `dense/loader.py`)**: Added decoupled video/audio shift sigma generation (`build_fasth3_sigmas` with `multiplier=1000` alignment), `to_gate_compress` VSA-to-Dense fallback detection, `dm._orbit_ckpt_metadata` attachment, and strict zero-drop header/block/AdaLN auditing; verified E2E on `Sulphur-3` (+ `s3_raw_lora` `200/200`), `TriPrism int8_convrot` (`20.52 GiB`), and `FastH3-Omni` (`13.92–15.42 GiB`).
+- **Community `Plato's Key` + Vision LoRA INT8 Streaming (`dense/text_encoder.py`)**: Added CPU-merged `128` TE + `110` Vision LoRA support before INT8 weight-only streaming for **`Qwen3.5-9B` (`8.55–8.90 GiB` VRAM, `5.84 GiB` RSS, `median_cos=0.953`)** and `Qwen3.5-2B` (`3.53–4.18 GiB`, `median_cos=0.9397`), E2E verified with 4-step `pi-H3`.
+- **Verification Compatibility Matrix (`docs/COMPATIBILITY_MATRIX.md`, `docs/COMPATIBILITY_MATRIX_zh.md`)**: Published bilingual E2E-only compatibility matrix across `10 GB`–`128 GB+ UMA`, `sm_86`/`sm_89`/`sm_120`, and Stage-1 encoders.
+
+### Optimized & Fixed
+- **`SVDQuantBypassLinear` Zero-Copy Bypass & Workspace Reuse (`dense/loader.py`)**: Added matching-device/dtype zero-copy `.t()` views (no duplicate VRAM copies and no pinned offloaded CUDA tensors), `comfy_force_forward` empty-bypass skip, and `<=16 MiB` per-stream/inference-mode reusable `_SVDQ_LOW_WORKSPACE` with `torch.mm(out=...)` + `addmm_` (`1.79×–2.66×` over naive pre-`addmm` residual on RTX 4090, `0.0 MiB` steady delta VRAM, `max_abs_diff=0.0` across `sm_89` & `sm_120`).
+- **`LTX-2.5 22B` 16 GB 2-Stage Pipeline Fix (`dense/loader.py`)**: Stripped `model.diffusion_model.` prefix from `_quantization_metadata.layers` before `convert_old_quants`, enabling full `768×512×97` Base (`14.51 GiB`) -> `x2 Spatial Upscaler` -> `1536×1024×97` 3-step Refine (`13.95 GiB`) -> Tiled VAE decode (`4.35 GiB`, `17.01 GiB` global peak RSS) on physical RTX 5060 Ti 16G.
+
 ## [0.5.2] - 2026-12-13
 
 ### Added

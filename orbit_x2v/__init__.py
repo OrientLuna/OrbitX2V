@@ -5,7 +5,7 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
-__version__ = "0.5.2"
+__version__ = "0.5.3"
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     # UMA hardware detection & resident policy

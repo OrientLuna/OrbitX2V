@@ -701,6 +701,12 @@ class Wan22DualExpertAdapter:
                 self._pinned_experts.discard(active_name)
                 del mod
                 gc.collect()
+                try:
+                    import ctypes
+
+                    ctypes.CDLL("libc.so.6").malloc_trim(0)
+                except Exception:
+                    pass
                 if self.config.drop_page_cache_on_evict and ckpt_path:
                     try:
                         from ..pinned_memory import fadvise_dontneed

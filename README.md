@@ -1,4 +1,4 @@
-# OrbitX2V (`orbit-x2v`) · `v0.5.2`
+# OrbitX2V (`orbit-x2v`) · `v0.5.3`
 
 **English** | [简体中文](README_zh.md)
 
@@ -6,7 +6,7 @@
 
 - **Zero-Config Hardware & Backend Adaptation**: `orbit-x2v probe` inspects accelerators, live memory/cgroup headroom, and storage media (`HDD`/`SSD`), while live `comfy_kitchen` backend probing and CUDA OOM backoff checkpoints pick resident, single-copy block-streamed, `comfy_aimdo`-deferred, or multi-GPU plans automatically.
 - **Broad Model & Tight-VRAM Support**: Runs co-designed `MiniMini-H3` (plus `pi-H3` 2/4-step + `DWD` and `Qwen3-VL-8B` NF4/INT8 lightweight text encoding), `Wan2.2 A14B` dual-expert, `HunyuanVideo 1.5`, `LTX-2.5 22B INT8`, `LingBot-30B`, and `MAGI-2-114B` end-to-end across physical `10–20 GB` consumer GPUs, `24–48 GB` workstations, and `128 GB+` unified memory.
-- **Scope & Ecosystem**: Primary execution targets **CUDA**. Non-CUDA accelerator backends (`ROCm` / `NPU` / `MPS` / `XPU`) are currently unavailable (abstraction contracts only on the long-term roadmap); MoE support covers validated model adapters rather than universal zero-code MoE execution. Supports universal zero-repack `LoRA / LoCon / LoHa / LoKr / DoRA` bypasses and [`ComfyUI-OrbitX2V`](https://github.com/OrientLuna/ComfyUI-OrbitX2V). See [`docs/RELEASE_NOTES_v0.5.0.md`](docs/RELEASE_NOTES_v0.5.0.md) and [`CHANGELOG.md`](CHANGELOG.md).
+- **Scope & Ecosystem**: Primary execution targets **CUDA**. Non-CUDA accelerator backends (`ROCm` / `NPU` / `MPS` / `XPU`) are currently unavailable (abstraction contracts only on the long-term roadmap); MoE support covers validated model adapters rather than universal zero-code MoE execution. Supports universal zero-repack `LoRA / LoCon / LoHa / LoKr / DoRA` bypasses and [`ComfyUI-OrbitX2V`](https://github.com/OrientLuna/ComfyUI-OrbitX2V). See [`docs/COMPATIBILITY_MATRIX.md`](docs/COMPATIBILITY_MATRIX.md), [`docs/RELEASE_NOTES_v0.5.0.md`](docs/RELEASE_NOTES_v0.5.0.md), and [`CHANGELOG.md`](CHANGELOG.md).
 
 ---
 
@@ -16,10 +16,10 @@ OrbitX2V classifies model families dynamically from tensor structure and metadat
 
 | Architecture Family | Representative Checkpoints & Compatibility | Supported Tasks & Verification Scope | Entry Point |
 | :--- | :--- | :--- | :--- |
-| **`MiniMax-H3` Family** *(Dense A+V & Image)* | **`MiniMini-H3-FL2VA`**, **`MiniMini-H3-Ref2VA`**, **`MiniMini-H3-Regen2K`**; **`pi-H3`** (`2/4-step + DWD`); `MiniMax-H3` (`FL2VA` / `Ref2VA` INT8), `MiniMax-H3-Image` / `P-H3`, `H3-VAE-MT`, `Qwen3.5-9B TE-PK`, `Qwen3-VL-8B + ClipProj`, `Turbo-Fusion`, community `INT8 ConvRot` / `16G-HiFi` / `Sulphur` W4A8 | E2E T2V / I2V / FL2V / Multi-Image & AV Reference, Image & P-H3 (`--task image`), `1080p`/`2K` Refine, `pi-H3 DWD` pixel decode (`10G`/`20G` real GPUs), tight-VRAM NF4/INT8 Stage-1, zero-repack LoRA/LoCon/LoHa/LoKr/DoRA | `orbit-x2v dense`<br>[`ComfyUI-OrbitX2V`](https://github.com/OrientLuna/ComfyUI-OrbitX2V) (`OrbitX2VLoadDiT` / `OrbitX2VApplyPiH3Adapter`) |
-| **`Wan2.2` Family** *(Dense Dual-Expert)* | `Wan2.2 A14B FP8` high/low-noise experts (`configs/wan22_a14b_*.json` + 16-ch `wan_2.1_vae`) | Full E2E `832×480×33f` (`20 steps`, sequential dual-expert `keep=12/40`, `7.02 GiB` Stage-2 NVML / `14.04 GiB` RSS) verified on physical `10 GB` GPU; `20 GB+` auto-handoff to `comfy_aimdo` | `OrbitX2VLoadDiT`<br>`Wan22DualExpertAdapter` |
+| **`MiniMax-H3` Family** *(Dense A+V & Image)* | **`MiniMini-H3-FL2VA`**, **`MiniMini-H3-Ref2VA`** (Full-Width `v1.1` + Pruned), **`MiniMini-H3-Regen2K`**; **`pi-H3`** (`2/4-step + DWD`); **`FastH3-Omni`** (`8-step` NVFP4/GPTQ/Mixed); **`Sulphur-3`** + **`TriPrism`**; `MiniMax-H3-Image` / `P-H3`, **`Plato's Key` (`Qwen3.5-9B/2B + pk_lora_vision` INT8 Streaming)**, `Qwen3-VL-8B + ClipProj` | E2E T2V / I2V / FL2V / Multi-Image & `--ref-video`, Image & P-H3 (`--task image`), `1080p`/`2K` Refine, `pi-H3 DWD` pixel decode (`10G`/`20G` real GPUs), tight-VRAM Plato's Key / INT8 Stage-1, zero-repack LoRA/LoCon/LoHa/LoKr/DoRA (`s3_raw_lora` `200/200`) | `orbit-x2v dense`<br>[`ComfyUI-OrbitX2V`](https://github.com/OrientLuna/ComfyUI-OrbitX2V) (`OrbitX2VLoadDiT` / `OrbitX2VApplyFastH3Preset`) |
+| **`Wan2.2` Family** *(Dense Dual-Expert)* | `Wan2.2 A14B FP8` high/low-noise experts & **`Wan2.2-VACE-Fun-A14B`** (`configs/wan22_a14b_*.json` + 16-ch `wan_2.1_vae`) | Full E2E `832×480×33f` (`20 steps`, `keep=12/40`, `7.02 GiB` Stage-2 NVML) on physical `10 GB` GPU; `Wan2.2-VACE` co-resident `VaceHintStepCache` (`1.192×`) on `48 GB`; `comfy_aimdo` handoff on unquantized dense | `OrbitX2VLoadDiT`<br>`Wan22DualExpertAdapter` |
 | **`HunyuanVideo 1.5` Family** *(Dense FP8)* | `hunyuanvideo1.5_480p_t2v_cfg_distilled_fp8_scaled` (`7.8 GiB`, `54` blocks) | Full E2E `832×480×33f` (`30 steps`, `CFG 1.0`, `keep=32/54`, `6.33 GiB` Stage-2 / `9.44 GiB` VAE NVML, `159.8s`) verified on physical `10 GB` GPU; runs resident on `20 GB+` | `OrbitX2VLoadDiT`<br>Plugin `hunyuan` |
-| **`LTX-2.5` Family** *(INT8-ConvRot A+V DiT)* | `ltx-2.5-22b-distilled-transformer-comfy-int8-convrot` (`21 GiB`, `48` blocks) + Gemma4-12B INT8 | Full A+V E2E `768×512×49f @ 24 fps` + `48 kHz` stereo audio (`8` distilled steps = `2.30s` / `3.47 it/s`, `20.29 GiB` Stage-2 peak, `keep=48/48`) verified on `48 GB` GPU | `OrbitX2VLoadDiT`<br>Plugin `ltx2` |
+| **`LTX-2.5` Family** *(Mixed-W6W4-SVDQ32 & INT8-ConvRot A+V DiT)* | `ltx-2.5-22b-distilled-mixed-w6w4-svdq32` (`13.71 GiB`) & official `INT8-ConvRot` (`21 GiB`, `48` blocks) + Gemma4-12B INT8 | Physical **`16 GB`** (RTX 5060 Ti) 2-stage E2E (`768×512×97` Base `14.51 GiB` + `x2 Spatial Upscaler` + `1536×1024×97` Refine `13.95 GiB` + Tiled VAE `4.35 GiB`, `17.01 GiB` RSS); `48 GB` resident (`2.30s` / `20.29 GiB`) | `OrbitX2VLoadDiT`<br>Plugin `ltx2` |
 | **`LingBot-Video-MoE` Family** *(Sparse Video MoE)* | `WaveCut/LingBot-Video-MoE-30B-A3B-SDNQ-uint4-static` and compatible MoE checkpoints / merged LoRAs | E2E T2V & continuous 3-shot generation (`832×480`, up to `219f`) on `16 GB` GPU & `128 GB` UMA | `orbit-x2v run`<br>`OrbitX2VLingBotLoader` |
 | **`MAGI-2` Family** *(Audio-Video MoE)* | `MAGI-2-preview` (`NVFP4`) | E2E `540p` synced A+V (`125f` + 44.1 kHz audio) on `1×`/`2× 48 GB` GPUs + CPU slot planner | `orbit-x2v magi2-plan`<br>`OrbitX2VMagi2Planner` |
 
@@ -29,15 +29,14 @@ OrbitX2V classifies model families dynamically from tensor structure and metadat
 
 | Hardware Tier | Supported Models | Typical Behavior & Verified Highlights |
 | :--- | :--- | :--- |
-| **Consumer GPUs (`10–16 GB` VRAM)** | `MiniMini-H3` (+ `pi-H3 DWD`), `Wan2.2 A14B FP8`, `HunyuanVideo 1.5 FP8`, `LingBot-30B` (`12 GB*+`) | **`10 GB`**: `MiniMini-H3 + pi-H3 DWD` T2V short clip (`0.9s` A+V, `8.40 GiB` auto `9/50`), `Wan2.2 A14B` `480p×33f` dual-expert (`7.02 GiB` Stage-2), `HunyuanVideo 1.5` `480p×33f` (`6.33 GiB` Stage-2 / `159.8s`); **`12 GB*`**: `MiniMini-H3 576p×124f` (`11.44 GiB`), `LingBot-30B` (`10.0 GiB`); **`16 GB`**: `MiniMini-H3 576p` `5s`/I2V in `11.5–15.5 GiB` (`1.61×` E2E), `1080p` Stage-2 `12.68 GiB`, `LingBot-30B` 3-shot `219f` |
-| **Workstations (`20–48 GB+` VRAM)** | `MiniMini-H3` (+ `pi-H3 DWD`), Official `MiniMax-H3`, `HunyuanVideo 1.5`, `Wan2.2 A14B`, `LTX-2.5 22B` (`48 GB`), `LingBot-30B`, `MAGI-2-114B` | **`20 GB`**: `MiniMini-H3 576p×124f + pi-H3 DWD` auto Stage-1 `32B` unload (`16.86 GiB`) + Stage-2 (`26/50`, `15.52 GiB`) plus all `10–16 GB` E2E workflows; **`24 GB*`**: Official `MiniMax-H3` (`23.77 GiB`); **`48 GB`**: `MiniMini-H3` **`2.18×`** (`4.36×` `DP=2`), `LTX-2.5 22B` A+V E2E (`20.29 GiB`, `3.47 it/s`), `UlyssesSP SP=2` **`1.671×`**, `MAGI-2` **`2.41×`** (`PP=2`) |
+| **Consumer GPUs (`10–16 GB` VRAM)** | `MiniMini-H3` (+ `pi-H3 DWD`), `FastH3-Omni`, `Sulphur-3`, **`LTX-2.5 22B` (`16 GB`)**, `Wan2.2 A14B FP8`, `HunyuanVideo 1.5 FP8`, `LingBot-30B` (`12 GB*+`) | **`10 GB`**: `MiniMini-H3 + pi-H3 DWD` (`8.40 GiB`), `Wan2.2 A14B` (`7.02 GiB`), `HunyuanVideo 1.5` (`6.33 GiB`); **`12 GB*`**: `MiniMini-H3 576p×124f` (`11.44 GiB`), `LingBot-30B` (`10.0 GiB`); **`16 GB`**: `LTX-2.5` `768×512×97` Base (`14.51 GiB`) -> x2 `1024p` Refine (`13.95 GiB`), `FastH3-Omni` (`13.92–14.00 GiB`), `MiniMini-H3 576p` (`11.5–15.5 GiB`, `1.61×` E2E), `1080p` Stage-2 (`12.68 GiB`) |
+| **Workstations (`20–48 GB+` VRAM)** | `MiniMini-H3`, Official `MiniMax-H3`, **`TriPrism` (`24 GB`)**, `HunyuanVideo 1.5`, `Wan2.2 A14B/VACE`, `LTX-2.5 22B`, `LingBot-30B`, `MAGI-2-114B` | **`20 GB`**: `MiniMini-H3 576p×124f + pi-H3 DWD` (`15.52 GiB`) plus all `10–16 GB` E2E workflows; **`24 GB`**: Official `MiniMax-H3` (`23.77 GiB`) & `TriPrism` (`20.52 GiB`) with Stage-2 dynamic anti-overlap eviction; **`48 GB`**: `MiniMini-H3` **`2.18×`** (`4.36×` `DP=2`), `Wan2.2-VACE` **`1.192×`**, `UlyssesSP SP=2` **`1.671×`**, `MAGI-2` **`2.41×`** (`PP=2`) |
 | **Unified-Memory Systems (`128 GB+` UMA)** | `MiniMax-H3` / `MiniMini-H3` (incl. untiled native `2K`), `LingBot-30B` | Automatic zero-reload `uma_resident` (`49×` warm Stage-1, `1.84×` at `576p`, `1.10×` untiled `1080p`/`2K`); `LingBot-30B` holds `6,144/6,144` experts zero-swap (`6.42 GiB` RSS with 3-stage CLI) |
 | **Heterogeneous Multi-GPU & Multi-Node** | `MiniMini-H3` / Official `MiniMax-H3` / Cross-node Stage RPC | Automatically selects cross-GPU Stage-Split or Weighted PP; supports proxy-bypass LAN HTTP RPC (`1.29 ms` loopback) |
 
 \* Tiers marked with `*` were measured under simulated VRAM caps. See [`docs/HARDWARE_MATRIX.md`](docs/HARDWARE_MATRIX.md) ([简体中文](docs/HARDWARE_MATRIX_zh.md)) for the full matrix.
 
 ### Planned Support (Roadmap)
-- **`LTX-2.5 22B` on `20 GB` GPUs**: Full A+V E2E is verified on `48 GB`; `20 GB` full E2E workflow verification is queued for upcoming tests.
 - **Non-CUDA Accelerators (`ROCm` / `NPU` / `MPS` / `XPU`)**: Long-term abstraction contracts only (`DeviceRuntime` / `HostMemoryManager` / `KernelDispatcher`); runtime execution currently requires CUDA.
 
 ---
@@ -94,6 +93,7 @@ See [`docs/DEMO_ARCHIVE.md`](docs/DEMO_ARCHIVE.md) for the complete asset catalo
 
 ## Technical Documentation & License
 
+- [`docs/COMPATIBILITY_MATRIX.md`](docs/COMPATIBILITY_MATRIX.md) ([简体中文](docs/COMPATIBILITY_MATRIX_zh.md)) — E2E verified checkpoint, Stage-1 encoder & feature matrix
 - [`docs/HARDWARE_MATRIX.md`](docs/HARDWARE_MATRIX.md) — Hardware support & measured benchmark matrix
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Package layout, plugin contracts, and execution paradigms
 - [`docs/RELEASE_NOTES_v0.5.0.md`](docs/RELEASE_NOTES_v0.5.0.md) · [`docs/RELEASE_NOTES_v0.4.3.md`](docs/RELEASE_NOTES_v0.4.3.md) · [`CHANGELOG.md`](CHANGELOG.md) — Release notes & changelog

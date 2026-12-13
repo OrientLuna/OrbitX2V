@@ -1,4 +1,4 @@
-# OrbitX2V (`orbit-x2v`) · `v0.5.2`
+# OrbitX2V (`orbit-x2v`) · `v0.5.3`
 
 [English](README.md) | **简体中文**
 
@@ -6,7 +6,7 @@
 
 - **开箱即用的硬件与后端自适应**：`orbit-x2v probe` 自动探测加速卡、实时可用显存/`cgroup` 余量与存储介质（`HDD`/`SSD`），结合实时 `comfy_kitchen` 后端查询与 CUDA OOM 安全检查点，自动匹配全常驻、单拷贝 2 槽流式、`comfy_aimdo` 协同或异构多卡策略。
 - **多架构模型与低显存覆盖**：原生支持联合定制 `MiniMini-H3`（含 `pi-H3` 2/4 步 + `DWD` 像素直出与 `Qwen3-VL-8B` NF4/INT8 轻量文本编码）、`Wan2.2 A14B` 双专家、`HunyuanVideo 1.5`、`LTX-2.5 22B INT8`、`LingBot-30B` 与 `MAGI-2-114B`，完整端到端出图覆盖物理 `10–20 GB` 消费级独显、`24–48 GB` 工作站与 `128 GB+` 统一内存。
-- **支持边界与生态**：当前主运行时面向 **CUDA**；非 CUDA 加速后端（`ROCm` / `NPU` / `MPS` / `XPU`）**暂不可用**（仅保留抽象接口作远期路线图）；MoE 支持覆盖已验证家系适配器而非全家族零代码通用执行。支持零重打包通用 `LoRA / LoCon / LoHa / LoKr / DoRA` 旁路与 [`ComfyUI-OrbitX2V`](https://github.com/OrientLuna/ComfyUI-OrbitX2V)。详细更新见 [`docs/RELEASE_NOTES_v0.5.0_zh.md`](docs/RELEASE_NOTES_v0.5.0_zh.md) 与 [`CHANGELOG.md`](CHANGELOG.md)。
+- **支持边界与生态**：当前主运行时面向 **CUDA**；非 CUDA 加速后端（`ROCm` / `NPU` / `MPS` / `XPU`）**暂不可用**（仅保留抽象接口作远期路线图）；MoE 支持覆盖已验证家系适配器而非全家族零代码通用执行。支持零重打包通用 `LoRA / LoCon / LoHa / LoKr / DoRA` 旁路与 [`ComfyUI-OrbitX2V`](https://github.com/OrientLuna/ComfyUI-OrbitX2V)。详细兼容列表与更新见 [`docs/COMPATIBILITY_MATRIX_zh.md`](docs/COMPATIBILITY_MATRIX_zh.md)、[`docs/RELEASE_NOTES_v0.5.0_zh.md`](docs/RELEASE_NOTES_v0.5.0_zh.md) 与 [`CHANGELOG.md`](CHANGELOG.md)。
 
 ---
 
@@ -16,10 +16,10 @@ OrbitX2V 按张量结构签名与元数据自动识别模型家族（兼容任�
 
 | 架构家族 | 代表权重与兼容范围 | 支持任务与已验证边界 | 使用入口 |
 | :--- | :--- | :--- | :--- |
-| **`MiniMax-H3` 系列** *(稠密音视频与图像)* | **`MiniMini-H3-FL2VA`** / **`Ref2VA`** / **`Regen2K`**；**`pi-H3`**（`2/4-step + DWD`）；`MiniMax-H3`（`FL2VA` / `Ref2VA` INT8）、`MiniMax-H3-Image` / `P-H3`、`H3-VAE-MT`、`Qwen3.5-9B TE-PK`、`Qwen3-VL-8B + ClipProj`、`Turbo-Fusion`；社区 `INT8 ConvRot` / `16G-HiFi` / `Sulphur` W4A8 | 端到端 T2V / I2V / 首尾帧 / 多图音视频参考、图像与 P-H3（`--task image`）、`1080p`/`2K` 精修、`pi-H3 DWD` 跳过 Video VAE（`10G`/`20G` 真机全流程）、NF4/INT8 紧显存编码、零重打包全家族 LoRA 旁路 | `orbit-x2v dense`<br>[`ComfyUI-OrbitX2V`](https://github.com/OrientLuna/ComfyUI-OrbitX2V) (`OrbitX2VLoadDiT` / `OrbitX2VApplyPiH3Adapter`) |
-| **`Wan2.2` 系列** *(高/低噪声双专家)* | `Wan2.2 A14B FP8` 双专家权重（`configs/wan22_a14b_*.json` + 16 通道 `wan_2.1_vae`） | 物理 `10 GB` 独显完整端到端通过 `832×480×33f`（20 步双专家接力 `keep=12/40`，Stage-2 `7.02 GiB` / RSS `14.04 GiB`）；`20G+` 自动协同 `comfy_aimdo` | `OrbitX2VLoadDiT`<br>`Wan22DualExpertAdapter` |
+| **`MiniMax-H3` 系列** *(稠密音视频与图像)* | **`MiniMini-H3-FL2VA`** / **`Ref2VA`**（全宽 `v1.1` + 剪枝）/ **`Regen2K`**；**`pi-H3`**（`2/4-step + DWD`）；**`FastH3-Omni`**（8 步）；**`Sulphur-3`** + **`TriPrism`**；`MiniMax-H3-Image` / `P-H3`、**`Plato's Key`（`Qwen3.5-9B/2B + pk_lora_vision` INT8 流式）**、`Qwen3-VL-8B + ClipProj` | 端到端 T2V / I2V / 首尾帧 / 多图与 `--ref-video`、图像与 P-H3（`--task image`）、`1080p`/`2K` 精修、`pi-H3 DWD` 跳过 Video VAE（`10G`/`20G` 真机）、`Plato's Key` / INT8 紧显存编码、零重打包全家族 LoRA（`s3_raw_lora` `200/200`） | `orbit-x2v dense`<br>[`ComfyUI-OrbitX2V`](https://github.com/OrientLuna/ComfyUI-OrbitX2V) (`OrbitX2VLoadDiT` / `OrbitX2VApplyFastH3Preset`) |
+| **`Wan2.2` 系列** *(高/低噪声双专家)* | `Wan2.2 A14B FP8` 双专家权重 & **`Wan2.2-VACE-Fun-A14B`**（`configs/wan22_a14b_*.json` + 16 通道 `wan_2.1_vae`） | 物理 `10 GB` 独显端到端通过 `832×480×33f`（Stage-2 `7.02 GiB`）；`Wan2.2-VACE` 双专家常驻启用 `VaceHintStepCache`（`1.192×`）；非量化标准 Dense 自动协同 `comfy_aimdo` | `OrbitX2VLoadDiT`<br>`Wan22DualExpertAdapter` |
 | **`HunyuanVideo 1.5` 系列** *(稠密 FP8)* | `hunyuanvideo1.5_480p_t2v_cfg_distilled_fp8_scaled`（`7.8 GiB`，`54` 块） | 物理 `10 GB` 独显完整端到端通过 `832×480×33f`（30 步、`CFG 1.0`、`keep=32/54`，Stage-2 `6.33 GiB` / Stage-3 VAE `9.44 GiB`、总 `159.8s`）；`20 GB+` 常驻运行 | `OrbitX2VLoadDiT`<br>`hunyuan` 插件 |
-| **`LTX-2.5` 系列** *(INT8-ConvRot 音画 DiT)* | `ltx-2.5-22b-distilled-transformer-comfy-int8-convrot`（`21 GiB`，`48` 块）+ Gemma4-12B INT8 | `48 GB` 独显端到端通过 `768×512×49f @ 24 fps` + `48 kHz` 立体声音画同步生成（8 步蒸馏去噪仅 `2.30s` / `3.47 it/s`，Stage-2 峰 `20.29 GiB`，`keep=48/48`） | `OrbitX2VLoadDiT`<br>`ltx2` 插件 |
+| **`LTX-2.5` 系列** *(Mixed-W6W4-SVDQ32 与 INT8-ConvRot 音画 DiT)* | `ltx-2.5-22b-distilled-mixed-w6w4-svdq32`（`13.71 GiB`）与官方 `INT8-ConvRot`（`21 GiB`，`48` 块）+ Gemma4-12B INT8 | 物理 **`16 GB`**（RTX 5060 Ti）完整两阶段 E2E（`768×512×97` Base `14.51 GiB` + `x2` 超分 + `1536×1024×97` Refine `13.95 GiB` + 分块 VAE `4.35 GiB`，RSS 峰 `17.01 GiB`）；`48 GB` 常驻 `2.30s` | `OrbitX2VLoadDiT`<br>`ltx2` 插件 |
 | **`LingBot-Video-MoE` 系列** *(稀疏视频 MoE)* | `WaveCut/LingBot-Video-MoE-30B-A3B-SDNQ-uint4-static` 及兼容微调 / 合并 LoRA | `16 GB` 独显与 `128 GB` UMA 端到端文生视频与 3 镜头连续生成（`832×480`，最长 `219f`） | `orbit-x2v run`<br>`OrbitX2VLingBotLoader` |
 | **`MAGI-2` 系列** *(音视频 MoE)* | `MAGI-2-preview`（`NVFP4`） | `1×`/`2× 48 GB` 端到端 `540p` 音画同步（`125f` + 44.1 kHz 音频）与纯 CPU 槽位规划 | `orbit-x2v magi2-plan`<br>`OrbitX2VMagi2Planner` |
 
@@ -29,15 +29,14 @@ OrbitX2V 按张量结构签名与元数据自动识别模型家族（兼容任�
 
 | 硬件档位 | 适用模型 | 典型表现与实测亮点 |
 | :--- | :--- | :--- |
-| **消费级独显（`10–16 GB` 显存）** | `MiniMini-H3`（+ `pi-H3 DWD`）、`Wan2.2 A14B FP8`、`HunyuanVideo 1.5 FP8`、`LingBot-30B`（`12 GB*+`） | **`10 GB`**：`MiniMini-H3 + pi-H3 DWD` 文生短片（`0.9s` 音画，`8.40 GiB` 自动 `9/50`）、`Wan2.2 A14B` `480p×33f` 双专家（Stage-2 `7.02 GiB`）、`HunyuanVideo 1.5` `480p×33f`（Stage-2 `6.33 GiB` / 总 `159.8s`）；**`12 GB*`**：`MiniMini-H3 576p×124f`（`11.44 GiB`）、`LingBot-30B`（`10.0 GiB`）；**`16 GB`**：`MiniMini-H3 576p` 5 秒 / 图生峰 `11.5–15.5 GiB`（`1.61×`）、`1080p` Stage-2 `12.68 GiB`、`LingBot-30B` 3 镜头 `219f` |
-| **工作站与大显存独显（`20–48 GB+` 显存）** | `MiniMini-H3`（+ `pi-H3 DWD`）、官方 `MiniMax-H3`、`HunyuanVideo 1.5`、`Wan2.2 A14B`、`LTX-2.5 22B`（`48G`）、`LingBot-30B`、`MAGI-2-114B` | **`20 GB`**：`MiniMini-H3 576p×124f + pi-H3 DWD` Stage-1 自动释放 `32B` CLIP（`16.86 GiB`）+ Stage-2 自动重平衡（`26/50`，`15.52 GiB`），并兼容上述全部 `10–16 GB` 端到端工作流；**`24 GB*`**：官方 `MiniMax-H3`（`23.77 GiB`）；**`48 GB`**：`MiniMini-H3` **`2.18×`**（双卡 **`4.36×`**）、`LTX-2.5 22B` 音画端到端（`20.29 GiB`，`3.47 it/s`）、`UlyssesSP SP=2` **`1.671×`**、`MAGI-2` 双卡 **`2.41×`** |
+| **消费级独显（`10–16 GB` 显存）** | `MiniMini-H3`（+ `pi-H3 DWD`）、`FastH3-Omni`、`Sulphur-3`、**`LTX-2.5 22B`（`16 GB`）**、`Wan2.2 A14B FP8`、`HunyuanVideo 1.5 FP8`、`LingBot-30B`（`12 GB*+`） | **`10 GB`**：`MiniMini-H3 + pi-H3 DWD`（`8.40 GiB`）、`Wan2.2 A14B`（`7.02 GiB`）、`HunyuanVideo 1.5`（`6.33 GiB`）；**`12 GB*`**：`MiniMini-H3 576p×124f`（`11.44 GiB`）、`LingBot-30B`（`10.0 GiB`）；**`16 GB`**：`LTX-2.5` `768×512×97` Base（`14.51 GiB`）-> x2 `1024p` Refine（`13.95 GiB`）、`FastH3-Omni`（`13.92–14.00 GiB`）、`MiniMini-H3 576p`（`11.5–15.5 GiB`，`1.61×`）、`1080p` Stage-2（`12.68 GiB`） |
+| **工作站与大显存独显（`20–48 GB+` 显存）** | `MiniMini-H3`、官方 `MiniMax-H3`、**`TriPrism`（`24 GB`）**、`HunyuanVideo 1.5`、`Wan2.2 A14B/VACE`、`LTX-2.5 22B`、`LingBot-30B`、`MAGI-2-114B` | **`20 GB`**：`MiniMini-H3 576p×124f + pi-H3 DWD`（`15.52 GiB`）及全部 `10–16 GB` 端到端工作流；**`24 GB`**：官方 `MiniMax-H3`（`23.77 GiB`）与 `TriPrism`（`20.52 GiB`），并由 Stage-2 动态准入防 32B TE 重叠；**`48 GB`**：`MiniMini-H3` **`2.18×`**（双卡 **`4.36×`**）、`Wan2.2-VACE` **`1.192×`**、`UlyssesSP SP=2` **`1.671×`**、`MAGI-2` 双卡 **`2.41×`** |
 | **大容量统一内存（`128 GB+` UMA）** | `MiniMax-H3` / `MiniMini-H3`（含无分块原生 `2K`）、`LingBot-30B` | 自动 `uma_resident` 零重载（热态 Stage-1 **`49×`**、`576p` **`1.84×`**、无分块 `1080p`/`2K` **`1.10×`**）；`LingBot-30B` `6,144` 全专家零 Swap 常驻（三阶段 CLI 宿主峰值 `6.42 GiB`） |
 | **异构多卡 / 跨机协同** | `MiniMini-H3` / 官方 `MiniMax-H3` / 跨机 RPC | 自动选择跨卡 Stage-Split 或 Weighted PP；支持绕过代理的局域网 HTTP RPC（`1.29 ms` 回环开销） |
 
 \* 标记档位在模拟显存上限条件下测得；完整矩阵见 [`docs/HARDWARE_MATRIX_zh.md`](docs/HARDWARE_MATRIX_zh.md)（[English](docs/HARDWARE_MATRIX.md)）。
 
 ### 支持计划（Roadmap）
-- **`20 GB` 档运行 `LTX-2.5 22B`**：已在 `48 GB` 完成完整音画端到端出图验收；`20 GB` 完整音画端到端出图排期后续补测。
 - **非 CUDA 加速后端（`ROCm` / `NPU` / `MPS` / `XPU`）**：目前暂不可用，仅保留 `DeviceRuntime` / `HostMemoryManager` / `KernelDispatcher` 抽象接口作远期规划。
 
 ---
@@ -94,6 +93,7 @@ ComfyUI 画布节点、配套公开权重自动发现（`Lakonik/pi-H3` 与 `Qwe
 
 ## 技术文档与开源协议
 
+- [`docs/COMPATIBILITY_MATRIX_zh.md`](docs/COMPATIBILITY_MATRIX_zh.md)（[EN](docs/COMPATIBILITY_MATRIX.md)）— 真实显卡 E2E 已闭环模型、编码器与算子兼容矩阵
 - [`docs/HARDWARE_MATRIX_zh.md`](docs/HARDWARE_MATRIX_zh.md)（[EN](docs/HARDWARE_MATRIX.md)）— 硬件支持列表与实测性能矩阵
 - [`docs/ARCHITECTURE_zh.md`](docs/ARCHITECTURE_zh.md)（[EN](docs/ARCHITECTURE.md)）— 引擎架构、插件机制与执行范式设计
 - [`docs/RELEASE_NOTES_v0.5.0_zh.md`](docs/RELEASE_NOTES_v0.5.0_zh.md)（[EN](docs/RELEASE_NOTES_v0.5.0.md)）· [`docs/RELEASE_NOTES_v0.4.3_zh.md`](docs/RELEASE_NOTES_v0.4.3_zh.md) · [`CHANGELOG.md`](CHANGELOG.md) — 发布说明与更新日志

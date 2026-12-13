@@ -465,7 +465,10 @@ class MiniMaxH3FamilyPlugin(ModelFamilyPlugin):
 
     def detect_subvariant(self, sig: CheckpointSignature) -> str:
         qset = set(sig.quant_formats)
+        meta_low = json.dumps(sig.metadata or {}, sort_keys=True).lower()
         has_gate_compress = any("to_gate_compress" in k for k in sig.keys)
+        has_vsa_gates = any(("vsa_gate" in k.lower()) or ("vsagate" in k.lower()) or (".vsa." in k.lower()) for k in sig.keys)
+        is_fasth3 = has_vsa_gates or ("fasth3" in meta_low) or ("fast_h3" in meta_low) or ("fastvideo" in meta_low)
         if "w3a8_int8" in qset:
             base = "w3a8_int8_pruned" if sig.has_heterogeneous_blocks else "w3a8_int8"
         elif sig.has_svdquant_bypass and sig.has_heterogeneous_blocks:
@@ -488,7 +491,13 @@ class MiniMaxH3FamilyPlugin(ModelFamilyPlugin):
             base = "fp8"
         else:
             base = "dense_bf16"
-        return f"{base}_ctrl" if has_gate_compress else base
+        tag = f"{base}_ctrl" if has_gate_compress else base
+        if is_fasth3:
+            is_4step = ("4step" in meta_low or "4-step" in meta_low or "preview" in meta_low) and "omni" not in meta_low
+            tag = f"{'fasth3_4step' if is_4step else 'fasth3_omni_8step'}_{tag}"
+        if 16 <= int(sig.num_blocks) < 50:
+            tag = f"{tag}_{int(sig.num_blocks)}b"
+        return tag
 
     def build_workload_spec(
         self,

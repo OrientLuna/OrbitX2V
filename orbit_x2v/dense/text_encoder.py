@@ -77,11 +77,53 @@ class LoadedProjection:
     tap_layer: int
     tensors: dict[str, torch.Tensor]
     metadata: dict[str, str]
-    vision_kind: Literal["none", "clip_proj_ridge", "clip_proj_mlp"] = "none"
+    vision_kind: Literal["none", "clip_proj_ridge", "clip_proj_mlp", "platos_key_ridge"] = "none"
+    tap_layers: tuple[int, ...] = ()
 
     @property
     def has_vision_head(self) -> bool:
         return self.vision_kind != "none"
+
+    @property
+    def has_donor_lora(self) -> bool:
+        return any(k.startswith(("te_lora.", "vis_lora.")) for k in self.tensors)
+
+
+def _parse_int_meta(raw: str | None) -> int | None:
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    try:
+        return int(s)
+    except ValueError:
+        return None
+
+
+def _parse_int_tuple_meta(raw: str | None) -> tuple[int, ...]:
+    if raw is None:
+        return ()
+    s = str(raw).strip()
+    if not s:
+        return ()
+    if s.startswith("[") and s.endswith("]"):
+        import json
+
+        try:
+            vals = json.loads(s)
+            if isinstance(vals, list):
+                return tuple(int(v) for v in vals)
+        except Exception:
+            return ()
+    parts = [p.strip() for p in s.split(",") if p.strip()]
+    out: list[int] = []
+    for part in parts:
+        parsed = _parse_int_meta(part)
+        if parsed is None:
+            return ()
+        out.append(parsed)
+    return tuple(out)
 
 
 @dataclass(frozen=True)
@@ -142,7 +184,7 @@ def load_projection_artifact(path: str | Path) -> LoadedProjection:
     if "std_in" in tensors and torch.any(tensors["std_in"].abs() < 1e-12):
         raise ValueError(f"Projection 'std_in' contains near-zero values in {in_path}")
 
-    vision_kind: Literal["none", "clip_proj_ridge", "clip_proj_mlp"] = "none"
+    vision_kind: Literal["none", "clip_proj_ridge", "clip_proj_mlp", "platos_key_ridge"] = "none"
     if {"vision_mlp.0.weight", "vision_mlp.2.weight"}.issubset(keys):
         vision_kind = "clip_proj_mlp"
         vd_in = int(tensors["vision_mlp.0.weight"].shape[1])
@@ -151,6 +193,10 @@ def load_projection_artifact(path: str | Path) -> LoadedProjection:
         vision_kind = "clip_proj_ridge"
         vd_in = int(tensors["vision_W"].shape[0])
         vd_out = int(tensors["vision_W"].shape[1])
+    elif {"vision_R", "vision_donor_mean", "vision_target_mean"}.issubset(keys):
+        vision_kind = "platos_key_ridge"
+        vd_in = int(tensors["vision_R"].shape[0])
+        vd_out = int(tensors["vision_R"].shape[1])
     else:
         vd_in, vd_out = d_in, d_out
 
@@ -162,7 +208,14 @@ def load_projection_artifact(path: str | Path) -> LoadedProjection:
         if "vision_std_in" in tensors and torch.any(tensors["vision_std_in"].abs() < 1e-12):
             raise ValueError(f"Projection 'vision_std_in' contains near-zero values in {in_path}")
 
-    tap = int(meta["tap"]) if meta.get("tap", "").isdigit() else 24
+    tap_layers = _parse_int_tuple_meta(meta.get("donor_layers") or meta.get("tap_layers"))
+    tap: int | None = None
+    for key in ("tap", "tap_layer", "donor_layer"):
+        tap = _parse_int_meta(meta.get(key))
+        if tap is not None:
+            break
+    if tap is None:
+        tap = tap_layers[-1] if tap_layers else 24
     return LoadedProjection(
         kind=kind,
         path=in_path,
@@ -172,6 +225,7 @@ def load_projection_artifact(path: str | Path) -> LoadedProjection:
         tensors=tensors,
         metadata=meta,
         vision_kind=vision_kind,
+        tap_layers=tap_layers,
     )
 
 
@@ -227,7 +281,11 @@ def project_donor_hidden_states(
 
     dev = donor_hidden.device
     x = donor_hidden.float()
-    ts = {k: v.to(device=dev, dtype=torch.float32) for k, v in proj.tensors.items()}
+    ts = {
+        k: v.to(device=dev, dtype=torch.float32)
+        for k, v in proj.tensors.items()
+        if not k.startswith(("te_lora.", "vis_lora."))
+    }
 
     if proj.kind == "platos_key":
         mapped = ((x - ts["donor_mean"]) @ ts["R"]) * ts["scale"].reshape(1) + ts["target_mean"]
@@ -262,17 +320,23 @@ def project_donor_hidden_states(
             vis_mask = vis_mask.unsqueeze(-1)
 
     if proj.has_vision_head and vis_mask is not None and bool(vis_mask.any().item()):
-        vis_mapped = _apply_clip_proj_head(
-            x,
-            prefix="vision_",
-            head_kind=proj.vision_kind,  # type: ignore[arg-type]
-            ts=ts,
-            mlp_act=mlp_act,
-            strength=strength,
-        )
+        if proj.vision_kind == "platos_key_ridge":
+            v_scale = ts["vision_scale"].reshape(1) if "vision_scale" in ts else ts["scale"].reshape(1)
+            vis_mapped = ((x - ts["vision_donor_mean"]) @ ts["vision_R"]) * v_scale + ts["vision_target_mean"]
+            if float(strength) != 1.0:
+                vis_mapped = ts["vision_target_mean"] + float(strength) * (vis_mapped - ts["vision_target_mean"])
+        else:
+            vis_mapped = _apply_clip_proj_head(
+                x,
+                prefix="vision_",
+                head_kind=proj.vision_kind,  # type: ignore[arg-type]
+                ts=ts,
+                mlp_act=mlp_act,
+                strength=strength,
+            )
         mapped = torch.where(vis_mask, vis_mapped, mapped)
 
-    if proj.kind != "platos_key" and replace_sink_token0 and "sink_out" in ts and mapped.shape[-2] > 0 and not first_is_vision:
+    if replace_sink_token0 and "sink_out" in ts and mapped.shape[-2] > 0 and not first_is_vision:
         sink = ts["sink_out"]
         if mapped.ndim == 2:
             mapped[0] = sink
@@ -435,7 +499,12 @@ def format_untemplated_h3_prompt(prompt: str, *, num_images: int = 0) -> str:
     return f"{prefix}{prompt}"
 
 
-def compute_h3_token_tags(input_ids: torch.Tensor) -> torch.Tensor:
+def compute_h3_token_tags(
+    input_ids: torch.Tensor,
+    *,
+    vision_start_id: int = VISION_START_TOKEN_ID,
+    vision_end_id: int = VISION_END_TOKEN_ID,
+) -> torch.Tensor:
     """Produce MiniMax-H3 `minimax_token_tags` (0 inside vision spans including markers, 1 elsewhere)."""
     ids = input_ids.detach().cpu()
     if ids.ndim == 2:
@@ -445,15 +514,111 @@ def compute_h3_token_tags(input_ids: torch.Tensor) -> torch.Tensor:
     tags = torch.ones_like(ids_1d, dtype=torch.long)
     in_vision = False
     for idx, tok in enumerate(ids_1d.tolist()):
-        if tok == VISION_START_TOKEN_ID:
+        if tok == int(vision_start_id):
             in_vision = True
             tags[idx] = 0
-        elif tok == VISION_END_TOKEN_ID:
+        elif tok == int(vision_end_id):
             tags[idx] = 0
             in_vision = False
         elif in_vision:
             tags[idx] = 0
     return tags
+
+
+def _resolve_donor_submodule(roots: Sequence[Any], rel_path: str) -> torch.nn.Module | None:
+    parts = rel_path.split(".")
+    for root in roots:
+        if root is None:
+            continue
+        cur: Any = root
+        ok = True
+        for p in parts:
+            if cur is None:
+                ok = False
+                break
+            if p.isdigit() and hasattr(cur, "__getitem__"):
+                try:
+                    cur = cur[int(p)]
+                    continue
+                except Exception:
+                    pass
+            if hasattr(cur, p):
+                cur = getattr(cur, p)
+            else:
+                ok = False
+                break
+        if ok and isinstance(cur, torch.nn.Module):
+            return cur
+    return None
+
+
+def apply_platos_key_donor_lora(model: torch.nn.Module, proj: LoadedProjection) -> dict[str, int]:
+    """Merge ``te_lora.*`` and ``vis_lora.*`` weights bundled in a Plato's Key artifact into a donor model."""
+    grouped: dict[tuple[str, str], dict[str, Any]] = {}
+    for key, tensor in proj.tensors.items():
+        if key.startswith("te_lora."):
+            kind, rest = "te", key[len("te_lora.") :]
+        elif key.startswith("vis_lora."):
+            kind, rest = "vis", key[len("vis_lora.") :]
+        else:
+            continue
+        for suf, role in (
+            (".lora_A.weight", "A"),
+            (".lora_B.weight", "B"),
+            (".lora_A", "A"),
+            (".lora_B", "B"),
+            (".alpha", "alpha"),
+        ):
+            if rest.endswith(suf):
+                grouped.setdefault((kind, rest[: -len(suf)]), {})[role] = tensor
+                break
+
+    if not grouped:
+        return {"te_merged": 0, "vis_merged": 0, "unmatched": 0}
+
+    inner = getattr(model, "model", model)
+    lm = getattr(inner, "language_model", inner)
+    te_roots = (lm, inner, model)
+    vis_roots = (inner, model)
+
+    te_alpha = float(proj.metadata.get("lora_alpha", 0) or 0)
+    vis_alpha = float(proj.metadata.get("vis_lora_alpha", 0) or 0)
+    te_merged = 0
+    vis_merged = 0
+    unmatched = 0
+
+    with torch.no_grad():
+        for (kind, sub_path), pair in grouped.items():
+            a = pair.get("A")
+            b = pair.get("B")
+            if a is None or b is None:
+                unmatched += 1
+                continue
+            mod = _resolve_donor_submodule(te_roots if kind == "te" else vis_roots, sub_path)
+            w = getattr(mod, "weight", None) if mod is not None else None
+            if not torch.is_tensor(w) or w.ndim != 2:
+                unmatched += 1
+                continue
+            rank = max(int(a.shape[0]), 1)
+            if "alpha" in pair:
+                scale = float(pair["alpha"].item()) / float(rank)
+            elif kind == "te" and te_alpha > 0:
+                scale = te_alpha / float(rank)
+            elif kind == "vis" and vis_alpha > 0:
+                scale = vis_alpha / float(rank)
+            else:
+                scale = 1.0
+            if int(b.shape[0]) != int(w.shape[0]) or int(a.shape[1]) != int(w.shape[1]):
+                unmatched += 1
+                continue
+            delta = (b.to(device=w.device, dtype=torch.float32) @ a.to(device=w.device, dtype=torch.float32)) * scale
+            w.data.add_(delta.to(device=w.device, dtype=w.dtype))
+            if kind == "te":
+                te_merged += 1
+            else:
+                vis_merged += 1
+
+    return {"te_merged": te_merged, "vis_merged": vis_merged, "unmatched": unmatched}
 
 
 def _compute_stream_keep_layers(vram_budget_gib: float, num_layers: int) -> int:
@@ -489,6 +654,9 @@ class LightweightDonorSession:
         self._proj: LoadedProjection | None = (
             load_projection_artifact(config.projection_path) if config.projection_path else None
         )
+        self.tap_layers: tuple[int, ...] = (
+            () if tap_layer is not None or config.tap_layer is not None else (self._proj.tap_layers if self._proj else ())
+        )
         self.tap_layer = int(
             tap_layer if tap_layer is not None else (config.tap_layer if config.tap_layer is not None else (self._proj.tap_layer if self._proj else 24))
         )
@@ -500,6 +668,7 @@ class LightweightDonorSession:
         self.resolved_quant_mode: str = "bf16"
         self._streamer: TightVramEncoderStreamer | None = None
         self._load_time_s = 0.0
+        self.donor_lora_stats: dict[str, int] | None = None
 
     def __enter__(self) -> "LightweightDonorSession":
         self.open()
@@ -511,7 +680,7 @@ class LightweightDonorSession:
     def open(self) -> None:
         if self.model is not None:
             return
-        from transformers import AutoConfig, Qwen3VLForConditionalGeneration
+        from transformers import AutoConfig, AutoModelForImageTextToText, Qwen3VLForConditionalGeneration
 
         if not self.config.donor_model_path:
             raise ValueError("lightweight_plato mode requires donor_model_path (e.g. Qwen3-VL-8B-Instruct).")
@@ -521,8 +690,11 @@ class LightweightDonorSession:
 
         t0 = time.perf_counter()
         cfg = AutoConfig.from_pretrained(str(donor_dir), local_files_only=True)
-        if hasattr(cfg, "text_config") and hasattr(cfg.text_config, "num_hidden_layers"):
-            cfg.text_config.num_hidden_layers = max(self.tap_layer, 1)
+        has_donor_lora = bool(self._proj and self._proj.has_donor_lora)
+        if not has_donor_lora and hasattr(cfg, "text_config") and hasattr(cfg.text_config, "num_hidden_layers"):
+            req_taps = self.tap_layers if self.tap_layers else (self.tap_layer,)
+            if all(t >= 0 for t in req_taps):
+                cfg.text_config.num_hidden_layers = max(max(req_taps), 1)
 
         override_status = (
             QuantBackendStatus(bnb_available=False, accelerate_available=False, reason="nf4 disabled by caller")
@@ -536,7 +708,14 @@ class LightweightDonorSession:
             device_type=self.dev.type,
             status=override_status,
         )
+        if has_donor_lora and eff_quant == "nf4":
+            eff_quant = "int8"
 
+        model_cls = (
+            Qwen3VLForConditionalGeneration
+            if getattr(cfg, "model_type", "") == "qwen3_vl"
+            else AutoModelForImageTextToText
+        )
         model = None
         if eff_quant == "nf4":
             try:
@@ -545,7 +724,7 @@ class LightweightDonorSession:
                     vram_budget_gib=float(self.config.vram_budget_gib),
                     ram_budget_gib=self.config.ram_budget_gib,
                 )
-                model = Qwen3VLForConditionalGeneration.from_pretrained(
+                model = model_cls.from_pretrained(
                     str(donor_dir),
                     config=cfg,
                     local_files_only=True,
@@ -561,7 +740,7 @@ class LightweightDonorSession:
                 eff_quant = "int8"
 
         if model is None:
-            model = Qwen3VLForConditionalGeneration.from_pretrained(
+            model = model_cls.from_pretrained(
                 str(donor_dir),
                 config=cfg,
                 local_files_only=True,
@@ -569,6 +748,16 @@ class LightweightDonorSession:
             )
             if hasattr(model, "lm_head"):
                 model.lm_head = None
+            if has_donor_lora and self._proj is not None:
+                lora_stats = apply_platos_key_donor_lora(model, self._proj)
+                self.donor_lora_stats = lora_stats
+                logger.info(
+                    "Merged Plato's Key donor LoRAs (te=%d, vis=%d, unmatched=%d) from %s.",
+                    lora_stats["te_merged"],
+                    lora_stats["vis_merged"],
+                    lora_stats["unmatched"],
+                    self._proj.path.name,
+                )
             if eff_quant == "int8":
                 replaced, saved_b = quantize_module_int8_weight_only(model)
                 logger.info(
@@ -614,14 +803,18 @@ class LightweightDonorSession:
         *,
         images: Sequence[Any] | None = None,
         tap_layer: int | None = None,
+        tap_layers: Sequence[int] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, float, float, float]:
-        """Run donor forward and capture unnormalized hidden states `[1, T, D]` at `tap_layer`."""
+        """Run donor forward and capture unnormalized hidden states `[1, T, D]` at `tap_layer` or concatenated `tap_layers`."""
         import psutil
         from transformers import AutoProcessor, AutoTokenizer
 
         self.open()
         donor_dir = Path(self.config.donor_model_path).resolve()  # type: ignore[arg-type]
+        eff_taps = tuple(int(t) for t in (tap_layers if tap_layers is not None else self.tap_layers))
         eff_tap = int(tap_layer if tap_layer is not None else self.tap_layer)
+        if not eff_taps:
+            eff_taps = (eff_tap,)
         if self.dev.type == "cuda":
             torch.cuda.reset_peak_memory_stats(self.dev)
 
@@ -632,49 +825,84 @@ class LightweightDonorSession:
             if self.processor is None:
                 self.processor = AutoProcessor.from_pretrained(str(donor_dir), local_files_only=True)
             inputs = self.processor(text=[formatted_text], images=vis_list, return_tensors="pt")
+            tok_ref = getattr(self.processor, "tokenizer", None)
         else:
             if self.tokenizer is None:
                 tok = AutoTokenizer.from_pretrained(str(donor_dir), local_files_only=True)
                 tok.add_special_tokens({"additional_special_tokens": list(MINIMAX_EXTRA_TOKENS)})
                 self.tokenizer = tok
             inputs = self.tokenizer([formatted_text], return_tensors="pt", add_special_tokens=False)
+            tok_ref = self.tokenizer
+
+        vis_s_id = VISION_START_TOKEN_ID
+        vis_e_id = VISION_END_TOKEN_ID
+        if tok_ref is not None and hasattr(tok_ref, "convert_tokens_to_ids"):
+            vs = tok_ref.convert_tokens_to_ids("<|vision_start|>")
+            ve = tok_ref.convert_tokens_to_ids("<|vision_end|>")
+            if isinstance(vs, int) and vs >= 0:
+                vis_s_id = vs
+            if isinstance(ve, int) and ve >= 0:
+                vis_e_id = ve
 
         inner = getattr(self.model, "model", self.model)
         lm = getattr(inner, "language_model", inner)
         embed_mod = getattr(lm, "embed_tokens", self.model)
         in_dev = _resolve_module_device(embed_mod, self.dev if self.dev.type == "cuda" else torch.device("cpu"))
         model_inputs = {k: (v.to(in_dev) if torch.is_tensor(v) else v) for k, v in inputs.items()}
-        tags = compute_h3_token_tags(inputs["input_ids"])
+        tags = compute_h3_token_tags(inputs["input_ids"], vision_start_id=vis_s_id, vision_end_id=vis_e_id)
 
         layers = getattr(lm, "layers", None)
-        captured: dict[str, torch.Tensor] = {}
-        tap_handle = None
-        if layers is not None and 1 <= eff_tap <= len(layers):
-            def _capture_tap(_mod: torch.nn.Module, _inp: Any, output: Any) -> None:
-                t = output[0] if isinstance(output, tuple) else output
-                captured["h"] = t.detach().cpu()
+        n_layers = len(layers) if layers is not None else 0
+        resolved_indices: list[int] = []
+        can_hook = layers is not None and n_layers > 0
+        if can_hook:
+            for idx in eff_taps:
+                # 1-based positive layer index (hidden_states[idx] after layers[idx-1]); negative counts back from final layer
+                pos_idx = idx if idx >= 0 else (n_layers + 1 + idx)
+                if 1 <= pos_idx <= n_layers:
+                    resolved_indices.append(pos_idx)
+                else:
+                    can_hook = False
+                    break
 
-            tap_handle = layers[eff_tap - 1].register_forward_hook(_capture_tap)
+        captured: dict[int, torch.Tensor] = {}
+        tap_handles: list[Any] = []
+        if can_hook and layers is not None:
+            for pos_idx in dict.fromkeys(resolved_indices):
+                def _make_hook(layer_key: int):
+                    def _capture_tap(_mod: torch.nn.Module, _inp: Any, output: Any) -> None:
+                        t = output[0] if isinstance(output, tuple) else output
+                        captured[layer_key] = t.detach().cpu()
+
+                    return _capture_tap
+
+                tap_handles.append(layers[pos_idx - 1].register_forward_hook(_make_hook(pos_idx)))
 
         try:
             with torch.inference_mode():
                 if layers is not None and self.model is not inner:
-                    out = inner(**model_inputs, output_hidden_states=(tap_handle is None), use_cache=False, return_dict=True)
+                    out = inner(**model_inputs, output_hidden_states=(not tap_handles), use_cache=False, return_dict=True)
                 else:
-                    out = self.model(**model_inputs, output_hidden_states=(tap_handle is None), use_cache=False, return_dict=True)
+                    out = self.model(**model_inputs, output_hidden_states=(not tap_handles), use_cache=False, return_dict=True)
         finally:
-            if tap_handle is not None:
-                tap_handle.remove()
+            for h in tap_handles:
+                h.remove()
 
-        if "h" in captured:
-            donor_h = captured["h"]
+        if tap_handles and len(captured) == len(set(resolved_indices)):
+            parts = [captured[pos_idx] for pos_idx in resolved_indices]
+            donor_h = parts[0] if len(parts) == 1 else torch.cat(parts, dim=-1)
         else:
             hidden_states = out.hidden_states
-            if eff_tap >= len(hidden_states):
-                raise ValueError(
-                    f"Requested tap_layer={eff_tap}, but donor produced {len(hidden_states)} states."
-                )
-            donor_h = hidden_states[eff_tap].detach().cpu()
+            n_hs = len(hidden_states)
+            parts = []
+            for idx in eff_taps:
+                norm_idx = idx if idx >= 0 else n_hs + idx
+                if not (0 <= norm_idx < n_hs):
+                    raise ValueError(
+                        f"Requested tap_layer={idx}, but donor produced {n_hs} states."
+                    )
+                parts.append(hidden_states[norm_idx].detach().cpu())
+            donor_h = parts[0] if len(parts) == 1 else torch.cat(parts, dim=-1)
 
         if self.dev.type == "cuda":
             torch.cuda.synchronize(self.dev)
@@ -699,9 +927,10 @@ class LightweightDonorSession:
                 raise ValueError("lightweight_plato mode requires projection_path (.safetensors).")
             proj = load_projection_artifact(self.config.projection_path)
             self._proj = proj
+        eff_taps = () if self.config.tap_layer is not None else proj.tap_layers
         eff_tap = int(self.config.tap_layer if self.config.tap_layer is not None else proj.tap_layer)
         donor_h, tags, fwd_s, peak_vram_gib, rss_gib = self.extract_hidden(
-            prompt, images=images, tap_layer=eff_tap
+            prompt, images=images, tap_layer=eff_tap, tap_layers=eff_taps
         )
         cond_5120 = project_donor_hidden_states(
             donor_h,
