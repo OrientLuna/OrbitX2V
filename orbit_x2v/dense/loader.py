@@ -654,8 +654,17 @@ class SVDQuantBypassLinear(torch.nn.Module):
     ) -> None:
         super().__init__()
         object.__setattr__(self, "_base_mod", base)
-        self.register_parameter("weight", base._parameters.get("weight"))
-        self.register_parameter("bias", base._parameters.get("bias"))
+        w_param = base._parameters.get("weight")
+        if w_param is None or isinstance(w_param, torch.nn.Parameter):
+            self.register_parameter("weight", w_param)
+        else:
+            # Preserve QuantizedTensor subclasses stored directly in _parameters["weight"].
+            self._parameters["weight"] = w_param
+        b_param = base._parameters.get("bias")
+        if b_param is None or isinstance(b_param, torch.nn.Parameter):
+            self.register_parameter("bias", b_param)
+        else:
+            self._parameters["bias"] = b_param
         for bname, buf in list(getattr(base, "_buffers", {}).items()):
             self.register_buffer(bname, buf)
         self.scale = float(scale)

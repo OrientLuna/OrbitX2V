@@ -78,3 +78,35 @@ def test_fuse_svdquant_bypass_lora_exact_and_epoch_bump() -> None:
     assert getattr(dm, "_orbit_weight_epoch", 0) == 2
     assert dm.proj.lora_adapter_count == 0
     assert dm.other.lora_adapter_count == 0
+
+
+class _RawTensorSubclass(torch.Tensor):
+    """Minimal Tensor subclass mirroring QuantizedTensor stored in _parameters['weight']."""
+
+
+class _QuantWeightBaseModule(torch.nn.Module):
+    def __init__(self, in_f: int, out_f: int) -> None:
+        super().__init__()
+        self.in_features = in_f
+        self.out_features = out_f
+        raw = torch.randn(out_f, in_f, dtype=torch.bfloat16) * 0.05
+        self._parameters["weight"] = _RawTensorSubclass(raw)
+        self.register_parameter("bias", torch.nn.Parameter(torch.zeros(out_f, dtype=torch.bfloat16), requires_grad=False))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        w = self._parameters["weight"].as_subclass(torch.Tensor)
+        return torch.nn.functional.linear(x, w, self.bias)
+
+
+def test_svdquant_bypass_preserves_non_parameter_tensor_subclass_weight() -> None:
+    torch.manual_seed(7)
+    base = _QuantWeightBaseModule(in_f=16, out_f=24)
+    la = torch.randn(4, 16, dtype=torch.bfloat16) * 0.05
+    lb = torch.randn(24, 4, dtype=torch.bfloat16) * 0.05
+    wrapped = SVDQuantBypassLinear(base, la, lb, scale=1.0)
+    assert isinstance(wrapped._parameters["weight"], _RawTensorSubclass)
+    x = torch.randn(2, 16, dtype=torch.bfloat16)
+    with torch.no_grad():
+        y = wrapped(x)
+        expected = base(x) + (x @ la.t()) @ lb.t()
+    assert torch.allclose(y, expected, atol=1e-3, rtol=1e-3)
