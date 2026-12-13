@@ -875,7 +875,12 @@ class Ltx2FamilyPlugin(ModelFamilyPlugin):
 
 
 def _has_wan_vace_blocks(sig: CheckpointSignature) -> bool:
-    return any("vace_blocks." in k or "vace_patch_embedding." in k for k in sig.keys)
+    return any(
+        k.startswith(("vace_blocks.", "vace_patch_embedding."))
+        or ".vace_blocks." in k
+        or ".vace_patch_embedding." in k
+        for k in sig.keys
+    )
 
 
 class Wan22FamilyPlugin(ModelFamilyPlugin):

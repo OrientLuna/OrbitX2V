@@ -15,6 +15,19 @@ from ..backends.base import SharedWeightWorkerPool
 from ..backends.runtime import get_device_runtime
 
 
+def _record_tree_stream(obj: Any, stream: Any) -> None:
+    """Recursively notify CUDA caching allocator that ``stream`` consumes tensors in ``obj``."""
+    if torch.is_tensor(obj):
+        if obj.is_cuda:
+            obj.record_stream(stream)
+    elif isinstance(obj, (tuple, list)):
+        for item in obj:
+            _record_tree_stream(item, stream)
+    elif isinstance(obj, dict):
+        for item in obj.values():
+            _record_tree_stream(item, stream)
+
+
 class SharedWeightInferencePool:
     """Serve multiple concurrent requests against one read-only resident model on dedicated accelerator streams."""
 
@@ -69,10 +82,21 @@ class SharedWeightInferencePool:
         fn: Callable[..., Any],
         *args: Any,
         lora_context: Any = None,
+        ready_event: Any = None,
         **kwargs: Any,
     ) -> Future[Any]:
         if self._closed:
             raise RuntimeError("SharedWeightInferencePool has been closed")
+
+        prep_event = ready_event
+        if self.is_cuda and prep_event is None:
+            with self.runtime.device_context(self.device):
+                caller_stream = self.runtime.current_stream(self.device)
+                if caller_stream is not None:
+                    evt = self.runtime.create_event()
+                    if evt is not None:
+                        evt.record(caller_stream)
+                        prep_event = evt
 
         def _task() -> Any:
             slot = self._slot_q.get()
@@ -82,11 +106,19 @@ class SharedWeightInferencePool:
                 lora_cm = lora_context if lora_context is not None else nullcontext()
                 if self.is_cuda and stream is not None:
                     with self.runtime.device_context(self.device):
-                        with self.runtime.stream_context(stream):
-                            with torch.inference_mode():
-                                with lora_cm:
-                                    res = fn(self.model, *args, **kwargs)
-                        stream.synchronize()
+                        if prep_event is not None:
+                            stream.wait_event(prep_event)
+                        _record_tree_stream(args, stream)
+                        _record_tree_stream(kwargs, stream)
+                        if lora_context is not None:
+                            _record_tree_stream(getattr(lora_context, "_entries", None), stream)
+                        try:
+                            with self.runtime.stream_context(stream):
+                                with torch.inference_mode():
+                                    with lora_cm:
+                                        res = fn(self.model, *args, **kwargs)
+                        finally:
+                            stream.synchronize()
                         alloc = self.runtime.max_memory_allocated(self.device)
                 else:
                     with torch.inference_mode():

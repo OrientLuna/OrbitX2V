@@ -356,11 +356,24 @@ def _check_and_filter_lora_shapes(
                 exp_out, exp_in = int(w.shape[0]), int(w.shape[1])
             else:
                 continue
+        if int(exp_out) % div_out != 0:
+            mismatches.append((prefix, mod_path, blk_idx, int(exp_out), int(exp_in), None, None))
+            continue
         exp_out_i = int(exp_out) // div_out
         exp_in_i = int(exp_in)
-        down_in = int(grp["A"].shape[1]) if "A" in grp and grp["A"].ndim == 2 else None
-        up_out = int(grp["B"].shape[0]) if "B" in grp and grp["B"].ndim == 2 else None
-        if (down_in is not None and down_in != exp_in_i) or (up_out is not None and up_out != exp_out_i):
+        a_t = grp.get("A")
+        b_t = grp.get("B")
+        down_in = int(a_t.shape[1]) if (a_t is not None and a_t.ndim == 2) else None
+        up_out = int(b_t.shape[0]) if (b_t is not None and b_t.ndim == 2) else None
+        bad_dims = (a_t is not None and a_t.ndim != 2) or (b_t is not None and b_t.ndim != 2)
+        bad_rank = (
+            a_t is not None
+            and b_t is not None
+            and a_t.ndim == 2
+            and b_t.ndim == 2
+            and int(a_t.shape[0]) != int(b_t.shape[1])
+        )
+        if bad_dims or bad_rank or (down_in is not None and down_in != exp_in_i) or (up_out is not None and up_out != exp_out_i):
             mismatches.append((prefix, mod_path, blk_idx, exp_out_i, exp_in_i, up_out, down_in))
 
     if not mismatches:
@@ -393,19 +406,52 @@ def _check_and_filter_lora_shapes(
     return filtered, [warn_msg]
 
 
+def restore_pi_h3_materialized_patches(patched_mp: Any) -> int:
+    """Undo in-place pi-H3 set-patches and LoRA branches attached during resident execution."""
+    restored = 0
+    fns = getattr(patched_mp, "_orbit_pi_h3_restore_fns", None)
+    if isinstance(fns, list):
+        while fns:
+            fn = fns.pop()
+            try:
+                fn()
+                restored += 1
+            except Exception:
+                pass
+    try:
+        from .loader import clear_svdquant_lora_adapters
+
+        restored += clear_svdquant_lora_adapters(patched_mp, source="pi_h3_lora")
+        restored += clear_svdquant_lora_adapters(patched_mp, source="pi_h3_set")
+    except Exception:
+        pass
+    return restored
+
+
 def _materialize_runner_set_patches(patched_mp: Any) -> int:
-    """Apply non-LoRA `'set'` weight patches in-place onto `diffusion_model` for streamed runner execution."""
+    """Apply non-LoRA `'set'` weight patches in-place onto `diffusion_model` and record clean undo hooks."""
     dm = getattr(getattr(patched_mp, "model", None), "diffusion_model", None)
     patches = getattr(patched_mp, "patches", None)
     if dm is None or not isinstance(patches, dict):
         return 0
+    restore_fns: list[Any] = getattr(patched_mp, "_orbit_pi_h3_restore_fns", None)
+    if not isinstance(restore_fns, list):
+        restore_fns = []
+        setattr(patched_mp, "_orbit_pi_h3_restore_fns", restore_fns)
+
     applied = 0
     for patch_key in list(patches.keys()):
         entries = patches.get(patch_key) or []
-        if len(entries) != 1:
+        if not isinstance(entries, (list, tuple)) or len(entries) != 1:
             continue
         entry = entries[0]
-        if not (isinstance(entry, tuple) and len(entry) >= 2 and entry[1][0] == "set"):
+        if not (
+            isinstance(entry, tuple)
+            and len(entry) >= 2
+            and isinstance(entry[1], (tuple, list))
+            and len(entry[1]) >= 2
+            and entry[1][0] == "set"
+        ):
             continue
         strength = float(entry[0])
         if strength != 1.0:
@@ -434,6 +480,7 @@ def _materialize_runner_set_patches(patched_mp: Any) -> int:
                 continue
             with torch.no_grad():
                 owner.set_weight_override(new_t, swap_halves=False, source="pi_h3_set")
+            restore_fns.append(lambda _o=owner: _o.clear_lora_adapters(source="pi_h3_set"))
             patches.pop(patch_key, None)
             applied += 1
             continue
@@ -452,6 +499,27 @@ def _materialize_runner_set_patches(patched_mp: Any) -> int:
                 or (attr_name == "weight" and getattr(owner, "quant_format", None) is not None)
             )
             if is_quantized_weight:
+                prev_qfmt = getattr(owner, "quant_format", None)
+                prev_ltype = getattr(owner, "layout_type", None)
+                prev_cast = getattr(owner, "comfy_cast_weights", None)
+
+                def _undo_qparam(
+                    _o=owner,
+                    _a=attr_name,
+                    _p=old_param,
+                    _qf=prev_qfmt,
+                    _lt=prev_ltype,
+                    _cc=prev_cast,
+                ) -> None:
+                    setattr(_o, _a, _p)
+                    if hasattr(_o, "quant_format"):
+                        _o.quant_format = _qf
+                    if hasattr(_o, "layout_type"):
+                        _o.layout_type = _lt
+                    if hasattr(_o, "comfy_cast_weights") and _cc is not None:
+                        _o.comfy_cast_weights = _cc
+
+                restore_fns.append(_undo_qparam)
                 dense_param = torch.nn.Parameter(
                     new_t.detach().to(device=old_param.device, dtype=torch.bfloat16).contiguous(),
                     requires_grad=False,
@@ -464,6 +532,13 @@ def _materialize_runner_set_patches(patched_mp: Any) -> int:
                 if hasattr(owner, "comfy_cast_weights"):
                     owner.comfy_cast_weights = True
             else:
+                orig_backup = old_param.data.detach().cpu().clone()
+
+                def _undo_dense(_p=old_param, _b=orig_backup) -> None:
+                    with torch.no_grad():
+                        _p.data.copy_(_b.to(device=_p.device, dtype=_p.dtype))
+
+                restore_fns.append(_undo_dense)
                 old_param.data.copy_(new_t.to(device=old_param.device, dtype=old_param.dtype))
         patches.pop(patch_key, None)
         applied += 1
@@ -531,6 +606,7 @@ def apply_pi_h3_adapter(
                 lora_sd,
                 strength_model=float(strength),
                 log_unmatched=True,
+                source="pi_h3_lora",
             )
     else:
         patched = loader_utils.patch_model_with_adapter(

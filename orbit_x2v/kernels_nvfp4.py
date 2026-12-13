@@ -453,6 +453,7 @@ def triton_tiered_nvfp4_mh_moe_fwd(
 
 
 _FP4_E2M1_POS = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+_FP4_E2M1_BOUNDARIES = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
 _FP4_E2M1_TABLE = _FP4_E2M1_POS + tuple(-v for v in _FP4_E2M1_POS)
 
 
@@ -463,36 +464,53 @@ def supports_blackwell_nvfp4(device: torch.device | str | int | None = None) -> 
     return KernelDispatcher.supports_nvfp4(device)
 
 
-def quantize_nvfp4_e2m1_fallback(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Quantize a 2D ``[N, K]`` weight tensor to packed uint8 E2M1 nibbles, per-16 block scales, and tensor scale."""
+def quantize_nvfp4_e2m1_fallback(
+    weight: torch.Tensor,
+    *,
+    chunk_rows: int = 512,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Quantize a 2D ``[N, K]`` weight tensor to packed uint8 E2M1 nibbles via bounded-memory row chunking."""
     if weight.ndim != 2:
         raise ValueError(f"NVFP4 quantization expects 2D weight, got {tuple(weight.shape)}")
     out_dim, in_dim = int(weight.shape[0]), int(weight.shape[1])
     if in_dim % NVFP4_BLOCK != 0 or in_dim <= 0 or out_dim <= 0:
         raise ValueError(f"NVFP4 requires K divisible by {NVFP4_BLOCK} and non-empty 2D weight, got {tuple(weight.shape)}")
 
-    w_f32 = weight.detach().to(torch.float32)
-    absmax = float(w_f32.abs().max().item())
+    dev = weight.device
+    step = max(1, int(chunk_rows))
+    absmax = 0.0
+    for r0 in range(0, out_dim, step):
+        r1 = min(out_dim, r0 + step)
+        chunk_max = float(weight[r0:r1].detach().to(torch.float32).abs().max().item())
+        if chunk_max > absmax:
+            absmax = chunk_max
     tensor_scale_val = (absmax / (6.0 * 448.0)) if absmax > 0.0 else 1.0
-    tensor_scale = torch.tensor(tensor_scale_val, dtype=torch.float32, device=w_f32.device)
+    tensor_scale = torch.tensor(tensor_scale_val, dtype=torch.float32, device=dev)
 
-    blocks = w_f32.reshape(out_dim, in_dim // NVFP4_BLOCK, NVFP4_BLOCK)
-    blk_amax = blocks.abs().amax(dim=-1)
-    raw_bscale = blk_amax / max(6.0 * tensor_scale_val, 1e-12)
-    if hasattr(torch, "float8_e4m3fn"):
-        raw_bscale = raw_bscale.clamp(0.0, 448.0).to(torch.float8_e4m3fn).to(torch.float32)
-    else:
-        raw_bscale = raw_bscale.clamp(0.0, 448.0)
+    num_blocks_k = in_dim // NVFP4_BLOCK
+    qdata = torch.empty((out_dim, in_dim // 2), dtype=torch.uint8, device=dev)
+    block_scales = torch.empty((out_dim, num_blocks_k), dtype=torch.float32, device=dev)
+    boundaries = torch.tensor(_FP4_E2M1_BOUNDARIES, dtype=torch.float32, device=dev)
+    scale_denom = max(6.0 * tensor_scale_val, 1e-12)
 
-    eff_scale = (raw_bscale * tensor_scale).clamp(min=1e-12).unsqueeze(-1)
-    scaled = blocks / eff_scale
+    for r0 in range(0, out_dim, step):
+        r1 = min(out_dim, r0 + step)
+        w_blk = weight[r0:r1].detach().to(torch.float32).reshape(r1 - r0, num_blocks_k, NVFP4_BLOCK)
+        raw_bs = w_blk.abs().amax(dim=-1) / scale_denom
+        if hasattr(torch, "float8_e4m3fn"):
+            raw_bs = raw_bs.clamp(0.0, 448.0).to(torch.float8_e4m3fn).to(torch.float32)
+        else:
+            raw_bs = raw_bs.clamp(0.0, 448.0)
+        block_scales[r0:r1].copy_(raw_bs)
 
-    pos_vals = torch.tensor(_FP4_E2M1_POS, dtype=torch.float32, device=w_f32.device)
-    mag_idx = torch.argmin((scaled.abs().unsqueeze(-1) - pos_vals).abs(), dim=-1)
-    sign_bit = torch.where(scaled < 0.0, 8, 0)
-    codes = (mag_idx | sign_bit).to(torch.uint8).reshape(out_dim, in_dim)
-    qdata = ((codes[:, 0::2] << 4) | codes[:, 1::2]).contiguous()
-    return qdata, raw_bscale.contiguous(), tensor_scale
+        eff_scale = (raw_bs * tensor_scale).clamp(min=1e-12).unsqueeze(-1)
+        scaled = w_blk / eff_scale
+        mag_idx = torch.bucketize(scaled.abs(), boundaries, right=False)
+        sign_bit = torch.where(scaled < 0.0, 8, 0)
+        codes = (mag_idx | sign_bit).to(torch.uint8).reshape(r1 - r0, in_dim)
+        qdata[r0:r1].copy_((codes[:, 0::2] << 4) | codes[:, 1::2])
+
+    return qdata, block_scales, tensor_scale
 
 
 def dequantize_nvfp4_e2m1_fallback(
@@ -521,51 +539,63 @@ def nvfp4_linear(
     bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Execute linear projection using Blackwell hardware NVFP4 when supported, else dequantize cleanly."""
+    from contextlib import nullcontext
+
+    dev_ctx = (
+        torch.cuda.device(x.device)
+        if (x.is_cuda and x.device.index is not None and torch.cuda.current_device() != x.device.index)
+        else nullcontext()
+    )
     layout_obj = getattr(weight_qt, "layout_cls", None) or getattr(weight_qt, "_layout_cls", None)
     layout_name = layout_obj if isinstance(layout_obj, str) else getattr(layout_obj, "__name__", "")
-    if (
-        x.is_cuda
-        and layout_name == "TensorCoreNVFP4Layout"
-        and x.shape[-1] % NVFP4_BLOCK == 0
-        and supports_blackwell_nvfp4(x.device)
-    ):
-        orig_shape = tuple(x.shape)
-        k_dim = int(orig_shape[-1])
-        x_2d = x.reshape(-1, k_dim)
-        m_rows = int(x_2d.shape[0])
-        if m_rows == 0:
-            out_features = int(weight_qt.shape[0])
-            return torch.empty((*orig_shape[:-1], out_features), device=x.device, dtype=x.dtype)
+    with dev_ctx:
+        if (
+            x.is_cuda
+            and layout_name == "TensorCoreNVFP4Layout"
+            and x.shape[-1] % NVFP4_BLOCK == 0
+            and supports_blackwell_nvfp4(x.device)
+        ):
+            orig_shape = tuple(x.shape)
+            k_dim = int(orig_shape[-1])
+            x_2d = x.reshape(-1, k_dim)
+            m_rows = int(x_2d.shape[0])
+            if m_rows == 0:
+                out_features = int(weight_qt.shape[0])
+                return torch.empty((*orig_shape[:-1], out_features), device=x.device, dtype=x.dtype)
 
-        m_pad = ((m_rows + NVFP4_BLOCK - 1) // NVFP4_BLOCK) * NVFP4_BLOCK
-        x_act = x_2d if x_2d.dtype in (torch.bfloat16, torch.float16) else x_2d.to(torch.bfloat16)
-        if m_pad != m_rows:
-            x_in = torch.zeros((m_pad, k_dim), device=x.device, dtype=x_act.dtype)
-            x_in[:m_rows].copy_(x_act)
-        else:
-            x_in = x_act
+            m_pad = ((m_rows + NVFP4_BLOCK - 1) // NVFP4_BLOCK) * NVFP4_BLOCK
+            x_act = x_2d if x_2d.dtype in (torch.bfloat16, torch.float16) else x_2d.to(torch.bfloat16)
+            if m_pad != m_rows:
+                x_in = torch.zeros((m_pad, k_dim), device=x.device, dtype=x_act.dtype)
+                x_in[:m_rows].copy_(x_act)
+            else:
+                x_in = x_act
 
-        try:
-            from comfy_kitchen.tensor import QuantizedTensor
+            try:
+                from comfy_kitchen.tensor import QuantizedTensor
 
-            qx = QuantizedTensor.from_float(x_in, "TensorCoreNVFP4Layout")
-            bias_eff = bias.to(device=x.device, dtype=x_in.dtype) if bias is not None else None
-            out_2d = torch.nn.functional.linear(qx, weight_qt, bias_eff)
-            out_2d = out_2d[:m_rows]
-            if out_2d.dtype != x.dtype:
-                out_2d = out_2d.to(dtype=x.dtype)
-            return out_2d.reshape(*orig_shape[:-1], int(out_2d.shape[-1]))
-        except RuntimeError as exc:
-            if "out of memory" in str(exc).lower():
+                qx = QuantizedTensor.from_float(x_in, "TensorCoreNVFP4Layout")
+                bias_eff = bias.to(device=x.device, dtype=x_in.dtype) if bias is not None else None
+                out_2d = torch.nn.functional.linear(qx, weight_qt, bias_eff)
+                out_2d = out_2d[:m_rows]
+                if out_2d.dtype != x.dtype:
+                    out_2d = out_2d.to(dtype=x.dtype)
+                return out_2d.reshape(*orig_shape[:-1], int(out_2d.shape[-1]))
+            except torch.OutOfMemoryError:
                 raise
-            # Fall back to dequantization only on kernel alignment/layout runtime errors.
+            except (NotImplementedError, RuntimeError) as exc:
+                msg = str(exc).lower()
+                if "out of memory" in msg or not any(
+                    tok in msg for tok in ("alignment", "multiple of", "not implemented", "unsupported", "layout", "stride", "contiguous")
+                ):
+                    raise
 
-    if hasattr(weight_qt, "dequantize"):
-        w = weight_qt.dequantize().to(device=x.device, dtype=x.dtype)
-    else:
-        w = weight_qt.to(device=x.device, dtype=x.dtype) if torch.is_tensor(weight_qt) else weight_qt
-    bias_eff = bias.to(device=x.device, dtype=x.dtype) if bias is not None else None
-    return torch.nn.functional.linear(x, w, bias_eff)
+        if hasattr(weight_qt, "dequantize"):
+            w = weight_qt.dequantize().to(device=x.device, dtype=x.dtype)
+        else:
+            w = weight_qt.to(device=x.device, dtype=x.dtype) if torch.is_tensor(weight_qt) else weight_qt
+        bias_eff = bias.to(device=x.device, dtype=x.dtype) if bias is not None else None
+        return torch.nn.functional.linear(x, w, bias_eff)
 
 
 class BlackwellNVFP4Linear(torch.nn.Module):
@@ -586,6 +616,11 @@ class BlackwellNVFP4Linear(torch.nn.Module):
         super().__init__()
         self.in_features = int(in_features)
         self.out_features = int(out_features)
+        if self.in_features <= 0 or self.out_features <= 0 or self.in_features % NVFP4_BLOCK != 0:
+            raise ValueError(
+                f"BlackwellNVFP4Linear requires positive features and in_features % {NVFP4_BLOCK} == 0, "
+                f"got ({self.in_features}, {self.out_features})"
+            )
         self.is_hardware_nvfp4 = bool(is_hardware_nvfp4)
 
         if self.is_hardware_nvfp4:
@@ -594,12 +629,25 @@ class BlackwellNVFP4Linear(torch.nn.Module):
             # Preserve QuantizedTensor subclass attributes (_qdata/_params/_layout_cls) directly.
             self._parameters["weight"] = weight_qt
         else:
+            if qdata is None or block_scale is None or tensor_scale is None:
+                raise ValueError("Fallback BlackwellNVFP4Linear requires qdata, block_scale, and tensor_scale")
+            if qdata.dtype != torch.uint8 or tuple(qdata.shape) != (self.out_features, self.in_features // 2):
+                raise ValueError(
+                    f"Expected qdata uint8 shape {(self.out_features, self.in_features // 2)}, got {qdata.dtype} {tuple(qdata.shape)}"
+                )
+            exp_bs = (self.out_features, self.in_features // NVFP4_BLOCK)
+            if tuple(block_scale.shape) != exp_bs:
+                raise ValueError(f"Expected block_scale shape {exp_bs}, got {tuple(block_scale.shape)}")
+            if tensor_scale.numel() != 1:
+                raise ValueError(f"Expected scalar tensor_scale (numel=1), got shape {tuple(tensor_scale.shape)}")
             self.register_parameter("weight", None)
             self.register_buffer("qdata", qdata)
             self.register_buffer("block_scale", block_scale)
             self.register_buffer("tensor_scale", tensor_scale)
 
         if bias is not None:
+            if bias.ndim != 1 or int(bias.shape[0]) != self.out_features:
+                raise ValueError(f"Expected 1D bias shape ({self.out_features},), got {tuple(bias.shape)}")
             self.register_parameter("bias", torch.nn.Parameter(bias.detach().clone(), requires_grad=False))
         else:
             self.register_parameter("bias", None)
@@ -627,18 +675,25 @@ class BlackwellNVFP4Linear(torch.nn.Module):
         target_dev = torch.device(device) if device is not None else w_base.device
 
         if target_dev.type == "cuda" and supports_blackwell_nvfp4(target_dev):
+            from contextlib import nullcontext
             from comfy_kitchen.tensor import QuantizedTensor
 
-            w_bf16 = w_base.to(device=target_dev, dtype=torch.bfloat16).contiguous()
-            qt_w = QuantizedTensor.from_float(w_bf16, "TensorCoreNVFP4Layout")
-            b_dev = b_base.to(device=target_dev, dtype=torch.bfloat16) if b_base is not None else None
-            return cls(
-                in_features,
-                out_features,
-                weight_qt=qt_w,
-                bias=b_dev,
-                is_hardware_nvfp4=True,
+            dev_ctx = (
+                torch.cuda.device(target_dev)
+                if (target_dev.index is not None and torch.cuda.current_device() != target_dev.index)
+                else nullcontext()
             )
+            with dev_ctx:
+                w_bf16 = w_base.to(device=target_dev, dtype=torch.bfloat16).contiguous()
+                qt_w = QuantizedTensor.from_float(w_bf16, "TensorCoreNVFP4Layout")
+                b_dev = b_base.to(device=target_dev, dtype=torch.bfloat16) if b_base is not None else None
+                return cls(
+                    in_features,
+                    out_features,
+                    weight_qt=qt_w,
+                    bias=b_dev,
+                    is_hardware_nvfp4=True,
+                )
 
         if require_blackwell:
             raise RuntimeError(
@@ -698,6 +753,8 @@ class BlackwellNVFP4Linear(torch.nn.Module):
             self._buffers["tensor_scale"],
             dtype=x.dtype,
         )
+        if w.device != x.device:
+            w = w.to(device=x.device)
         bias_eff = bias.to(device=x.device, dtype=x.dtype) if bias is not None else None
         return torch.nn.functional.linear(x, w, bias_eff)
 
@@ -709,38 +766,46 @@ def convert_linear_modules_to_nvfp4(
     include_svdquant_base: bool = True,
     device: torch.device | str | None = None,
     require_blackwell: bool = False,
+    _memo: dict[int, torch.nn.Module] | None = None,
 ) -> int:
-    """Recursively convert eligible ``nn.Linear`` (and ``SVDQuantBypassLinear`` bases) to ``BlackwellNVFP4Linear``."""
+    """Recursively convert eligible plain ``nn.Linear`` (and ``SVDQuantBypassLinear`` bases) to ``BlackwellNVFP4Linear``."""
     from .dense.loader import SVDQuantBypassLinear
 
+    memo = _memo if _memo is not None else {}
     converted = 0
-    for attr, child in list(module.named_children()):
+    for attr, child in list(module._modules.items()):
+        if child is None:
+            continue
         if isinstance(child, SVDQuantBypassLinear):
-            if include_svdquant_base and isinstance(child.base, torch.nn.Linear):
-                in_f = int(child.base.in_features)
-                out_f = int(child.base.out_features)
+            if include_svdquant_base and type(child.base) is torch.nn.Linear:
+                orig_base = child.base
+                in_f = int(orig_base.in_features)
+                out_f = int(orig_base.out_features)
                 if (
                     in_f >= min_features
                     and out_f >= min_features
                     and in_f % NVFP4_BLOCK == 0
                     and out_f % NVFP4_BLOCK == 0
                 ):
-                    new_base = BlackwellNVFP4Linear.from_linear(
-                        child.base, device=device, require_blackwell=require_blackwell
-                    )
+                    new_base = memo.get(id(orig_base))
+                    if new_base is None:
+                        new_base = BlackwellNVFP4Linear.from_linear(
+                            orig_base, device=device, require_blackwell=require_blackwell
+                        )
+                        memo[id(orig_base)] = new_base
+                        converted += 1
                     object.__setattr__(child, "_base_mod", new_base)
                     child._parameters["weight"] = new_base._parameters.get("weight")
                     child.register_parameter("bias", new_base._parameters.get("bias"))
                     for bname, buf in list(new_base._buffers.items()):
                         child.register_buffer(bname, buf)
                     child._sync_base_tensors()
-                    converted += 1
             continue
 
         if isinstance(child, BlackwellNVFP4Linear):
             continue
 
-        if isinstance(child, torch.nn.Linear):
+        if type(child) is torch.nn.Linear:
             in_f = int(child.in_features)
             out_f = int(child.out_features)
             if (
@@ -749,14 +814,14 @@ def convert_linear_modules_to_nvfp4(
                 and in_f % NVFP4_BLOCK == 0
                 and out_f % NVFP4_BLOCK == 0
             ):
-                setattr(
-                    module,
-                    attr,
-                    BlackwellNVFP4Linear.from_linear(
+                rep = memo.get(id(child))
+                if rep is None:
+                    rep = BlackwellNVFP4Linear.from_linear(
                         child, device=device, require_blackwell=require_blackwell
-                    ),
-                )
-                converted += 1
+                    )
+                    memo[id(child)] = rep
+                    converted += 1
+                setattr(module, attr, rep)
             continue
 
         converted += convert_linear_modules_to_nvfp4(
@@ -765,5 +830,6 @@ def convert_linear_modules_to_nvfp4(
             include_svdquant_base=include_svdquant_base,
             device=device,
             require_blackwell=require_blackwell,
+            _memo=memo,
         )
     return converted

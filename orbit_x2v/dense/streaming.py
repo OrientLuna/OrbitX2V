@@ -861,6 +861,7 @@ class FixedSlotBlockStreamer:
 
     @staticmethod
     def _apply_bindings(bindings: list[tuple[torch.nn.Module, str, str, Any]]) -> None:
+        synced: set[int] = set()
         for sub, kind_slot, name, obj in bindings:
             if kind_slot == "param":
                 sub._parameters[name] = (
@@ -870,6 +871,9 @@ class FixedSlotBlockStreamer:
                 sub._buffers[name] = obj
             else:
                 setattr(sub, name, list(obj) if isinstance(obj, list) else obj)
+            if hasattr(sub, "_sync_base_tensors") and id(sub) not in synced:
+                sub._sync_base_tensors()
+                synced.add(id(sub))
 
     def _build_block_slot_bindings(
         self, specs_list: list[tuple[torch.nn.Module, str, str, dict[str, Any]]]

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
 import gc
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -73,38 +75,75 @@ def _clone_hint_tree(
     return val
 
 
-def _extract_vace_signature(args: tuple[Any, ...], kwargs: dict[str, Any]) -> torch.Tensor | None:
-    """Extract a lightweight FP32 CPU/device signature tensor from VACE forward inputs."""
-    candidates: list[Any] = []
-    for key in ("vace_context", "x", "hidden_states", "context", "t", "timestep"):
-        if key in kwargs:
-            candidates.append(kwargs[key])
-    candidates.extend(args)
-    candidates.extend(kwargs.values())
+def _sample_tensor_1d(item: torch.Tensor, max_elems: int = 256) -> torch.Tensor:
+    flat = item.detach().reshape(-1)
+    if flat.numel() > max_elems:
+        stride = max(1, flat.numel() // max_elems)
+        flat = flat[::stride][:max_elems]
+    return flat.to(device="cpu", dtype=torch.float32)
 
-    parts: list[torch.Tensor] = []
-    for item in candidates:
-        if torch.is_tensor(item) and item.numel() > 0:
-            flat = item.detach().reshape(-1)
-            if flat.is_floating_point():
-                if flat.numel() > 256:
-                    stride = max(1, flat.numel() // 256)
-                    flat = flat[::stride][:256]
-                parts.append(flat.to(dtype=torch.float32))
-                if len(parts) >= 2:
-                    break
+
+def _extract_vace_signature(args: tuple[Any, ...], kwargs: dict[str, Any], *, max_parts: int = 4) -> torch.Tensor | None:
+    """Extract a deduplicated CPU FP32 signature tensor covering control, latent, and timestep inputs."""
+    candidates: list[Any] = []
+    seen_ids: set[int] = set()
+
+    def _add_candidate(item: Any) -> None:
+        if torch.is_tensor(item) and item.numel() > 0 and item.is_floating_point():
+            obj_id = id(item)
+            if obj_id not in seen_ids:
+                seen_ids.add(obj_id)
+                candidates.append(item)
+
+    for key in ("vace_context", "x", "e", "hidden_states", "context", "t", "timestep"):
+        if key in kwargs:
+            _add_candidate(kwargs[key])
+    for item in args:
+        _add_candidate(item)
+    for item in kwargs.values():
+        _add_candidate(item)
+
+    parts = [_sample_tensor_1d(item) for item in candidates[:max_parts]]
     if not parts:
         return None
     if len(parts) == 1:
         return parts[0]
-    return torch.cat([p.to(device=parts[0].device) for p in parts], dim=0)
+    return torch.cat(parts, dim=0)
+
+
+def _tensor_shape_and_fp(val: Any) -> tuple[Any, ...] | None:
+    """Return compact structural + numeric fingerprint for cache isolation (context / vace_context)."""
+    if torch.is_tensor(val) and val.numel() > 0:
+        if val.is_floating_point():
+            s = _sample_tensor_1d(val, max_elems=32)
+            mean_v = round(float(s.mean().item()), 4)
+            std_v = round(float(s.abs().mean().item()), 4)
+            return (tuple(val.shape), str(val.dtype), str(val.device), mean_v, std_v)
+        return (tuple(val.shape), str(val.dtype), str(val.device))
+    return None
+
+
+def _build_vace_branch_key(args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[Any, ...]:
+    """Differentiate requests, control videos, prompts/CFG branches, and active LoRA request context."""
+    from ..dense.loader import get_active_lora_request_context
+
+    req_ctx = get_active_lora_request_context()
+    c_in = kwargs.get("vace_context", args[0] if args else None)
+    x_in = kwargs.get("x")
+    ctx_in = kwargs.get("context")
+    return (
+        id(req_ctx) if req_ctx is not None else 0,
+        _tensor_shape_and_fp(c_in),
+        tuple(x_in.shape) if torch.is_tensor(x_in) else None,
+        _tensor_shape_and_fp(ctx_in),
+    )
 
 
 class VaceHintStepCache:
-    """Conservative step cache for ``WanModel.forward_vace`` / ``VaceWanModel.forward_vace`` control hints.
+    """Conservative, thread-safe step cache for ``WanModel.forward_vace`` / ``VaceWanModel.vace_blocks`` hints.
 
     Guarantees full recomputation during warmup steps, cooldown steps, immediately after an
-    expert boundary switch, or whenever input relative-L1 drift meets/exceeds ``threshold``.
+    expert boundary switch, across distinct requests/CFG branches, or whenever input drift meets/exceeds ``threshold``.
     """
 
     def __init__(
@@ -116,6 +155,7 @@ class VaceHintStepCache:
         total_steps: int | None = None,
         cpu_offload: bool = False,
         pin_cpu_cache: bool = True,
+        max_entries: int = 2,
     ) -> None:
         self.threshold = float(threshold)
         self.warmup_steps = max(0, int(warmup_steps))
@@ -123,36 +163,48 @@ class VaceHintStepCache:
         self.total_steps = int(total_steps) if total_steps is not None else None
         self.cpu_offload = bool(cpu_offload)
         self.pin_cpu_cache = bool(pin_cpu_cache)
+        self.max_entries = max(1, int(max_entries))
 
+        self._lock = threading.RLock()
         self.step_index: int = 0
         self.last_expert_name: str | None = None
         self._cached_hints: Any = None
         self._cached_sig: torch.Tensor | None = None
         self._cached_device: torch.device | None = None
+        self._entries: OrderedDict[tuple[str | None, tuple[Any, ...]], tuple[torch.Tensor | None, Any, torch.device | None]] = OrderedDict()
         self.hits: int = 0
         self.misses: int = 0
 
     def reset(self, total_steps: int | None = None) -> None:
-        self.step_index = 0
-        self.last_expert_name = None
-        self._cached_hints = None
-        self._cached_sig = None
-        self._cached_device = None
-        if total_steps is not None:
-            self.total_steps = int(total_steps)
+        with self._lock:
+            self.step_index = 0
+            self.last_expert_name = None
+            self._cached_hints = None
+            self._cached_sig = None
+            self._cached_device = None
+            self._entries.clear()
+            if total_steps is not None:
+                self.total_steps = int(total_steps)
 
     def invalidate(self) -> None:
-        self._cached_hints = None
-        self._cached_sig = None
-        self._cached_device = None
+        with self._lock:
+            self._cached_hints = None
+            self._cached_sig = None
+            self._cached_device = None
+            self._entries.clear()
 
-    def should_reuse(
-        self,
-        sig: torch.Tensor | None,
-        *,
-        expert_name: str | None = None,
-        step_idx: int | None = None,
-    ) -> bool:
+    def _check_entry_drift(self, sig: torch.Tensor | None, ref_sig: torch.Tensor | None) -> bool:
+        if sig is None or ref_sig is None or sig.shape != ref_sig.shape:
+            return False
+        sig_cpu = sig.detach().to(device="cpu", dtype=torch.float32)
+        ref_cpu = ref_sig.detach().to(device="cpu", dtype=torch.float32)
+        denom = float(ref_cpu.abs().sum().item())
+        if denom < 1e-6:
+            return float((sig_cpu - ref_cpu).abs().sum().item()) < self.threshold * 1e-6
+        rel_drift = float((sig_cpu - ref_cpu).abs().sum().item()) / denom
+        return rel_drift < self.threshold
+
+    def _window_allows_reuse(self, *, expert_name: str | None = None, step_idx: int | None = None) -> bool:
         idx = self.step_index if step_idx is None else int(step_idx)
         if self.threshold <= 0.0:
             return False
@@ -162,17 +214,58 @@ class VaceHintStepCache:
             return False
         if self.last_expert_name is not None and expert_name != self.last_expert_name:
             return False
-        if self._cached_hints is None or self._cached_sig is None or sig is None:
-            return False
-        if sig.shape != self._cached_sig.shape:
-            return False
-        sig_cpu = sig.detach().to(device="cpu", dtype=torch.float32)
-        ref_cpu = self._cached_sig.detach().to(device="cpu", dtype=torch.float32)
-        denom = float(ref_cpu.abs().sum().item())
-        if denom < 1e-6:
-            return float((sig_cpu - ref_cpu).abs().sum().item()) < self.threshold * 1e-6
-        rel_drift = float((sig_cpu - ref_cpu).abs().sum().item()) / denom
-        return rel_drift < self.threshold
+        return True
+
+    def should_reuse(
+        self,
+        sig: torch.Tensor | None,
+        *,
+        expert_name: str | None = None,
+        step_idx: int | None = None,
+    ) -> bool:
+        with self._lock:
+            if not self._window_allows_reuse(expert_name=expert_name, step_idx=step_idx):
+                return False
+            if self._cached_hints is None or self._cached_sig is None:
+                return False
+            return self._check_entry_drift(sig, self._cached_sig)
+
+    def _store_entry(
+        self,
+        cache_key: tuple[str | None, tuple[Any, ...]],
+        sig: torch.Tensor | None,
+        hints: Any,
+        restore_dev: torch.device | None,
+        expert_name: str | None,
+    ) -> None:
+        sig_cpu = sig.detach().to(device="cpu", dtype=torch.float32).clone() if sig is not None else None
+        self._entries[cache_key] = (sig_cpu, hints, restore_dev)
+        self._entries.move_to_end(cache_key)
+        while len(self._entries) > self.max_entries:
+            self._entries.popitem(last=False)
+        self._cached_sig = sig_cpu
+        self._cached_hints = hints
+        self._cached_device = restore_dev
+        self.last_expert_name = expert_name
+
+    def _lookup_entry(
+        self,
+        cache_key: tuple[str | None, tuple[Any, ...]],
+        sig: torch.Tensor | None,
+        *,
+        expert_name: str | None,
+        step_idx: int,
+    ) -> tuple[bool, Any, torch.device | None]:
+        if not self._window_allows_reuse(expert_name=expert_name, step_idx=step_idx):
+            return False, None, None
+        entry = self._entries.get(cache_key)
+        if entry is None:
+            return False, None, None
+        ref_sig, hints, dev = entry
+        if hints is None or not self._check_entry_drift(sig, ref_sig):
+            return False, None, None
+        self._entries.move_to_end(cache_key)
+        return True, hints, dev
 
     def wrap_vace_forward(self, mod: Any, expert_name: str | None = None) -> bool:
         """Wrap ``mod.forward_vace`` or ComfyUI ``mod.vace_blocks`` if present; return True if installed."""
@@ -187,29 +280,29 @@ class VaceHintStepCache:
 
             def _wrapped_forward_vace(*args: Any, **kwargs: Any) -> Any:
                 sig = _extract_vace_signature(args, kwargs)
-                cur_step = cache.step_index
-                if cache.should_reuse(sig, expert_name=expert_name, step_idx=cur_step):
-                    cache.hits += 1
-                    cache.step_index += 1
-                    cache.last_expert_name = expert_name
-                    restore_dev = _infer_tree_device(args) or _infer_tree_device(kwargs) or cache._cached_device
-                    return _clone_hint_tree(cache._cached_hints, target_device=restore_dev)
+                bkey = _build_vace_branch_key(args, kwargs)
+                ckey = (expert_name, bkey)
+                with cache._lock:
+                    cur_step = cache.step_index
+                    hit, hints_cached, cached_dev = cache._lookup_entry(ckey, sig, expert_name=expert_name, step_idx=cur_step)
+                    if hit:
+                        cache.hits += 1
+                        cache.step_index += 1
+                        cache.last_expert_name = expert_name
+                        restore_dev = _infer_tree_device(args) or _infer_tree_device(kwargs) or cached_dev
+                        return _clone_hint_tree(hints_cached, target_device=restore_dev)
 
-                cache.misses += 1
                 out = orig(*args, **kwargs)
-                cache._cached_device = _infer_tree_device(out) or _infer_tree_device(args) or _infer_tree_device(kwargs)
+                restore_dev = _infer_tree_device(out) or _infer_tree_device(args) or _infer_tree_device(kwargs)
                 store_dev = torch.device("cpu") if cache.cpu_offload else None
-                cache._cached_hints = _clone_hint_tree(
-                    out,
-                    target_device=store_dev,
-                    pin_memory=cache.pin_cpu_cache,
-                )
-                cache._cached_sig = sig.detach().to(device="cpu", dtype=torch.float32).clone() if sig is not None else None
-                cache.last_expert_name = expert_name
-                cache.step_index += 1
+                stored = _clone_hint_tree(out, target_device=store_dev, pin_memory=cache.pin_cpu_cache)
+                with cache._lock:
+                    cache.misses += 1
+                    cache.step_index += 1
+                    cache._store_entry(ckey, sig, stored, restore_dev, expert_name)
                 return out
 
-            mod._orbit_vace_restore = ("method", had_instance_attr, saved_instance_attr)
+            mod._orbit_vace_restore = ("method", had_instance_attr, saved_instance_attr, None)
             mod._orbit_vace_wrapped = True
             mod.forward_vace = _wrapped_forward_vace
             return True
@@ -220,7 +313,15 @@ class VaceHintStepCache:
 
         cache = self
         restores: list[tuple[Any, bool, Any]] = []
-        step_ctx: dict[str, Any] = {"hit": False, "sig": None, "blocks": {}, "restore_dev": None}
+        tls = threading.local()
+        n_vace_blocks = len(vace_blocks)
+
+        def _get_step_ctx() -> dict[str, Any]:
+            ctx = getattr(tls, "step_ctx", None)
+            if ctx is None:
+                ctx = {"hit": False, "sig": None, "ckey": None, "blocks": {}, "restore_dev": None}
+                tls.step_ctx = ctx
+            return ctx
 
         for blk_idx, vb in enumerate(vace_blocks):
             orig_vb = getattr(vb, "forward", None)
@@ -232,52 +333,68 @@ class VaceHintStepCache:
 
             def _make_vb_wrapper(idx: int, fn: Any):
                 def _wrapped_vb(*args: Any, **kwargs: Any) -> Any:
+                    ctx = _get_step_ctx()
                     if idx == 0:
-                        # Prefer latent/timestep signature (x, e) for drift detection across steps.
-                        sig = _extract_vace_signature((), {k: kwargs[k] for k in ("x", "e") if k in kwargs})
-                        if sig is None:
-                            sig = _extract_vace_signature(args, kwargs)
-                        cur_step = cache.step_index
-                        if cache.should_reuse(sig, expert_name=expert_name, step_idx=cur_step) and isinstance(
-                            cache._cached_hints, dict
-                        ):
-                            cache.hits += 1
-                            cache.step_index += 1
-                            cache.last_expert_name = expert_name
-                            step_ctx["hit"] = True
-                            step_ctx["sig"] = sig
-                            step_ctx["blocks"] = cache._cached_hints
-                            step_ctx["restore_dev"] = (
-                                _infer_tree_device(args) or _infer_tree_device(kwargs) or cache._cached_device
+                        sig = _extract_vace_signature(args, kwargs)
+                        bkey = _build_vace_branch_key(args, kwargs)
+                        ckey = (expert_name, bkey)
+                        in_dev = _infer_tree_device(args) or _infer_tree_device(kwargs)
+                        with cache._lock:
+                            cur_step = cache.step_index
+                            hit, hints_cached, cached_dev = cache._lookup_entry(
+                                ckey, sig, expert_name=expert_name, step_idx=cur_step
                             )
-                        else:
-                            cache.misses += 1
-                            cache.step_index += 1
-                            cache.last_expert_name = expert_name
-                            step_ctx["hit"] = False
-                            step_ctx["sig"] = (
-                                sig.detach().to(device="cpu", dtype=torch.float32).clone() if sig is not None else None
-                            )
-                            step_ctx["blocks"] = {}
-                            step_ctx["restore_dev"] = _infer_tree_device(args) or _infer_tree_device(kwargs)
-                            cache._cached_hints = step_ctx["blocks"]
-                            cache._cached_sig = step_ctx["sig"]
+                            if hit and isinstance(hints_cached, dict):
+                                cache.hits += 1
+                                cache.step_index += 1
+                                cache.last_expert_name = expert_name
+                                ctx["hit"] = True
+                                ctx["sig"] = sig
+                                ctx["ckey"] = ckey
+                                ctx["blocks"] = hints_cached
+                                ctx["restore_dev"] = in_dev or cached_dev
+                            else:
+                                ctx["hit"] = False
+                                ctx["sig"] = sig
+                                ctx["ckey"] = ckey
+                                ctx["blocks"] = {}
+                                ctx["restore_dev"] = in_dev
 
-                    if step_ctx["hit"] and idx in step_ctx["blocks"]:
-                        return _clone_hint_tree(step_ctx["blocks"][idx], target_device=step_ctx["restore_dev"])
+                    if ctx["hit"] and idx in ctx["blocks"]:
+                        return _clone_hint_tree(ctx["blocks"][idx], target_device=ctx["restore_dev"])
 
-                    out = fn(*args, **kwargs)
-                    out_dev = _infer_tree_device(out)
-                    if out_dev is not None:
-                        cache._cached_device = out_dev
-                    elif cache._cached_device is None:
-                        cache._cached_device = step_ctx["restore_dev"]
-                    store_dev = torch.device("cpu") if cache.cpu_offload else None
-                    step_ctx["blocks"][idx] = _clone_hint_tree(
-                        out,
-                        target_device=store_dev,
-                        pin_memory=cache.pin_cpu_cache,
-                    )
+                    try:
+                        out = fn(*args, **kwargs)
+                    except BaseException:
+                        if not ctx["hit"]:
+                            ctx["blocks"] = {}
+                            ctx["ckey"] = None
+                        raise
+
+                    if not ctx["hit"]:
+                        out_dev = _infer_tree_device(out)
+                        if out_dev is not None:
+                            ctx["restore_dev"] = out_dev
+                        store_dev = torch.device("cpu") if cache.cpu_offload else None
+                        ctx["blocks"][idx] = _clone_hint_tree(
+                            out,
+                            target_device=store_dev,
+                            pin_memory=cache.pin_cpu_cache,
+                        )
+                        if idx == (n_vace_blocks - 1) and len(ctx["blocks"]) == n_vace_blocks and ctx["ckey"] is not None:
+                            committed_blocks = dict(ctx["blocks"])
+                            with cache._lock:
+                                cache.misses += 1
+                                cache.step_index += 1
+                                cache._store_entry(
+                                    ctx["ckey"],
+                                    ctx["sig"],
+                                    committed_blocks,
+                                    ctx["restore_dev"],
+                                    expert_name,
+                                )
+                            ctx["blocks"] = {}
+                            ctx["ckey"] = None
                     return out
 
                 return _wrapped_vb
@@ -286,7 +403,7 @@ class VaceHintStepCache:
 
         if not restores:
             return False
-        mod._orbit_vace_restore = ("blocks", restores)
+        mod._orbit_vace_restore = ("blocks", restores, tls)
         mod._orbit_vace_wrapped = True
         return True
 
@@ -297,18 +414,23 @@ class VaceHintStepCache:
         restore_spec = getattr(mod, "_orbit_vace_restore", None)
         if isinstance(restore_spec, tuple) and restore_spec:
             kind = restore_spec[0]
-            if kind == "method" and len(restore_spec) == 3:
-                _, had_instance_attr, saved_instance_attr = restore_spec
+            if kind == "method":
+                _, had_instance_attr, saved_instance_attr = restore_spec[:3]
                 if had_instance_attr:
                     mod.forward_vace = saved_instance_attr
                 else:
                     getattr(mod, "__dict__", {}).pop("forward_vace", None)
-            elif kind == "blocks" and len(restore_spec) == 2:
+            elif kind == "blocks":
                 for vb, had_attr, saved_attr in restore_spec[1]:
                     if had_attr:
                         vb.forward = saved_attr
                     else:
                         getattr(vb, "__dict__", {}).pop("forward", None)
+                if len(restore_spec) >= 3 and restore_spec[2] is not None and hasattr(restore_spec[2], "step_ctx"):
+                    try:
+                        restore_spec[2].step_ctx = None
+                    except Exception:
+                        pass
         getattr(mod, "__dict__", {}).pop("_orbit_vace_restore", None)
         getattr(mod, "__dict__", {}).pop("_orbit_vace_wrapped", None)
 
@@ -378,6 +500,7 @@ class Wan22DualExpertAdapter:
 
         self._active_name: Literal["high", "low"] | None = None
         self._active_streamer: FixedSlotBlockStreamer | None = None
+        self._forward_lock = threading.RLock()
         self._vace_cache = VaceHintStepCache(
             threshold=self.config.vace_stepcache_threshold,
             warmup_steps=self.config.vace_stepcache_warmup_steps,
@@ -446,7 +569,23 @@ class Wan22DualExpertAdapter:
         hi_bytes = _measure_module_tree_bytes(self.experts["high"])
         lo_bytes = _measure_module_tree_bytes(self.experts["low"])
         total_gib = float(hi_bytes + lo_bytes) / (1024.0**3)
-        return (total_gib + float(self.config.co_resident_reserve_gb)) <= float(self.config.vram_budget_gb)
+        reserve = float(self.config.co_resident_reserve_gb)
+        if (total_gib + reserve) > float(self.config.vram_budget_gb):
+            return False
+        if self.is_cuda and self.runtime.is_available():
+            try:
+                free_b, _ = self.runtime.mem_get_info(self.device)
+                needed_bytes = 0
+                if "high" not in self._resident_experts:
+                    needed_bytes += hi_bytes
+                if "low" not in self._resident_experts:
+                    needed_bytes += lo_bytes
+                needed_gib = float(needed_bytes) / (1024.0**3)
+                if (needed_gib + reserve) > (float(free_b) / (1024.0**3)):
+                    return False
+            except Exception:
+                pass
+        return True
 
     def select_expert(self, timestep: float | torch.Tensor) -> Literal["high", "low"]:
         t_val = float(timestep.reshape(-1)[0].item()) if torch.is_tensor(timestep) else float(timestep)
@@ -561,10 +700,32 @@ class Wan22DualExpertAdapter:
                 )
                 self._active_streamer = streamer
             else:
-                _move_module_to_device(mod, self.device)
-                self._active_streamer = None
-                if co_reside:
-                    self._resident_experts.add(target)
+                try:
+                    _move_module_to_device(mod, self.device)
+                    self._active_streamer = None
+                    if co_reside:
+                        self._resident_experts.add(target)
+                except RuntimeError as exc:
+                    if "out of memory" not in str(exc).lower():
+                        raise
+                    _move_module_to_device(mod, torch.device("cpu"))
+                    if co_reside and self._resident_experts:
+                        for other_name in list(self._resident_experts):
+                            _move_module_to_device(self.experts[other_name], torch.device("cpu"))
+                        self._resident_experts.clear()
+                    gc.collect()
+                    self.runtime.empty_cache()
+                    if n_blocks > 0 and keep < n_blocks:
+                        streamer = FixedSlotBlockStreamer(
+                            mod,
+                            keep_gpu_blocks=keep,
+                            device=self.device,
+                            pin_host=self.pin_host,
+                            pack_workers=int(self.config.pack_workers),
+                        )
+                        self._active_streamer = streamer
+                    else:
+                        raise
 
         self.vace_resident_bytes = vace_bytes if self.config.vace_keep_resident else 0
         if self.config.vace_stepcache_enabled:
@@ -578,45 +739,49 @@ class Wan22DualExpertAdapter:
             self.handoff_ms.append(round((time.perf_counter() - t0) * 1000.0, 2))
 
     def forward(self, timestep: float | torch.Tensor, *args: Any, **kwargs: Any) -> Any:
-        target = self.select_expert(timestep)
-        self._activate(target)
-        if target == "high":
-            self.high_steps += 1
-        else:
-            self.low_steps += 1
+        with self._forward_lock:
+            target = self.select_expert(timestep)
+            self._activate(target)
+            if target == "high":
+                self.high_steps += 1
+            else:
+                self.low_steps += 1
 
-        mod = self.experts[target]
-        st = self._active_streamer
-        out = mod(*args, **kwargs)
-        if st is not None and self.has_streams and st.keep < st.n_blocks and st.copy_stream is not None:
-            cur = self.runtime.current_stream(self.device)
-            if cur is not None:
-                cur.wait_stream(st.copy_stream)
-        return out
+            mod = self.experts[target]
+            st = self._active_streamer
+            out = mod(*args, **kwargs)
+            if st is not None and self.has_streams and st.keep < st.n_blocks and st.copy_stream is not None:
+                cur = self.runtime.current_stream(self.device)
+                if cur is not None:
+                    cur.wait_stream(st.copy_stream)
+            return out
 
     __call__ = forward
 
     def close(self) -> None:
-        if self._prefetch_future is not None:
-            try:
-                self._prefetch_future.result()
-            except Exception:
-                pass
-            self._prefetch_future = None
-        if self._prefetch_executor is not None:
-            self._prefetch_executor.shutdown(wait=True)
-            self._prefetch_executor = None
-        self._deactivate_current(evict_weights=True)
-        if self._resident_experts:
-            for exp_name in list(self._resident_experts):
-                mod = self.experts[exp_name]
-                VaceHintStepCache.restore_vace_forward(mod)
+        try:
+            if self._prefetch_future is not None:
+                try:
+                    self._prefetch_future.result()
+                except Exception:
+                    pass
+                self._prefetch_future = None
+            if self._prefetch_executor is not None:
+                self._prefetch_executor.shutdown(wait=True)
+                self._prefetch_executor = None
+            self._deactivate_current(evict_weights=True)
+            if self._resident_experts:
+                for exp_name in list(self._resident_experts):
+                    mod = self.experts[exp_name]
+                    VaceHintStepCache.restore_vace_forward(mod)
+                    if self.device.type != "cpu":
+                        _move_module_to_device(mod, torch.device("cpu"))
+                self._resident_experts.clear()
                 if self.device.type != "cpu":
-                    _move_module_to_device(mod, torch.device("cpu"))
-            self._resident_experts.clear()
-            if self.device.type != "cpu":
-                gc.collect()
-                self.runtime.empty_cache()
+                    gc.collect()
+                    self.runtime.empty_cache()
+        finally:
+            self._vace_cache.invalidate()
 
     def __enter__(self) -> "Wan22DualExpertAdapter":
         return self

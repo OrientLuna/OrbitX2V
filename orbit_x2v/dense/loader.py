@@ -13,6 +13,7 @@ import os
 import re
 import sys
 import threading
+import weakref
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -103,13 +104,28 @@ def validate_nvfp4_runtime(
     header_or_keys: Mapping[str, Any] | None,
     metadata: dict[str, Any] | None,
     unet_path: str = "",
+    *,
+    device: Any = None,
 ) -> None:
     """Validate comfy-kitchen NVFP4 support for NVFP4 diffusion checkpoints and warn on non-Blackwell GPUs."""
     keys = set(header_or_keys.keys()) if header_or_keys else set()
     meta = metadata or {}
     ckpt_label = Path(unet_path).name if unet_path else "checkpoint"
 
-    has_nvfp4_weights = any(k.endswith("._nvfp4_weight") or k.endswith(".weight_scale_2") for k in keys)
+    def _is_uint8_entry(k: str) -> bool:
+        if not header_or_keys:
+            return False
+        v = header_or_keys.get(k)
+        if isinstance(v, Mapping):
+            return str(v.get("dtype", "")).upper() in ("U8", "UINT8")
+        if torch.is_tensor(v):
+            return v.dtype == torch.uint8
+        return False
+
+    has_nvfp4_weights = any(k.endswith("._nvfp4_weight") for k in keys) or any(
+        k.endswith(".weight_scale_2") and _is_uint8_entry(k[: -len(".weight_scale_2")] + ".weight")
+        for k in keys
+    )
     qmeta_raw = meta.get("_quantization_metadata")
     if not has_nvfp4_weights and isinstance(qmeta_raw, (str, Mapping)):
         try:
@@ -140,7 +156,7 @@ def validate_nvfp4_runtime(
         from ..backends.runtime import KernelDispatcher
 
         if torch.cuda.is_available() and getattr(torch.version, "hip", None) is None:
-            cc = KernelDispatcher._cuda_compute_capability(None)
+            cc = KernelDispatcher._cuda_compute_capability(device)
             if cc is not None and cc < (10, 0):
                 logging.warning(
                     "[%s] NVFP4 checkpoint loaded on SM %d.%d (< SM 10.0 Blackwell); falling back to dequantized linear (slower). "
@@ -295,18 +311,20 @@ class SVDQuantLoRAReport:
 
 
 class LoRARequestContext:
-    """Thread/stream-scoped dynamic LoRA/delta/override container for read-only shared SVDQuant models."""
+    """Task/context-scoped dynamic LoRA/delta/override container for read-only shared SVDQuant models."""
 
     def __init__(self, *, inherit_module_adapters: bool = False) -> None:
         self.inherit_module_adapters = bool(inherit_module_adapters)
-        self._entries: dict[int, dict[str, Any]] = {}
-        self._tls = threading.local()
+        self._entries: dict[int, tuple[weakref.ref[SVDQuantBypassLinear], dict[str, Any]]] = {}
 
     def _entry(self, module: SVDQuantBypassLinear) -> dict[str, Any]:
-        return self._entries.setdefault(
-            id(module),
-            {"lora": [], "delta": [], "override": None},
-        )
+        key = id(module)
+        cur = self._entries.get(key)
+        if cur is not None and cur[0]() is module:
+            return cur[1]
+        state: dict[str, Any] = {"lora": [], "delta": [], "override": None}
+        self._entries[key] = (weakref.ref(module), state)
+        return state
 
     def bind(
         self,
@@ -352,24 +370,32 @@ class LoRARequestContext:
         return self
 
     def get_module_state(self, module: SVDQuantBypassLinear) -> dict[str, Any] | None:
-        return self._entries.get(id(module))
+        cur = self._entries.get(id(module))
+        if cur is None or cur[0]() is not module:
+            return None
+        return cur[1]
 
     def __enter__(self) -> "LoRARequestContext":
-        stack = getattr(self._tls, "token_stack", None)
-        if stack is None:
-            stack = []
-            self._tls.token_stack = stack
-        stack.append(_ACTIVE_LORA_REQUEST_CTX.set(self))
+        tok = _ACTIVE_LORA_REQUEST_CTX.set(self)
+        stack = _LORA_CTX_TOKEN_STACK.get()
+        _LORA_CTX_TOKEN_STACK.set((*stack, (id(self), tok)))
         return self
 
     def __exit__(self, *_: Any) -> None:
-        stack = getattr(self._tls, "token_stack", None)
-        if stack:
-            _ACTIVE_LORA_REQUEST_CTX.reset(stack.pop())
+        stack = _LORA_CTX_TOKEN_STACK.get()
+        for idx in range(len(stack) - 1, -1, -1):
+            owner_id, tok = stack[idx]
+            if owner_id == id(self):
+                _ACTIVE_LORA_REQUEST_CTX.reset(tok)
+                _LORA_CTX_TOKEN_STACK.set(stack[:idx] + stack[idx + 1 :])
+                return
 
 
 _ACTIVE_LORA_REQUEST_CTX: contextvars.ContextVar[LoRARequestContext | None] = contextvars.ContextVar(
     "orbit_x2v_lora_req_ctx", default=None
+)
+_LORA_CTX_TOKEN_STACK: contextvars.ContextVar[tuple[tuple[int, contextvars.Token[Any]], ...]] = contextvars.ContextVar(
+    "orbit_x2v_lora_tok_stack", default=()
 )
 
 
@@ -809,6 +835,10 @@ class SVDQuantBypassLinear(torch.nn.Module):
             lora_adapters = self._lora_adapters
             delta_adapters = self._delta_adapters
         else:
+            base_mod = object.__getattribute__(self, "_base_mod")
+            base_params = getattr(base_mod, "_parameters", None)
+            if isinstance(base_params, dict) and base_params.get("weight") is not self._parameters.get("weight"):
+                self._sync_base_tensors()
             req_state = req_ctx.get_module_state(self)
             base_lora = self._lora_adapters if req_ctx.inherit_module_adapters else []
             base_delta = self._delta_adapters if req_ctx.inherit_module_adapters else []
@@ -1465,6 +1495,7 @@ def apply_lora_to_svdquant_model(
     *,
     strength_model: float = 1.0,
     log_unmatched: bool = False,
+    source: str = "orbit",
 ) -> SVDQuantLoRAReport:
     """Attach LoRA/LoCon/LoHa/LoKr/DoRA/diff cleanly onto SVDQuantBypassLinear and quantized/plain Linear layers."""
     dm = getattr(getattr(model_patcher_or_dm, "model", model_patcher_or_dm), "diffusion_model", model_patcher_or_dm)
@@ -1638,7 +1669,7 @@ def apply_lora_to_svdquant_model(
                         strength=1.0,
                         out_slice=None,
                         swap_halves=swap_halves,
-                        source="orbit",
+                        source=source,
                     )
                     adapter_formats["dora"] = adapter_formats.get("dora", 0) + 1
                 else:
@@ -1655,7 +1686,7 @@ def apply_lora_to_svdquant_model(
                         strength=eff_strength,
                         out_slice=out_slice,
                         swap_halves=swap_halves,
-                        source="orbit",
+                        source=source,
                     )
                     adapter_formats["dora_lowrank_fallback"] = adapter_formats.get("dora_lowrank_fallback", 0) + 1
             else:
@@ -1666,7 +1697,7 @@ def apply_lora_to_svdquant_model(
                     strength=eff_strength,
                     out_slice=out_slice,
                     swap_halves=swap_halves,
-                    source="orbit",
+                    source=source,
                 )
                 fmt_label = "locon" if "mid" in pair else "lora"
                 adapter_formats[fmt_label] = adapter_formats.get(fmt_label, 0) + 1
@@ -1677,7 +1708,7 @@ def apply_lora_to_svdquant_model(
                     strength=eff_strength,
                     out_slice=out_slice,
                     swap_halves=swap_halves,
-                    source="orbit",
+                    source=source,
                 )
         elif fmt in ("loha", "lokr"):
             mod.add_delta_adapter(
@@ -1686,7 +1717,7 @@ def apply_lora_to_svdquant_model(
                 strength=eff_strength * float(pair["_materialized_alpha_scale"]),
                 out_slice=out_slice,
                 swap_halves=swap_halves,
-                source="orbit",
+                source=source,
             )
             adapter_formats[fmt] = adapter_formats.get(fmt, 0) + 1
         elif fmt == "diff":
@@ -1696,7 +1727,7 @@ def apply_lora_to_svdquant_model(
                 strength=eff_strength,
                 out_slice=out_slice,
                 swap_halves=swap_halves,
-                source="orbit",
+                source=source,
             )
             adapter_formats["diff"] = adapter_formats.get("diff", 0) + 1
 
