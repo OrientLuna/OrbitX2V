@@ -270,3 +270,113 @@ def test_comfy_style_vace_blocks_stepcache_and_restore() -> None:
         assert hi.vace_blocks[0].calls + lo.vace_blocks[0].calls == 3
     for vb in list(hi.vace_blocks) + list(lo.vace_blocks):
         assert "forward" not in vb.__dict__
+
+
+def test_vace_hint_stepcache_cpu_offload_and_auto_config() -> None:
+    torch.manual_seed(23)
+    hi = _ComfyStyleVaceWanModel(dim=16).eval()
+    lo = _ComfyStyleVaceWanModel(dim=16).eval()
+    cfg_tight = Wan22DualExpertConfig(
+        boundary_ratio=0.5,
+        vram_budget_gb=12.0,
+        keep_gpu_blocks=2,
+        mlp_chunk_size=0,
+        vace_stepcache_enabled=True,
+        vace_stepcache_threshold=0.10,
+        vace_stepcache_warmup_steps=1,
+        vace_stepcache_cooldown_steps=1,
+        vace_stepcache_cpu_offload="auto",
+    )
+    cfg_coresident = Wan22DualExpertConfig(
+        boundary_ratio=0.5,
+        vram_budget_gb=48.0,
+        mlp_chunk_size=0,
+        vace_stepcache_enabled=True,
+        vace_stepcache_cpu_offload="auto",
+    )
+    with Wan22DualExpertAdapter(hi, lo, cfg_coresident, device="cpu", pin_host=False, total_steps=4) as adp_big:
+        assert adp_big.stats["co_resident_enabled"] is True
+        assert adp_big.stats["vace_stepcache_cpu_offload"] is False
+
+    x = torch.ones(2, 16)
+    e0 = torch.ones(2, 16) * 2.0
+    vctx = torch.ones(2, 16)
+    with Wan22DualExpertAdapter(hi, lo, cfg_tight, device="cpu", pin_host=False, total_steps=4) as adp_small:
+        assert adp_small.stats["co_resident_enabled"] is False
+        assert adp_small.stats["vace_stepcache_cpu_offload"] is True
+        with torch.inference_mode():
+            out0 = adp_small.forward(900.0, x, e0, vctx)
+            out1 = adp_small.forward(800.0, x, e0 * 1.01, vctx)
+        assert adp_small.stats["vace_cache_hits"] == 1
+        assert adp_small.stats["vace_cache_misses"] == 1
+        assert isinstance(adp_small._vace_cache._cached_hints, dict)
+        assert all(t.device.type == "cpu" for tup in adp_small._vace_cache._cached_hints.values() for t in tup)
+        assert torch.allclose(out0, out1, atol=1e-5)
+
+    # Verify forward_vace explicit cpu_offload=True path as well
+    fv_model = _ToyVaceWanModel(dim=16, num_blocks=2, num_vace_blocks=2).eval()
+    c_explicit = VaceHintStepCache(threshold=0.10, warmup_steps=1, cooldown_steps=0, cpu_offload=True, pin_cpu_cache=False)
+    assert c_explicit.wrap_vace_forward(fv_model, expert_name="high") is True
+    with torch.inference_mode():
+        y0 = fv_model(x, vctx)
+        y1 = fv_model(x, vctx * 1.01)
+    assert c_explicit.misses == 1 and c_explicit.hits == 1
+    assert all(t.device.type == "cpu" for t in c_explicit._cached_hints)
+    assert torch.allclose(y0, y1, atol=1e-5)
+    VaceHintStepCache.restore_vace_forward(fv_model)
+
+
+def test_wan22_vace_registry_and_lora_mapper() -> None:
+    from orbit_x2v.plugins.model_registry import CheckpointSignature, Wan22FamilyPlugin, Wan22LoRAMapper
+
+    sig = CheckpointSignature(
+        keys=frozenset(
+            {
+                "blocks.0.self_attn.q.weight",
+                "blocks.0.cross_attn.k.weight",
+                "vace_blocks.0.self_attn.q.weight",
+                "vace_patch_embedding.weight",
+            }
+        ),
+        shapes={},
+        dtypes={},
+        metadata={},
+        total_bytes=16 * (1024**3),
+        num_blocks=40,
+        quant_formats=("fp8",),
+        has_svdquant_bypass=False,
+        has_heterogeneous_blocks=False,
+    )
+    plugin = Wan22FamilyPlugin()
+    assert plugin.match_signature(sig) == 0.92
+    assert plugin.detect_subvariant(sig) == "wan_vace_fp8"
+
+    # Without explicit num_blocks in signature, VACE defaults to 48 (40 main + 8 VACE)
+    sig_no_cnt = CheckpointSignature(
+        keys=frozenset(
+            {
+                "blocks.0.self_attn.q.weight",
+                "blocks.0.cross_attn.k.weight",
+                "vace_blocks.0.self_attn.q.weight",
+            }
+        ),
+        shapes={},
+        dtypes={},
+        metadata={},
+        total_bytes=16 * (1024**3),
+        num_blocks=0,
+        quant_formats=(),
+        has_svdquant_bypass=False,
+        has_heterogeneous_blocks=False,
+    )
+    assert plugin.build_workload_spec(sig_no_cnt).num_blocks == 48
+
+    mapper = Wan22LoRAMapper()
+    targets = {
+        "blocks.0.self_attn.q": torch.nn.Linear(16, 16),
+        "vace_blocks.3.self_attn.q": torch.nn.Linear(16, 16),
+        "vace_blocks.3.ffn.0": torch.nn.Linear(16, 32),
+    }
+    kmap = mapper.build_key_map(torch.nn.Module(), targets)
+    assert "vace_blocks.3.attn1.to_q" in kmap
+    assert "lora_unet_vace_blocks_3_ffn_net_0" in kmap

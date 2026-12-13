@@ -874,11 +874,15 @@ class Ltx2FamilyPlugin(ModelFamilyPlugin):
         )
 
 
+def _has_wan_vace_blocks(sig: CheckpointSignature) -> bool:
+    return any("vace_blocks." in k or "vace_patch_embedding." in k for k in sig.keys)
+
+
 class Wan22FamilyPlugin(ModelFamilyPlugin):
-    """Structural plugin for Wan2.1 / Wan2.2 dense / dual-expert DiT checkpoints."""
+    """Structural plugin for Wan2.1 / Wan2.2 dense, dual-expert, and VACE DiT checkpoints."""
 
     family_id = "wan22_dense"
-    display_name = "Wan2.1 / Wan2.2 Dense DiT"
+    display_name = "Wan2.1 / Wan2.2 Dense & VACE DiT"
     arch_type = "dense_dit"
     priority = 75
 
@@ -889,11 +893,12 @@ class Wan22FamilyPlugin(ModelFamilyPlugin):
         has_self = any(".self_attn." in k for k in sig.keys)
         has_cross = any(".cross_attn." in k for k in sig.keys)
         if has_self and has_cross and sig.num_blocks >= 24:
-            return 0.91
+            return 0.92 if _has_wan_vace_blocks(sig) else 0.91
         return 0.0
 
     def detect_subvariant(self, sig: CheckpointSignature) -> str:
-        return f"wan_{sig.quant_formats[0]}" if sig.quant_formats else "wan_dense_bf16"
+        prefix = "wan_vace_" if _has_wan_vace_blocks(sig) else "wan_"
+        return f"{prefix}{sig.quant_formats[0]}" if sig.quant_formats else f"{prefix}dense_bf16"
 
     def build_workload_spec(
         self,
@@ -903,13 +908,14 @@ class Wan22FamilyPlugin(ModelFamilyPlugin):
         height: int = 720,
         num_frames: int = 81,
     ) -> ModelWorkloadSpec:
+        has_vace = _has_wan_vace_blocks(sig)
         size_gib = max(0.1, round(sig.total_bytes / (1024.0**3), 3))
         return ModelWorkloadSpec(
             family_id=self.family_id,
             variant=self.detect_subvariant(sig),
             arch_type="dense_dit",
             unet_size_gib=size_gib,
-            num_blocks=sig.num_blocks or 40,
+            num_blocks=sig.num_blocks or (48 if has_vace else 40),
             text_encoder_size_gib=6.5,
             video_vae_size_gib=1.2,
             audio_vae_size_gib=0.0,
@@ -1276,7 +1282,7 @@ class Wan22LoRAMapper(LoRAMapperPlugin):
     ) -> dict[str, tuple[str, tuple[int, int] | None, bool]]:
         key_map: dict[str, tuple[str, tuple[int, int] | None, bool]] = {}
         pat = re.compile(
-            r"^(blocks\.\d+)\.(self_attn\.(?:q|k|v|o)|cross_attn\.(?:q|k|v|o|k_img|v_img)|ffn\.(?:0|2))$"
+            r"^((?:vace_)?blocks\.\d+)\.(self_attn\.(?:q|k|v|o)|cross_attn\.(?:q|k|v|o|k_img|v_img)|ffn\.(?:0|2))$"
         )
         direct_to_diff = {
             "self_attn.q": "attn1.to_q",
