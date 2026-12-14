@@ -115,6 +115,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "probe_bitsandbytes_support": (".encoder_runtime", "probe_bitsandbytes_support"),
     "resolve_encoder_quant_mode": (".encoder_runtime", "resolve_encoder_quant_mode"),
     "quantize_module_int8_weight_only": (".encoder_runtime", "quantize_module_int8_weight_only"),
+    "recommend_stage1_encoder": (".dense.text_encoder", "recommend_stage1_encoder"),
 }
 
 

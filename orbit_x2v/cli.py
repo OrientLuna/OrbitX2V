@@ -377,8 +377,10 @@ def _cmd_probe(args: argparse.Namespace) -> None:
             "candidates": [r.to_dict() for r in ranked],
         }
 
+    from .dense.text_encoder import recommend_stage1_encoder
     from .runtime_primitives import BACKEND_SUPPORT_STATUS
 
+    stage1_rec = recommend_stage1_encoder(hw)
     out: dict[str, Any] = {
         "hardware": hw.to_dict(),
         "backend_support_status": dict(BACKEND_SUPPORT_STATUS),
@@ -390,6 +392,7 @@ def _cmd_probe(args: argparse.Namespace) -> None:
             "model_families": list_model_families(),
             "lora_mappers": list_lora_mappers(),
         },
+        "recommended_stage1_encoder": stage1_rec,
         "recommendations": recommendations,
     }
     if checkpoint_info is not None:
@@ -440,6 +443,10 @@ def _cmd_probe(args: argparse.Namespace) -> None:
                     f"  -> {label}: paradigm={best['paradigm']} feasible={best['feasible']} "
                     f"oom_risk={best['oom_risk']} peak_vram={best['estimated_peak_vram_gib']} GiB"
                 )
+        print(
+            f"  stage1_encoder: mode={stage1_rec['recommended_mode']} -> {stage1_rec['recommended_encoder']} "
+            f"(workflow={stage1_rec['comfyui_workflow']})"
+        )
         if scanned is not None:
             print(f"  scanned_checkpoints ({len(scanned)} found under {scan_dir_arg}):")
             for entry in scanned:

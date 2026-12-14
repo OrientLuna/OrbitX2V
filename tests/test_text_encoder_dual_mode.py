@@ -15,6 +15,7 @@ from orbit_x2v.dense.text_encoder import (
     format_untemplated_h3_prompt,
     load_projection_artifact,
     project_donor_hidden_states,
+    recommend_stage1_encoder,
     save_dual_head_projection_artifact,
 )
 from orbit_x2v.plugins.hardware_probe import (
@@ -150,3 +151,38 @@ def test_dual_head_vision_ridge_routing_and_alignment(tmp_path: Path) -> None:
     assert metrics["text_tokens"] == 2
     assert float(metrics["cos_vision_mean"]) > 0.99
     assert float(metrics["cos_text_mean"]) > 0.99
+
+
+def test_recommend_stage1_encoder_for_12g_16g_and_uma() -> None:
+    rec_12 = recommend_stage1_encoder(_hw(12.0, ram_gib=32.0))
+    assert rec_12["recommended_mode"] == "lightweight_plato"
+    assert rec_12["preserve_fidelity"] is False
+    assert "minimini_h3_platos_key_qwen35_9b_12g.json" in rec_12["comfyui_workflow"]
+
+    rec_16 = recommend_stage1_encoder(_hw(16.0, ram_gib=32.0))
+    assert rec_16["recommended_mode"] == "fidelity_32b"
+    assert rec_16["preserve_fidelity"] is True
+
+    hw_uma = HardwareSnapshot(
+        backend="cuda",
+        vendor="nvidia",
+        topology_kind="single_uma",
+        devices=(
+            AcceleratorDevice(
+                vendor="nvidia",
+                backend="cuda",
+                index=0,
+                name="GB10",
+                vram_total_gib=120.0,
+                is_unified_memory=True,
+            ),
+        ),
+        host=HostMemorySnapshot(
+            ram_total_gib=128.0,
+            ram_available_gib=115.0,
+            effective_available_gib=115.0,
+            cpu_count_logical=20,
+        ),
+    )
+    rec_uma = recommend_stage1_encoder(hw_uma)
+    assert rec_uma["recommended_mode"] == "fidelity_32b"

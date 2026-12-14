@@ -491,6 +491,52 @@ def enforce_stage1_mode_policy(
     return dec
 
 
+def recommend_stage1_encoder(hw: HardwareSnapshot | None = None) -> dict[str, Any]:
+    """Recommend Stage-1 MiniMax-H3 encoder mode for detected VRAM/UMA hardware."""
+    hw_snap = hw if hw is not None else probe_hardware(measure_bandwidth=False)
+    is_uma = getattr(hw_snap, "topology_kind", "") == "single_uma" or any(
+        bool(getattr(d, "is_unified_memory", False)) for d in getattr(hw_snap, "devices", ())
+    )
+    devs = getattr(hw_snap, "devices", ()) or ()
+    max_vram_gib = max((float(d.vram_total_gib) for d in devs), default=0.0)
+    avail_ram_gib = float(getattr(getattr(hw_snap, "host", None), "effective_available_gib", 0.0) or 0.0)
+
+    if not is_uma and 0.0 < max_vram_gib <= 12.5:
+        return {
+            "recommended_mode": "lightweight_plato",
+            "preserve_fidelity": False,
+            "recommended_encoder": (
+                "Plato's Key (Qwen3.5-9B + pk_lora_vision INT8 streaming, 8.55-8.90 GiB; "
+                "or Qwen3.5-2B BF16, 3.53-4.18 GiB)"
+            ),
+            "comfyui_workflow": "example_workflows/ui/minimini_h3_platos_key_qwen35_9b_12g.json",
+            "max_vram_gib": round(max_vram_gib, 2),
+            "available_ram_gib": round(avail_ram_gib, 2),
+            "reason": (
+                "Qwen3-VL-32B NVFP4-AWQ (~14.61 GiB) exceeds <=12 GB discrete VRAM. "
+                "In ComfyUI `OrbitX2VLoadTextEncoder`, set mode='lightweight_plato' and preserve_fidelity=False "
+                "(leaving donor_model_path/projection_path blank for auto-discovery under ComfyUI/models/text_encoders/), "
+                "or drag `minimini_h3_platos_key_qwen35_9b_12g.json` directly into ComfyUI. "
+                "/ <=12 GB 独显无法装入 14.6 GiB 32B 编码器，请在 OrbitX2VLoadTextEncoder 将 mode 设为 lightweight_plato "
+                "且 preserve_fidelity=False（路径留空可自动扫描），或直接拖入 minimini_h3_platos_key_qwen35_9b_12g.json。"
+            ),
+        }
+
+    return {
+        "recommended_mode": "fidelity_32b",
+        "preserve_fidelity": True,
+        "recommended_encoder": "Qwen3-VL-32B NVFP4-AWQ (unload_after_encode='auto')",
+        "comfyui_workflow": "example_workflows/ui/minimini_h3_fl2va_16g.json",
+        "max_vram_gib": round(max_vram_gib, 2),
+        "available_ram_gib": round(avail_ram_gib, 2),
+        "reason": (
+            "16 GB+ / UMA hardware supports full-fidelity Qwen3-VL-32B Stage-1 encoding with "
+            "automatic Stage-2 anti-overlap admission. "
+            "/ 16 GB+ 或 UMA 环境可直接运行保真 32B 编码器并由 Stage-2 动态准入防重叠。"
+        ),
+    }
+
+
 def format_untemplated_h3_prompt(prompt: str, *, num_images: int = 0) -> str:
     """Format MiniMax-H3 prompt without chat template, splicing `<Picture i>: ` placeholders."""
     if num_images <= 0:
