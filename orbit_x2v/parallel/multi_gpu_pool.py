@@ -43,6 +43,10 @@ class DenseJob:
     step_cache_warmup: int = 4
     step_cache_tail: int = 3
     step_cache_max_skips: int = 2
+    step_cache_mode: str = "residual_k0"
+    step_cache_video_damping: float = 0.0
+    step_cache_audio_damping: float = 0.25
+    step_cache_offload_to_cpu: bool | None = None
     parallel_workers: int = 8
     ffmpeg_preset: str = "fast"
 

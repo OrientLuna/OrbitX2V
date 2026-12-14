@@ -71,6 +71,25 @@ def _to_i64(val: int) -> int:
     return val - 0x10000000000000000 if val >= 0x8000000000000000 else val
 
 
+def _accum_splitmix(
+    h1: torch.Tensor,
+    h2: torch.Tensor,
+    vals: torch.Tensor,
+    off: int,
+    idx_mix_t: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, int]:
+    m = int(vals.numel())
+    if m == 0:
+        return h1, h2, off
+    pos = torch.arange(off + 1, off + m + 1, device=vals.device, dtype=torch.int64)
+    mix1 = torch.bitwise_xor(vals, pos * _SM_C1 + idx_mix_t) * _SM_C2
+    mix1 = torch.bitwise_xor(mix1, torch.bitwise_right_shift(mix1, 30))
+    h1 = h1 + mix1.sum(dtype=torch.int64)
+    mix2 = torch.bitwise_xor((vals + pos) * _SM_C3, pos * _SM_C1 - idx_mix_t)
+    h2 = h2 + mix2.sum(dtype=torch.int64)
+    return h1, h2, off + m
+
+
 def _inference_device_bit_fingerprint(t: torch.Tensor, idx: int) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute a pair of 64-bit SplitMix integer bit-fingerprints on the tensor's own device in bounded chunks."""
     with torch.no_grad():
@@ -80,6 +99,25 @@ def _inference_device_bit_fingerprint(t: torch.Tensor, idx: int) -> tuple[torch.
         off = 0
         idx_mix = _to_i64(idx * _SM_C1)
         idx_mix_t = torch.tensor(idx_mix, dtype=torch.int64, device=dev)
+
+        # Fast zero-copy path for contiguous non-complex CUDA tensors: hash packed 64-bit words in 16 MiB chunks.
+        if dev.type == "cuda" and t.is_contiguous() and (t.ndim == 0 or t.stride(-1) == 1) and not t.is_complex():
+            raw_u8 = t.reshape(-1).view(torch.uint8)
+            if raw_u8.data_ptr() % 8 == 0:
+                n_bytes = int(raw_u8.numel())
+                n_words = n_bytes // 8
+                if n_words > 0:
+                    words = raw_u8[: n_words * 8].view(torch.int64)
+                    max_words = 2_097_152
+                    for w_off in range(0, n_words, max_words):
+                        chunk_w = words[w_off : w_off + max_words]
+                        h1, h2, off = _accum_splitmix(h1, h2, chunk_w, off, idx_mix_t)
+                rem = n_bytes % 8
+                if rem > 0:
+                    tail_vals = raw_u8[n_words * 8 :].to(torch.int64)
+                    h1, h2, off = _accum_splitmix(h1, h2, tail_vals, off, idx_mix_t)
+                return h1, h2
+
         for chunk in _iter_bounded_chunks(t):
             if chunk.is_complex():
                 chunk = torch.view_as_real(chunk).reshape(-1)
@@ -92,14 +130,7 @@ def _inference_device_bit_fingerprint(t: torch.Tensor, idx: int) -> tuple[torch.
                 vals = torch.bitwise_and(chunk.view(torch.int32).to(torch.int64), 0xFFFFFFFF)
             else:
                 vals = chunk.view(torch.int64)
-            m = int(vals.numel())
-            pos = torch.arange(off + 1, off + m + 1, device=dev, dtype=torch.int64)
-            mix1 = torch.bitwise_xor(vals, pos * _SM_C1 + idx_mix_t) * _SM_C2
-            mix1 = torch.bitwise_xor(mix1, torch.bitwise_right_shift(mix1, 30))
-            h1 = h1 + mix1.sum(dtype=torch.int64)
-            mix2 = torch.bitwise_xor((vals + pos) * _SM_C3, pos * _SM_C1 - idx_mix_t)
-            h2 = h2 + mix2.sum(dtype=torch.int64)
-            off += m
+            h1, h2, off = _accum_splitmix(h1, h2, vals, off, idx_mix_t)
         return h1, h2
 
 
@@ -169,7 +200,15 @@ class StepCacheStats:
 
 
 class DenseStepCache:
-    """First-block residual DiT step cache with explicit `_mod_gate` in-place anti-aliasing clone."""
+    """First-block residual DiT step cache with explicit `_mod_gate` in-place anti-aliasing clone.
+
+    Optional `mode="liteca_experimental"` adapts AdaLN low-rank gate basis projection and
+    regularized Test-Time Correction (TTC) ideas from `samynhn/LiteCa` (arXiv:2612.06318,
+    Apache-2.0) while preserving `mode="residual_k0"` as the unchanged default.
+    Optional `mode="taylorseer_r1"` adds non-uniform sigma-coordinate damped first-order
+    residual extrapolation (`history_from_full_steps_only=True`) with independent video
+    and audio damping while preserving `mode="residual_k0"` as the unchanged default.
+    """
 
     def __init__(
         self,
@@ -180,17 +219,40 @@ class DenseStepCache:
         tail_steps: int = 3,
         max_consecutive_skips: int = 2,
         total_steps: int | None = None,
+        mode: str = "residual_k0",
+        video_rank: int = 1,
+        audio_rank: int = 0,
+        ttc: bool = True,
+        ridge_lambda: float = 1e-3,
+        offload_cache_to_cpu: bool | None = None,
+        video_damping: float = 0.5,
+        audio_damping: float = 0.25,
     ) -> None:
         self.dm = model_patcher.model.diffusion_model if hasattr(model_patcher, "model") else model_patcher
         self._adapter: BlockSequenceProtocol = resolve_block_sequence_adapter(self.dm)
         if self._adapter.block_count() <= 0:
             raise ValueError(f"DenseStepCache requires non-empty transformer blocks on {type(self.dm).__name__}")
 
+        if mode not in ("residual_k0", "liteca_experimental", "taylorseer_r1"):
+            raise ValueError(
+                f"Unsupported DenseStepCache mode {mode!r}; expected 'residual_k0', 'liteca_experimental', or 'taylorseer_r1'"
+            )
+        if float(ridge_lambda) <= 0.0:
+            raise ValueError(f"ridge_lambda must be > 0, got {ridge_lambda}")
+
         self.thresh = float(thresh)
         self.warmup_steps = max(1, int(warmup_steps))
         self.tail_steps = max(0, int(tail_steps))
         self.max_consecutive_skips = max(0, int(max_consecutive_skips))
         self.default_total_steps = int(total_steps) if total_steps is not None else None
+        self.mode = str(mode)
+        self.video_rank = max(0, int(video_rank))
+        self.audio_rank = max(0, int(audio_rank))
+        self.ttc = bool(ttc)
+        self.ridge_lambda = float(ridge_lambda)
+        self.offload_cache_to_cpu = None if offload_cache_to_cpu is None else bool(offload_cache_to_cpu)
+        self.video_damping = float(video_damping)
+        self.audio_damping = float(audio_damping)
 
         model_obj = getattr(model_patcher, "model", None)
         try:
@@ -333,6 +395,8 @@ class DenseStepCache:
                 "steps_total": 0,
                 "steps_cached": 0,
                 "weight_sig": None,
+                "liteca": None,
+                "taylor": None,
             }
         states[branch_key] = st
         while len(states) > self._max_branch_states:
@@ -342,6 +406,8 @@ class DenseStepCache:
             old_st = states.pop(old_k)
             old_st["prev_b0"] = None
             old_st["cached_residual"] = None
+            old_st["liteca"] = None
+            old_st["taylor"] = None
         return st
 
     def _resolve_branch_key(self, transformer_options: dict[str, Any] | None) -> Any:
@@ -402,6 +468,8 @@ class DenseStepCache:
                 st["prev_b0"] = None
                 st["cached_residual"] = None
                 st["consec_skips"] = 0
+                st["liteca"] = None
+                st["taylor"] = None
             st["prev_sigma"] = cur_sigma
             idx = int((sigmas.float().to(cur_sigma_t.device) - cur_sigma).abs().argmin().item())
             total = int(sigmas.numel()) - 1
@@ -409,6 +477,8 @@ class DenseStepCache:
                 st["prev_b0"] = None
                 st["cached_residual"] = None
                 st["consec_skips"] = 0
+                st["liteca"] = None
+                st["taylor"] = None
             return idx, total
 
         idx = int(st["call_idx"])
@@ -425,36 +495,292 @@ class DenseStepCache:
         rope_freqs: Any,
         transformer_options: dict[str, Any],
         layout: Any = None,
+        gate_sink: dict[str, list[torch.Tensor]] | None = None,
     ):
         opts = transformer_options if transformer_options is not None else {}
         patches_replace = opts.get("patches_replace", {})
         blocks_replace = patches_replace.get("dit", {})
         opts["block_index"] = idx
-        if ("double_block", idx) in blocks_replace:
-            def block_wrap(args):
-                return {
-                    "img": block(
-                        args["img"],
-                        args["t_emb"],
-                        args["mod_segments"],
-                        args["rope_freqs"],
-                        transformer_options=args["transformer_options"],
-                        attention=args.get("attention"),
-                    )
-                }
+        hook_handle = None
+        if gate_sink is not None and hasattr(block, "adaln_proj") and isinstance(getattr(block, "adaln_proj", None), torch.nn.Module):
+            v_row = gate_sink.get("_v_row")
+            a_row = gate_sink.get("_a_row")
 
-            return blocks_replace[("double_block", idx)](
-                {
-                    "img": h,
-                    "t_emb": t_emb,
-                    "mod_segments": mod_segments,
-                    "rope_freqs": rope_freqs,
-                    "layout": layout if layout is not None else opts.get("minimax_h3_layout"),
-                    "transformer_options": opts,
-                },
-                {"original_block": block_wrap},
-            )["img"]
-        return block(h, t_emb, mod_segments, rope_freqs, transformer_options=opts)
+            def _adaln_gate_hook(_mod: Any, _inp: Any, out: Any) -> None:
+                if not isinstance(out, (tuple, list)) or len(out) < 6:
+                    return
+                g_msa, g_mlp = out[2], out[5]
+                if not isinstance(g_msa, torch.Tensor) or not isinstance(g_mlp, torch.Tensor):
+                    return
+                if v_row is not None:
+                    gv_msa = g_msa[v_row.long()].float().mean(dim=0) if isinstance(v_row, torch.Tensor) else g_msa[int(v_row)].float()
+                    gv_mlp = g_mlp[v_row.long()].float().mean(dim=0) if isinstance(v_row, torch.Tensor) else g_mlp[int(v_row)].float()
+                    gate_sink["video"].append(gv_msa.detach())
+                    gate_sink["video"].append(gv_mlp.detach())
+                if a_row is not None:
+                    ga_msa = g_msa[a_row.long()].float().mean(dim=0) if isinstance(a_row, torch.Tensor) else g_msa[int(a_row)].float()
+                    ga_mlp = g_mlp[a_row.long()].float().mean(dim=0) if isinstance(a_row, torch.Tensor) else g_mlp[int(a_row)].float()
+                    gate_sink["audio"].append(ga_msa.detach())
+                    gate_sink["audio"].append(ga_mlp.detach())
+
+            hook_handle = block.adaln_proj.register_forward_hook(_adaln_gate_hook)
+        try:
+            if ("double_block", idx) in blocks_replace:
+                def block_wrap(args):
+                    return {
+                        "img": block(
+                            args["img"],
+                            args["t_emb"],
+                            args["mod_segments"],
+                            args["rope_freqs"],
+                            transformer_options=args["transformer_options"],
+                            attention=args.get("attention"),
+                        )
+                    }
+
+                return blocks_replace[("double_block", idx)](
+                    {
+                        "img": h,
+                        "t_emb": t_emb,
+                        "mod_segments": mod_segments,
+                        "rope_freqs": rope_freqs,
+                        "layout": layout if layout is not None else opts.get("minimax_h3_layout"),
+                        "transformer_options": opts,
+                    },
+                    {"original_block": block_wrap},
+                )["img"]
+            return block(h, t_emb, mod_segments, rope_freqs, transformer_options=opts)
+        finally:
+            if hook_handle is not None:
+                hook_handle.remove()
+
+    @staticmethod
+    def _extract_stream_meta(
+        layout: Any,
+        mod_segments: Any,
+        seq_len: int,
+    ) -> tuple[dict[str, tuple[int, int]], dict[str, Any]]:
+        spans: dict[str, tuple[int, int]] = {}
+        rows: dict[str, Any] = {}
+        segs = getattr(layout, "segments", None) if layout is not None else None
+        if segs:
+            for a, b, kind in segs:
+                if kind in ("video", "audio") and kind not in spans:
+                    spans[kind] = (int(a), int(b))
+                    if mod_segments:
+                        for ma, mb, row in mod_segments:
+                            if ma == a and mb == b:
+                                rows[kind] = row
+                                break
+        if not spans:
+            spans["video"] = (0, int(seq_len))
+        return spans, rows
+
+    @staticmethod
+    def _fit_stream_liteca(
+        b0_slice: torch.Tensor,
+        res_slice: torch.Tensor,
+        gates: list[torch.Tensor] | None,
+        prev_res_slice: torch.Tensor | None,
+        *,
+        rank: int,
+        ttc: bool,
+        ridge_lambda: float,
+        store_on_cpu: bool = False,
+    ) -> dict[str, Any] | None:
+        if rank <= 0 or b0_slice.ndim < 2 or res_slice.shape != b0_slice.shape:
+            return None
+        b0_2d = b0_slice.reshape(-1, b0_slice.shape[-1]).float()
+        res_2d = res_slice.reshape(-1, res_slice.shape[-1]).float()
+        n_tok, d_hid = b0_2d.shape
+        if n_tok <= 0 or d_hid <= 0:
+            return None
+        if not (torch.isfinite(b0_2d).all() and torch.isfinite(res_2d).all()):
+            return None
+
+        if gates:
+            g_mat = torch.stack([g.float().reshape(-1) for g in gates], dim=0).to(device=res_2d.device)
+        else:
+            step = max(1, n_tok // 256)
+            g_mat = res_2d[::step]
+        if not torch.isfinite(g_mat).all():
+            return None
+
+        k_eff = min(int(rank), g_mat.shape[0], g_mat.shape[1])
+        if k_eff <= 0:
+            return None
+        try:
+            _, _, vh = torch.linalg.svd(g_mat, full_matrices=False)
+        except RuntimeError:
+            return None
+        vk = vh[:k_eff].contiguous()  # [K, D] FP32
+        if not torch.isfinite(vk).all():
+            return None
+
+        z_a = b0_2d @ vk.T  # [N, K]
+        y_a = res_2d @ vk.T  # [N, K]
+        y_a_norm = float(y_a.norm().item())
+
+        w_slope: torch.Tensor | None = None
+        if ttc:
+            ones = torch.ones((n_tok, 1), dtype=torch.float32, device=z_a.device)
+            z_aug = torch.cat([z_a, ones], dim=1)  # [N, K+1]
+            eye = torch.eye(k_eff + 1, dtype=torch.float32, device=z_a.device)
+            gram = z_aug.T @ z_aug + float(ridge_lambda) * eye
+            rhs = z_aug.T @ y_a
+            try:
+                w_aug = torch.linalg.solve(gram, rhs)  # [K+1, K]
+            except RuntimeError:
+                w_aug = None
+            if w_aug is not None and torch.isfinite(w_aug).all():
+                w_slope = w_aug[:k_eff].contiguous()
+
+        delta_rk_proj: torch.Tensor | None = None
+        if prev_res_slice is not None and prev_res_slice.shape == res_slice.shape:
+            prev_2d = prev_res_slice.reshape(-1, res_slice.shape[-1]).float().to(device=res_2d.device)
+            if torch.isfinite(prev_2d).all():
+                delta_rk_proj = ((res_2d - prev_2d) @ vk.T).detach().clone()
+
+        target_dev = torch.device("cpu") if store_on_cpu else res_2d.device
+        return {
+            "vk": vk.detach().to(device=target_dev).clone(),
+            "z_a": z_a.detach().to(device=target_dev).clone(),
+            "y_a_norm": y_a_norm,
+            "w_slope": w_slope.detach().to(device=target_dev).clone() if w_slope is not None else None,
+            "delta_rk_proj": delta_rk_proj.detach().to(device=target_dev).clone() if delta_rk_proj is not None else None,
+            "n_tok": n_tok,
+            "d_hid": d_hid,
+        }
+
+    def _should_offload_cache_to_cpu(self, dm_self: Any) -> bool:
+        if self.offload_cache_to_cpu is not None:
+            return self.offload_cache_to_cpu
+        return getattr(dm_self, "_orbit_block_streamer", None) is not None
+
+    def _apply_liteca_correction(
+        self,
+        st: dict[str, Any],
+        b0_snap: torch.Tensor,
+        base_res: torch.Tensor,
+    ) -> torch.Tensor:
+        liteca_state = st.get("liteca")
+        prev_b0 = st.get("prev_b0")
+        if not isinstance(liteca_state, dict) or prev_b0 is None or prev_b0.shape != b0_snap.shape:
+            return b0_snap + base_res
+        if not torch.isfinite(b0_snap).all():
+            return b0_snap + base_res
+
+        spans: dict[str, tuple[int, int]] = liteca_state.get("spans", {})
+        streams: dict[str, dict[str, Any]] = liteca_state.get("streams", {})
+        if not streams:
+            return b0_snap + base_res
+
+        corr_res = base_res.clone()
+        seq_axis = 0 if b0_snap.ndim == 2 else 1
+        for stream_name, meta in streams.items():
+            span = spans.get(stream_name)
+            if span is None:
+                continue
+            a, b = span
+            slc = (slice(a, b),) if seq_axis == 0 else (slice(None), slice(a, b))
+            b0_sub = b0_snap[slc]
+            b0_2d = b0_sub.reshape(-1, b0_sub.shape[-1]).float()
+            if b0_2d.shape[0] != meta["n_tok"] or b0_2d.shape[1] != meta["d_hid"]:
+                continue
+
+            vk = meta["vk"].to(device=b0_2d.device, dtype=torch.float32)
+            delta_y: torch.Tensor | None = None
+            w_slope = meta.get("w_slope")
+            if self.ttc and w_slope is not None:
+                z_a = meta["z_a"].to(device=b0_2d.device, dtype=torch.float32)
+                w_dev = w_slope.to(device=b0_2d.device, dtype=torch.float32)
+                z_t = b0_2d @ vk.T
+                delta_y = (z_t - z_a) @ w_dev
+            elif not self.ttc and meta.get("delta_rk_proj") is not None:
+                # K>0 without TTC: first-order rank-K trajectory advance in AdaLN gate subspace
+                delta_y = 0.5 * meta["delta_rk_proj"].to(device=b0_2d.device, dtype=torch.float32)
+
+            if delta_y is None or not torch.isfinite(delta_y).all():
+                continue
+            max_allow = max(1e-3, 2.0 * float(meta.get("y_a_norm", 0.0)))
+            if float(delta_y.norm().item()) > max_allow:
+                continue
+
+            delta_full = (delta_y @ vk).reshape(b0_sub.shape).to(dtype=corr_res.dtype, device=corr_res.device)
+            if torch.isfinite(delta_full).all():
+                corr_res[slc] = corr_res[slc] + delta_full
+
+        return b0_snap + corr_res
+
+    def _apply_taylorseer_r1(
+        self,
+        st: dict[str, Any],
+        b0_snap: torch.Tensor,
+        base_res: torch.Tensor,
+        cur_sigma: float,
+    ) -> torch.Tensor:
+        t_st = st.get("taylor")
+        if not isinstance(t_st, dict):
+            return b0_snap + base_res
+        prev_res = t_st.get("prev_res")
+        prev_sigma = t_st.get("prev_sigma")
+        last_sigma = t_st.get("last_sigma")
+        spans: dict[str, tuple[int, int]] = t_st.get("spans", {})
+        if (
+            prev_res is None
+            or prev_sigma is None
+            or last_sigma is None
+            or not spans
+            or not torch.isfinite(b0_snap).all()
+        ):
+            return b0_snap + base_res
+        denom = float(last_sigma) - float(prev_sigma)
+        if abs(denom) < 1e-8:
+            return b0_snap + base_res
+        ratio = max(-1.0, min(1.0, (float(cur_sigma) - float(last_sigma)) / denom))
+        if ratio == 0.0:
+            return b0_snap + base_res
+
+        seq_axis = 0 if base_res.ndim == 2 else 1
+        active: list[tuple[str, float, int, int, torch.Tensor]] = []
+        for stream_name, damp in (("video", self.video_damping), ("audio", self.audio_damping)):
+            if damp == 0.0 or stream_name not in spans:
+                continue
+            a, b = spans[stream_name]
+            if b <= a:
+                continue
+            if isinstance(prev_res, dict):
+                prev_sub = prev_res.get(stream_name)
+            elif isinstance(prev_res, torch.Tensor) and prev_res.shape == base_res.shape:
+                slc = (slice(a, b),) if seq_axis == 0 else (slice(None), slice(a, b))
+                prev_sub = prev_res[slc]
+            else:
+                prev_sub = None
+            if prev_sub is None or int(prev_sub.shape[seq_axis]) != (b - a):
+                continue
+            active.append((stream_name, float(damp), a, b, prev_sub))
+
+        if not active:
+            return b0_snap + base_res
+
+        out = b0_snap + base_res
+        chunk_tokens = 1024
+        for _stream_name, damp, a, b, prev_sub in active:
+            coef = damp * ratio
+            for off in range(0, b - a, chunk_tokens):
+                end = min(b - a, off + chunk_tokens)
+                out_slc = (slice(a + off, a + end),) if seq_axis == 0 else (slice(None), slice(a + off, a + end))
+                loc_slc = (slice(off, end),) if seq_axis == 0 else (slice(None), slice(off, end))
+                prev_c = prev_sub[loc_slc].to(device=base_res.device, dtype=torch.float32)
+                base_c = base_res[out_slc].float()
+                b0_c = b0_snap[out_slc].float()
+                if not (torch.isfinite(prev_c).all() and torch.isfinite(base_c).all()):
+                    return b0_snap + base_res
+                corr_c = base_c + coef * (base_c - prev_c)
+                if not torch.isfinite(corr_c).all():
+                    return b0_snap + base_res
+                out[out_slc] = (b0_c + corr_c).to(dtype=base_res.dtype)
+        return out
 
     def _prepare_step_state(
         self,
@@ -471,6 +797,8 @@ class DenseStepCache:
                     _st["cached_residual"] = None
                     _st["consec_skips"] = 0
                     _st["weight_sig"] = None
+                    _st["liteca"] = None
+                    _st["taylor"] = None
         self._tls.last_weight_sig = cur_weight_sig
 
         branch_key = self._resolve_branch_key(transformer_options)
@@ -508,7 +836,13 @@ class DenseStepCache:
         with self._lock:
             self._stats.steps_total += 1
             self._stats.steps_cached += 1
-        return b0_snap + st["cached_residual"].to(device=b0_snap.device, dtype=b0_snap.dtype)
+        base_res = st["cached_residual"].to(device=b0_snap.device, dtype=b0_snap.dtype)
+        if self.mode == "liteca_experimental":
+            return self._apply_liteca_correction(st, b0_snap, base_res)
+        if self.mode == "taylorseer_r1":
+            cur_sigma = float(st["prev_sigma"]) if st.get("prev_sigma") is not None else -float(step_idx)
+            return self._apply_taylorseer_r1(st, b0_snap, base_res, cur_sigma)
+        return b0_snap + base_res
 
     def _commit_step(
         self,
@@ -518,15 +852,81 @@ class DenseStepCache:
         step_idx: int,
         total_steps: int | None,
         cur_weight_sig: tuple[Any, ...],
+        *,
+        layout: Any = None,
+        mod_segments: Any = None,
+        gate_sink: dict[str, Any] | None = None,
+        offload_to_cpu: bool | None = None,
     ) -> torch.Tensor:
         is_final_step = total_steps is not None and step_idx >= max(0, total_steps - 1)
         if is_final_step:
             st["prev_b0"] = None
             st["cached_residual"] = None
             st["weight_sig"] = None
+            st["liteca"] = None
+            st["taylor"] = None
         else:
-            st["prev_b0"] = b0_snap
-            st["cached_residual"] = (h_tail - b0_snap).detach().clone()
+            prev_res = st.get("cached_residual")
+            res_full = (h_tail - b0_snap).detach().clone()
+            do_offload = self._should_offload_cache_to_cpu(self.dm) if offload_to_cpu is None else bool(offload_to_cpu)
+            if self.mode == "liteca_experimental":
+                seq_axis = 0 if res_full.ndim == 2 else 1
+                seq_len = int(res_full.shape[seq_axis])
+                spans, _ = self._extract_stream_meta(layout, mod_segments, seq_len)
+                streams: dict[str, dict[str, Any]] = {}
+                for stream_name, rank_val in (("video", self.video_rank), ("audio", self.audio_rank)):
+                    if rank_val <= 0 or stream_name not in spans:
+                        continue
+                    a, b = spans[stream_name]
+                    slc = (slice(a, b),) if seq_axis == 0 else (slice(None), slice(a, b))
+                    prev_sub = prev_res[slc] if (prev_res is not None and prev_res.shape == res_full.shape) else None
+                    meta = self._fit_stream_liteca(
+                        b0_snap[slc],
+                        res_full[slc],
+                        gate_sink.get(stream_name) if gate_sink else None,
+                        prev_sub,
+                        rank=rank_val,
+                        ttc=self.ttc,
+                        ridge_lambda=self.ridge_lambda,
+                        store_on_cpu=do_offload,
+                    )
+                    if meta is not None:
+                        streams[stream_name] = meta
+                st["liteca"] = {"spans": spans, "streams": streams}
+                st["taylor"] = None
+            elif self.mode == "taylorseer_r1":
+                st["liteca"] = None
+                seq_axis = 0 if res_full.ndim == 2 else 1
+                seq_len = int(res_full.shape[seq_axis])
+                spans, _ = self._extract_stream_meta(layout, mod_segments, seq_len)
+                cur_sigma = float(st["prev_sigma"]) if st.get("prev_sigma") is not None else -float(step_idx)
+                prev_t = st.get("taylor")
+                prev_anchor_sigma = prev_t.get("last_sigma") if isinstance(prev_t, dict) else None
+                prev_slices: dict[str, torch.Tensor] | None = None
+                if prev_res is not None and prev_res.shape == res_full.shape and spans:
+                    prev_slices = {}
+                    for stream_name, damp in (("video", self.video_damping), ("audio", self.audio_damping)):
+                        if damp == 0.0 or stream_name not in spans:
+                            continue
+                        a, b = spans[stream_name]
+                        if b <= a:
+                            continue
+                        slc = (slice(a, b),) if seq_axis == 0 else (slice(None), slice(a, b))
+                        sub = prev_res[slc].detach().clone()
+                        if do_offload and sub.device.type != "cpu":
+                            sub = sub.cpu()
+                        prev_slices[stream_name] = sub
+                st["taylor"] = {
+                    "prev_res": prev_slices,
+                    "prev_sigma": prev_anchor_sigma,
+                    "last_sigma": cur_sigma,
+                    "spans": spans,
+                }
+            else:
+                st["liteca"] = None
+                st["taylor"] = None
+            st["prev_b0"] = b0_snap.detach().cpu() if (do_offload and b0_snap.device.type != "cpu") else b0_snap
+            st["cached_residual"] = res_full.detach().cpu() if (do_offload and res_full.device.type != "cpu") else res_full
             st["weight_sig"] = cur_weight_sig
         st["consec_skips"] = 0
         with self._lock:
@@ -577,11 +977,22 @@ class DenseStepCache:
         with dev_ctx:
             device = h.device
             rope_freqs = mm_model.rope_rotation_table(dm_self.rope_freqs(layout.position_ids, device), h.dtype)
+            gate_sink: dict[str, Any] | None = None
+            if self.mode == "liteca_experimental":
+                seq_len = int(h.shape[0] if h.ndim == 2 else h.shape[1])
+                _, stream_rows = self._extract_stream_meta(layout, mod_segments, seq_len)
+                gate_sink = {
+                    "video": [],
+                    "audio": [],
+                    "_v_row": stream_rows.get("video"),
+                    "_a_row": stream_rows.get("audio"),
+                }
+
             if streamer is not None:
                 b0_out = streamer.run_single_block(
                     0,
                     lambda idx, blk: self._run_block_single(
-                        blk, idx, h, t_emb, mod_segments, rope_freqs, transformer_options, layout=layout
+                        blk, idx, h, t_emb, mod_segments, rope_freqs, transformer_options, layout=layout, gate_sink=gate_sink
                     ),
                 )
                 prefetch_queue = None
@@ -592,7 +1003,7 @@ class DenseStepCache:
                 # Always run block 0 faithfully to measure relative dynamics
                 comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, blocks_list[0], malloc_scope="block")
                 b0_out = self._run_block_single(
-                    blocks_list[0], 0, h, t_emb, mod_segments, rope_freqs, transformer_options, layout=layout
+                    blocks_list[0], 0, h, t_emb, mod_segments, rope_freqs, transformer_options, layout=layout, gate_sink=gate_sink
                 )
 
             # CRITICAL: `_mod_gate` mutates `h` in place across blocks[1:]. Clone b0_out NOW before tail executes!
@@ -613,7 +1024,7 @@ class DenseStepCache:
                 def _run_tail(idx: int, blk: Any) -> None:
                     nonlocal h_tail
                     h_tail = self._run_block_single(
-                        blk, idx, h_tail, t_emb, mod_segments, rope_freqs, transformer_options, layout=layout
+                        blk, idx, h_tail, t_emb, mod_segments, rope_freqs, transformer_options, layout=layout, gate_sink=gate_sink
                     )
 
                 streamer.step_blocks(_run_tail, start_idx=1)
@@ -624,11 +1035,22 @@ class DenseStepCache:
                     blk = blocks_list[idx]
                     comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, blk, malloc_scope="block")
                     h_tail = self._run_block_single(
-                        blk, idx, h_tail, t_emb, mod_segments, rope_freqs, transformer_options, layout=layout
+                        blk, idx, h_tail, t_emb, mod_segments, rope_freqs, transformer_options, layout=layout, gate_sink=gate_sink
                     )
                 comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, None, malloc_scope="block")
 
-            return self._commit_step(st, b0_snap, h_tail, step_idx, total_steps, cur_weight_sig)
+            return self._commit_step(
+                st,
+                b0_snap,
+                h_tail,
+                step_idx,
+                total_steps,
+                cur_weight_sig,
+                layout=layout,
+                mod_segments=mod_segments,
+                gate_sink=gate_sink,
+                offload_to_cpu=self._should_offload_cache_to_cpu(dm_self),
+            )
 
     def install(self) -> "DenseStepCache":
         if not self._installed:
@@ -671,6 +1093,14 @@ def install_dense_step_cache(
     tail_steps: int = 3,
     max_consecutive_skips: int = 2,
     total_steps: int | None = None,
+    mode: str = "residual_k0",
+    video_rank: int = 1,
+    audio_rank: int = 0,
+    ttc: bool = True,
+    ridge_lambda: float = 1e-3,
+    offload_cache_to_cpu: bool | None = None,
+    video_damping: float = 0.5,
+    audio_damping: float = 0.25,
 ) -> DenseStepCache:
     """Install and return an active `DenseStepCache` handle on `model_patcher`."""
     return DenseStepCache(
@@ -680,4 +1110,12 @@ def install_dense_step_cache(
         tail_steps=tail_steps,
         max_consecutive_skips=max_consecutive_skips,
         total_steps=total_steps,
+        mode=mode,
+        video_rank=video_rank,
+        audio_rank=audio_rank,
+        ttc=ttc,
+        ridge_lambda=ridge_lambda,
+        offload_cache_to_cpu=offload_cache_to_cpu,
+        video_damping=video_damping,
+        audio_damping=audio_damping,
     ).install()

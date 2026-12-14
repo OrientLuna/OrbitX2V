@@ -9,6 +9,7 @@ from enum import Enum
 import mmap
 import os
 import types
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Sequence
@@ -422,6 +423,33 @@ def _direct_module_has_tensors(mod: torch.nn.Module) -> bool:
     return False
 
 
+def _first_module_device(mod: torch.nn.Module) -> torch.device | None:
+    """Return device of the first tensor (including QuantizedTensor._qdata) in ``mod``."""
+    mods_fn = getattr(mod, "modules", None)
+    iterable = mods_fn() if callable(mods_fn) else (mod,)
+    for sub in iterable:
+        for p in getattr(sub, "_parameters", {}).values():
+            if p is None:
+                continue
+            d = getattr(p, "data", p)
+            if _is_quantized_tensor(d):
+                q = getattr(d, "_qdata", None)
+                if torch.is_tensor(q):
+                    return q.device
+            elif torch.is_tensor(d):
+                return d.device
+        for b in getattr(sub, "_buffers", {}).values():
+            if b is None:
+                continue
+            if _is_quantized_tensor(b):
+                q = getattr(b, "_qdata", None)
+                if torch.is_tensor(q):
+                    return q.device
+            elif torch.is_tensor(b):
+                return b.device
+    return None
+
+
 class StreamingGranularity(str, Enum):
     """Scheduling unit granularity for :class:`FixedSlotBlockStreamer`."""
 
@@ -538,6 +566,10 @@ def _move_module_to_device(mod: torch.nn.Module, device: torch.device) -> None:
         w_ov = getattr(sub, "_weight_override", None)
         if torch.is_tensor(w_ov) and w_ov.device != device:
             sub._weight_override = w_ov.to(device=device)
+        if hasattr(sub, "_sync_base_tensors"):
+            sub._sync_base_tensors()
+        if hasattr(sub, "_invalidate_bypass_caches"):
+            sub._invalidate_bypass_caches()
 
 
 class FixedSlotBlockStreamer:
@@ -554,12 +586,18 @@ class FixedSlotBlockStreamer:
         pack_workers: int | None = None,
         granularity: StreamingGranularity | str = StreamingGranularity.BLOCK,
         linear_group_size: int = 4,
+        auto_rebind: bool = True,
+        strict_residency: bool = False,
     ) -> None:
         self.dm = dm
         self.keep = max(0, int(keep_gpu_blocks))
         self.align_bytes = int(align_bytes)
         self.granularity = StreamingGranularity(granularity)
         self.linear_group_size = max(1, int(linear_group_size))
+        self.auto_rebind = bool(auto_rebind)
+        self.strict_residency = bool(strict_residency)
+        self._rebind_count = 0
+        self._residency_hook_handle: Any = None
         self._adapter: BlockSequenceProtocol = resolve_block_sequence_adapter(dm)
         self._block_container_attrs = self._adapter.child_container_attrs()
         self._blocks_attr = self._adapter.container_attrs[0]
@@ -761,6 +799,12 @@ class FixedSlotBlockStreamer:
             if self.keep < self.n_blocks:
                 self._install_generic_block_hooks()
         dm._orbit_block_streamer = self
+        if hasattr(dm, "register_forward_pre_hook") and callable(dm.register_forward_pre_hook):
+            def _residency_pre_hook(_mod, _inputs) -> None:
+                self.ensure_resident()
+                return None
+
+            self._residency_hook_handle = dm.register_forward_pre_hook(_residency_pre_hook)
 
     def _move_ungrouped_subtree_to_device(self, blk: torch.nn.Module, covered_subs: set[int]) -> None:
         """Move tensors on block-level scaffolding outside grouped leaves to ``self.device``."""
@@ -866,6 +910,7 @@ class FixedSlotBlockStreamer:
                 streamer._active_group_id = None
                 if blk_idx + 1 == n_blocks:
                     streamer._prefetched_group_id = None
+                    streamer.restore_host_refs()
                 return output
 
             return _post
@@ -894,6 +939,180 @@ class FixedSlotBlockStreamer:
             "block_mode_arena_bytes": block_mode_arena_bytes,
             "slot_savings_bytes": max(0, block_mode_arena_bytes - arena_bytes) if self.slot_arenas else 0,
             "pinned_host": bool(getattr(self, "pinned_host", False)),
+            "rebind_count": int(getattr(self, "_rebind_count", 0)),
+        }
+
+    def _same_device(self, dev: torch.device | None) -> bool:
+        if dev is None:
+            return True
+        if dev.type != self.device.type:
+            return False
+        if self.device.type == "cuda" and self.device.index is not None and dev.index is not None:
+            return dev.index == self.device.index
+        return True
+
+    def _binding_shares_arena(self, obj: Any, arena: torch.Tensor) -> bool:
+        d = getattr(obj, "data", obj)
+        if _is_quantized_tensor(d):
+            q = getattr(d, "_qdata", None)
+            t = q if torch.is_tensor(q) else d
+        else:
+            t = d
+        if not torch.is_tensor(t):
+            return True
+        if not self._same_device(t.device):
+            return False
+        try:
+            return int(t.untyped_storage().data_ptr()) == int(arena.untyped_storage().data_ptr())
+        except Exception:
+            return False
+
+    def _check_slot_bindings_ok(self, *, fast: bool = False) -> bool:
+        if self.keep >= self.n_blocks or not self.slot_arenas or len(self.slot_arenas) < 2:
+            return True
+        bmap = self.slot_bindings if self.granularity == StreamingGranularity.BLOCK else self.group_slot_bindings
+        if not bmap:
+            return False
+        keys = sorted(bmap.keys())
+        if fast and len(keys) > 2:
+            keys = [keys[0], keys[-1]]
+        for key in keys:
+            pair = bmap.get(key)
+            if not pair or len(pair) < 2:
+                return False
+            for slot in (0, 1):
+                for _sub, kind_slot, _name, obj in pair[slot]:
+                    if kind_slot in ("param", "buffer"):
+                        if not self._binding_shares_arena(obj, self.slot_arenas[slot]):
+                            return False
+                        if fast:
+                            break
+        return True
+
+    def verify_residency(self) -> dict[str, Any]:
+        """Verify non-block scaffolding, resident prefix blocks, slot arenas, and slot bindings remain valid on ``self.device``."""
+        evicted_non_block: list[str] = []
+        evicted_blocks: list[int] = []
+        for name, child in self.dm.named_children():
+            if name not in self._block_container_attrs:
+                if not self._same_device(_first_module_device(child)):
+                    evicted_non_block.append(name)
+        for pname, p in self.dm._parameters.items():
+            if p is not None and not self._same_device(getattr(getattr(p, "data", p), "device", None)):
+                evicted_non_block.append(f"param:{pname}")
+        for bname, buf in self.dm._buffers.items():
+            if buf is not None and not self._same_device(getattr(buf, "device", None)):
+                evicted_non_block.append(f"buffer:{bname}")
+
+        res_n = min(self.keep, self.n_blocks)
+        for i in range(res_n):
+            if not self._same_device(_first_module_device(self._blocks[i])):
+                evicted_blocks.append(i)
+
+        slot_ok = all(self._same_device(a.device) for a in self.slot_arenas)
+        slot_bindings_ok = self._check_slot_bindings_ok(fast=False)
+        ok = not evicted_non_block and not evicted_blocks and slot_ok and slot_bindings_ok
+        return {
+            "ok": bool(ok),
+            "device": str(self.device),
+            "evicted_non_block": evicted_non_block,
+            "evicted_blocks": evicted_blocks,
+            "slot_arenas_ok": bool(slot_ok),
+            "slot_bindings_ok": bool(slot_bindings_ok),
+            "rebind_count": int(getattr(self, "_rebind_count", 0)),
+        }
+
+    def ensure_resident(self, *, rebind: bool | None = None) -> dict[str, Any]:
+        """Fast O(1) residency check; auto-rebind or raise RuntimeError if an external loader evicted blocks."""
+        if self.device.type == "cpu":
+            return {"ok": True, "rebound": False, "rebind_count": int(self._rebind_count)}
+
+        res_n = min(self.keep, self.n_blocks)
+        fast_evicted = False
+        if res_n > 0:
+            if not self._same_device(_first_module_device(self._blocks[0])) or not self._same_device(
+                _first_module_device(self._blocks[res_n - 1])
+            ):
+                fast_evicted = True
+        if not fast_evicted:
+            non_blocks = [c for n, c in self.dm.named_children() if n not in self._block_container_attrs]
+            if non_blocks:
+                if not self._same_device(_first_module_device(non_blocks[0])) or not self._same_device(
+                    _first_module_device(non_blocks[-1])
+                ):
+                    fast_evicted = True
+        if not fast_evicted and self.slot_arenas:
+            if not all(self._same_device(a.device) for a in self.slot_arenas):
+                fast_evicted = True
+        if not fast_evicted and not self._check_slot_bindings_ok(fast=True):
+            fast_evicted = True
+
+        if not fast_evicted:
+            return {"ok": True, "rebound": False, "rebind_count": int(self._rebind_count)}
+
+        report = self.verify_residency()
+        if report["ok"]:
+            return {"ok": True, "rebound": False, "rebind_count": int(self._rebind_count)}
+
+        do_rebind = self.auto_rebind if rebind is None else bool(rebind)
+        if self.strict_residency or not do_rebind:
+            raise RuntimeError(
+                f"FixedSlotBlockStreamer residency lost on {self.device}: "
+                f"evicted_blocks={report['evicted_blocks']} evicted_non_block={report['evicted_non_block']} "
+                f"slot_arenas_ok={report['slot_arenas_ok']} slot_bindings_ok={report['slot_bindings_ok']}"
+            )
+
+        with self.runtime.device_context(self.device):
+            if report["evicted_non_block"]:
+                for name, child in self.dm.named_children():
+                    if name not in self._block_container_attrs:
+                        _move_module_to_device(child, self.device)
+                for pname, p in list(self.dm._parameters.items()):
+                    if p is not None:
+                        moved = _move_tensor_obj(p.data, self.device)
+                        if moved is not p.data:
+                            self.dm._parameters[pname] = torch.nn.Parameter(moved, requires_grad=False)
+                for bname, buf in list(self.dm._buffers.items()):
+                    if buf is not None:
+                        moved = _move_tensor_obj(buf, self.device)
+                        if moved is not buf:
+                            self.dm._buffers[bname] = moved
+            for idx in report["evicted_blocks"]:
+                _move_module_to_device(self._blocks[idx], self.device)
+            if self.keep < self.n_blocks and self.slot_bytes > 0:
+                if not report["slot_arenas_ok"] or not self.slot_arenas:
+                    self.slot_arenas = [
+                        torch.empty(self.slot_bytes, dtype=torch.uint8, device=self.device),
+                        torch.empty(self.slot_bytes, dtype=torch.uint8, device=self.device),
+                    ]
+                if self.slot_arenas and (not report["slot_arenas_ok"] or not report["slot_bindings_ok"]):
+                    if self.granularity == StreamingGranularity.BLOCK:
+                        for i in range(self.keep, self.n_blocks):
+                            self.slot_bindings[i] = self._build_block_slot_bindings(self._block_specs[i])
+                    else:
+                        for gid in range(len(self._stream_groups)):
+                            self.group_slot_bindings[gid] = self._build_block_slot_bindings(self._group_specs[gid])
+                if report["evicted_non_block"] or report["evicted_blocks"] or not report["slot_bindings_ok"]:
+                    self.restore_host_refs()
+            self._prefetched_idx = None
+            self._active_group_id = None
+            self._prefetched_group_id = None
+
+        self._rebind_count += 1
+        warnings.warn(
+            f"FixedSlotBlockStreamer auto-rebound evicted modules to {self.device} "
+            f"(evicted_blocks={len(report['evicted_blocks'])}, evicted_non_block={report['evicted_non_block']}, "
+            f"slot_bindings_ok={report['slot_bindings_ok']}, rebind_count={self._rebind_count}).",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return {
+            "ok": True,
+            "rebound": True,
+            "evicted_blocks": report["evicted_blocks"],
+            "evicted_non_block": report["evicted_non_block"],
+            "slot_bindings_ok": report["slot_bindings_ok"],
+            "rebind_count": int(self._rebind_count),
         }
 
     def _install_generic_block_hooks(self) -> None:
@@ -937,6 +1156,7 @@ class FixedSlotBlockStreamer:
                             streamer.ev_compute_done[slot].record(compute_stream)
                 if blk_idx + 1 == n_blocks:
                     streamer._prefetched_idx = None
+                    streamer.restore_host_refs()
                 return output
 
             return _post
@@ -1197,6 +1417,8 @@ class FixedSlotBlockStreamer:
                 setattr(sub, name, list(obj) if isinstance(obj, list) else obj)
             if hasattr(sub, "_sync_base_tensors") and id(sub) not in synced:
                 sub._sync_base_tensors()
+                if hasattr(sub, "_invalidate_bypass_caches"):
+                    sub._invalidate_bypass_caches()
                 synced.add(id(sub))
 
     def _build_block_slot_bindings(
@@ -1315,17 +1537,22 @@ class FixedSlotBlockStreamer:
 
     def step_blocks(self, run_fn, *, start_idx: int = 0) -> None:
         """Execute run_fn(block_idx, block) for blocks[start_idx:] with 2-slot double-buffered prefetch."""
+        self.ensure_resident()
         start = max(0, int(start_idx))
         first_stream = max(self.keep, start)
         if self.granularity != StreamingGranularity.BLOCK:
-            with self.runtime.device_context(self.device):
-                compute_stream = self.runtime.current_stream(self.device) if self.has_streams else None
-                for i in range(start, self.n_blocks):
-                    run_fn(i, self._blocks[i])
-                if self.has_streams and compute_stream is not None:
-                    if self.copy_stream is not None:
-                        compute_stream.wait_stream(self.copy_stream)
-                    compute_stream.synchronize()
+            try:
+                with self.runtime.device_context(self.device):
+                    compute_stream = self.runtime.current_stream(self.device) if self.has_streams else None
+                    for i in range(start, self.n_blocks):
+                        run_fn(i, self._blocks[i])
+                    if self.has_streams and compute_stream is not None:
+                        if self.copy_stream is not None:
+                            compute_stream.wait_stream(self.copy_stream)
+                        compute_stream.synchronize()
+            finally:
+                if self.keep < self.n_blocks:
+                    self.restore_host_refs()
             return
         with self.runtime.device_context(self.device):
             compute_stream = self.runtime.current_stream(self.device) if self.has_streams else None
@@ -1358,6 +1585,9 @@ class FixedSlotBlockStreamer:
                     if compute_stream is not None:
                         compute_stream.synchronize()
                 raise
+            finally:
+                if self.keep < self.n_blocks:
+                    self.restore_host_refs()
 
     def _run_blocks_streamed(self, h, t_emb, mod_segments, layout, transformer_options):
         if self._orig_run_blocks is not None and self.keep < self.n_blocks and not self.slot_arenas:
@@ -1366,16 +1596,6 @@ class FixedSlotBlockStreamer:
         import comfy.ldm.minimax.model as mm_model
 
         opts = transformer_options if transformer_options is not None else {}
-        if self.granularity != StreamingGranularity.BLOCK:
-            with self.runtime.device_context(self.device):
-                compute_stream = self.runtime.current_stream(self.device) if self.has_streams else None
-                for i in range(start, self.n_blocks):
-                    run_fn(i, self._blocks[i])
-                if self.has_streams and compute_stream is not None:
-                    if self.copy_stream is not None:
-                        compute_stream.wait_stream(self.copy_stream)
-                    compute_stream.synchronize()
-            return
         with self.runtime.device_context(self.device):
             rope_freqs = mm_model.rope_rotation_table(self.dm.rope_freqs(layout.position_ids, h.device), h.dtype)
             blocks_replace = opts.get("patches_replace", {}).get("dit", {})
@@ -1414,6 +1634,12 @@ class FixedSlotBlockStreamer:
             return h
 
     def close(self) -> None:
+        if getattr(self, "_residency_hook_handle", None) is not None:
+            try:
+                self._residency_hook_handle.remove()
+            except Exception:
+                pass
+            self._residency_hook_handle = None
         for handle in getattr(self, "_generic_hook_handles", ()):
             try:
                 handle.remove()

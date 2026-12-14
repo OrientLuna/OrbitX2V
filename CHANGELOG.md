@@ -2,6 +2,18 @@
 
 All notable changes to **OrbitX2V (`orbit-x2v`)** are documented in this file.
 
+## [0.5.4] - 2026-12-14
+
+### Fixed & Hardened
+- **`SVDQuantBypassLinear` `QuantizedTensor` Parameter Preservation (`dense/loader.py`)**: Preserved `comfy_kitchen` `QuantizedTensor` weights directly inside `_parameters["weight"]` instead of casting through `register_parameter`, resolving `TypeError` across `W4A8+SVDQ32`, `Mixed-W6W4+SVDQ32`, and `NVFP4+SVDQ32` checkpoints.
+- **`FixedSlotBlockStreamer` Residency Recovery (`dense/streaming.py`)**: Enabled `auto_rebind=True` by default with a `register_forward_pre_hook(ensure_resident)`, `_first_module_device()` checks, and `_sync_base_tensors()` / `_invalidate_bypass_caches()` during device moves so multi-stage unload/reload cycles in 16 GB ComfyUI never hit stale CPU/CUDA slot bindings.
+- **Standalone DiT Guard Against Mis-Loaded LoRA / PTD Files (`dense/loader.py`)**: Added `_raise_if_adapter_checkpoint` to fail fast at header inspection before heavy weight allocation when a LoRA or PTD step-indexed adapter file is mistakenly passed as a base DiT checkpoint.
+
+### Added
+- **Wave-4 Verified Derivatives & Compatibility Matrix (`docs/COMPATIBILITY_MATRIX.md`, `configs/`)**:
+  - Added validated CLI presets (`minimini_h3_fastomni_16g.json`, `minimini_h3_triprism_16g.json`, `minimini_h3_nvfp4_16g.json`) and updated E2E metrics for **`OrientLuna/MiniMini-H3-FastOmni`** (`12.09 GiB` W4A8+SVDQ32 Distilled, `13.19–14.16 GiB` on 16G), **`OrientLuna/MiniMini-H3-TriPrism`** (`13.05 GiB` Mixed-W6W4+SVDQ32 Distilled, `14.03–14.32 GiB` on 16G), **`OrientLuna/MiniMini-H3-NVFP4`** (Blackwell `5060 Ti 16G` `12.00–13.78 GiB`), and **`OrientLuna/MiniMini-LTX2.5-22B`** (`8.70–14.51 GiB` on `5060 Ti 16G` at `1024p`).
+- **`DenseStepCache` Residual Damping & Disaggregated Pipeline Primitives (`dense/step_cache.py`, `parallel/disaggregated_pipeline.py`)**: Added `step_cache_mode`, `video_damping`, `audio_damping`, and `offload_cache_to_cpu` options in `MiniMaxH3Runner` plus multi-GPU `UlyssesSP` / disaggregated pipeline helpers.
+
 ## [0.5.3] - 2026-12-13
 
 ### Added

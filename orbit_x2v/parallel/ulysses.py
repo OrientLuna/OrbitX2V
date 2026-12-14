@@ -220,3 +220,38 @@ def estimate_sp_comm_overhead_ms(
         "est_comm_ms_per_step": round(comm_ms, 2),
         "est_20step_comm_s": round((comm_ms * 20.0) / 1000.0, 3),
     }
+
+
+def should_enable_ulysses_sp(
+    *,
+    seq_len: int,
+    hidden_dim: int = 7168,
+    sp_degree: int = 2,
+    num_blocks: int = 50,
+    interconnect_gbps: float = 6.65,
+    single_gpu_step_s: float = 1.72,
+    dtype_bytes: int = 2,
+    min_speedup_ratio: float = 1.10,
+) -> tuple[bool, dict[str, float]]:
+    """Gate Ulysses SP using exact remote wire volume ``4*S*H*b*L*(P-1)/P^2`` vs compute budget.
+
+    On Dual RTX 4090 over PCIe PHB (measured ~6.65 GB/s per direction), 832x480x64 (S=17200)
+    transmits ~12.33 GB/rank/step (~1.85s comm > ~1.72s compute), so SP=2 is gated OFF.
+    """
+    if int(sp_degree) <= 1 or float(single_gpu_step_s) <= 0.0:
+        return False, {"sp_degree": float(sp_degree), "est_remote_comm_s": 0.0, "est_sp_step_s": float(single_gpu_step_s), "est_speedup": 1.0}
+
+    p = float(sp_degree)
+    remote_bytes = 4.0 * ((p - 1.0) / (p * p)) * float(seq_len) * float(hidden_dim) * float(dtype_bytes) * float(num_blocks)
+    bw_bytes_s = max(1e6, float(interconnect_gbps) * 1e9)
+    est_comm_s = remote_bytes / bw_bytes_s
+    est_sp_step_s = (float(single_gpu_step_s) / p) + est_comm_s
+    est_speedup = float(single_gpu_step_s) / max(est_sp_step_s, 1e-6)
+    allow = bool(est_speedup >= float(min_speedup_ratio))
+    return allow, {
+        "sp_degree": p,
+        "remote_bytes_gb_per_rank": round(remote_bytes / 1e9, 3),
+        "est_remote_comm_s": round(est_comm_s, 4),
+        "est_sp_step_s": round(est_sp_step_s, 4),
+        "est_speedup": round(est_speedup, 4),
+    }

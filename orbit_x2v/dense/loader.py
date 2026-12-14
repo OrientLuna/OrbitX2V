@@ -1339,6 +1339,45 @@ def _reinit_pruned_diffusion_model(
     )
 
 
+def _raise_if_adapter_checkpoint(
+    mapping: dict[str, Any],
+    metadata: dict[str, Any] | None,
+    unet_path: str,
+    *,
+    is_header: bool,
+) -> None:
+    """Reject LoRA / PTD step-indexed LoRA adapters with an explicit message before heavy loading."""
+    meta_dict = metadata or {}
+    tensor_keys = [k for k in mapping.keys() if k != "__metadata__"]
+    if not tensor_keys:
+        return
+    has_ptd_hops = "ptd_num_hops" in meta_dict
+    has_ptd_3d = False
+    for k in tensor_keys:
+        if not k.endswith(".lora_down"):
+            continue
+        v = mapping[k]
+        if is_header and isinstance(v, dict) and len(v.get("shape") or ()) == 3:
+            has_ptd_3d = True
+            break
+        if not is_header and torch.is_tensor(v) and v.ndim == 3:
+            has_ptd_3d = True
+            break
+    if has_ptd_hops or has_ptd_3d:
+        raise ValueError(
+            f"{unet_path} is a PTD step-indexed LoRA adapter (ptd_num_hops={meta_dict.get('ptd_num_hops')}, "
+            f"lora_rank={meta_dict.get('lora_rank')}, tensors={len(tensor_keys)}), not a standalone diffusion base model."
+        )
+    lora_keys = sum(
+        1 for k in tensor_keys if any(pat in k for pat in (".lora_down", ".lora_up", ".lora_A", ".lora_B"))
+    )
+    if lora_keys * 2 >= len(tensor_keys):
+        raise ValueError(
+            f"{unet_path} appears to be a LoRA adapter file ({lora_keys}/{len(tensor_keys)} LoRA keys), "
+            "not a standalone diffusion base model."
+        )
+
+
 def load_pruned_diffusion_model(
     unet_path: str | Path,
     model_options: dict[str, Any] | None = None,
@@ -1365,6 +1404,8 @@ def load_pruned_diffusion_model(
         except Exception:
             header_dict = None
             header_meta = None
+        if isinstance(header_dict, dict):
+            _raise_if_adapter_checkpoint(header_dict, header_meta, unet_path, is_header=True)
         validate_h3_checkpoint_runtime(header_dict, header_meta, unet_path)
 
     storage_kind = detect_storage_kind(unet_path)
@@ -1445,6 +1486,7 @@ def load_pruned_diffusion_model(
                 sd = sd_mmdit
                 model_config = mc_mmdit
     if model_config is None:
+        _raise_if_adapter_checkpoint(sd, metadata, unet_path, is_header=False)
         raise ValueError(f"Could not detect diffusion model config for {unet_path}")
 
     offload_device = model_options.get("offload_device", comfy.model_management.unet_offload_device())

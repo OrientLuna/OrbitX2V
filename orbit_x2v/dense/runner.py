@@ -900,6 +900,10 @@ class MiniMaxH3Runner:
         step_cache_warmup: int,
         step_cache_tail: int,
         step_cache_max_skips: int,
+        step_cache_mode: str = "residual_k0",
+        step_cache_video_damping: float = 0.0,
+        step_cache_audio_damping: float = 0.25,
+        step_cache_offload_to_cpu: bool | None = None,
         pi_h3_adapter: str | Path | None = None,
         pi_h3_strength: float = 1.0,
         pi_h3_dwd: bool = True,
@@ -993,6 +997,7 @@ class MiniMaxH3Runner:
                 if sage_fp8_attention:
                     sage_handle = install_dense_sage_fp8(model_patcher)
                 if float(step_cache_thresh) > 0.0:
+                    eff_offload = (streamer is not None) if step_cache_offload_to_cpu is None else bool(step_cache_offload_to_cpu)
                     cache_handle = install_dense_step_cache(
                         model_patcher,
                         thresh=float(step_cache_thresh),
@@ -1000,6 +1005,10 @@ class MiniMaxH3Runner:
                         tail_steps=int(step_cache_tail),
                         max_consecutive_skips=int(step_cache_max_skips),
                         total_steps=int(eff_steps),
+                        mode=str(step_cache_mode),
+                        video_damping=float(step_cache_video_damping),
+                        audio_damping=float(step_cache_audio_damping),
+                        offload_cache_to_cpu=eff_offload,
                     )
 
                 if custom_sigmas is not None and len(custom_sigmas) >= 2:
@@ -1094,6 +1103,10 @@ class MiniMaxH3Runner:
         step_cache_warmup: int = 4,
         step_cache_tail: int = 3,
         step_cache_max_skips: int = 2,
+        step_cache_mode: str = "residual_k0",
+        step_cache_video_damping: float = 0.0,
+        step_cache_audio_damping: float = 0.25,
+        step_cache_offload_to_cpu: bool | None = None,
         parallel_workers: int = 8,
         ffmpeg_preset: str = "slow",
         custom_sigmas: Sequence[float] | None = None,
@@ -1377,6 +1390,10 @@ class MiniMaxH3Runner:
             step_cache_warmup=step_cache_warmup,
             step_cache_tail=step_cache_tail,
             step_cache_max_skips=step_cache_max_skips,
+            step_cache_mode=step_cache_mode,
+            step_cache_video_damping=step_cache_video_damping,
+            step_cache_audio_damping=step_cache_audio_damping,
+            step_cache_offload_to_cpu=step_cache_offload_to_cpu,
             pi_h3_adapter=pi_h3_adapter,
             pi_h3_strength=pi_h3_strength,
             pi_h3_dwd=bool(pi_h3_dwd) and (not two_stage_regen),
@@ -1558,6 +1575,13 @@ class MiniMaxH3Runner:
         runtime_paradigm: str | None = None,
         sage_fp8_attention: bool = False,
         step_cache_thresh: float = 0.0,
+        step_cache_warmup: int = 4,
+        step_cache_tail: int = 3,
+        step_cache_max_skips: int = 2,
+        step_cache_mode: str = "residual_k0",
+        step_cache_video_damping: float = 0.0,
+        step_cache_audio_damping: float = 0.25,
+        step_cache_offload_to_cpu: bool | None = None,
         parallel_workers: int = 8,
     ) -> dict[str, Any]:
         """Stage-isolated or resident MiniMax-H3-Image / P-H3-Image inference producing a PNG image."""
@@ -1678,7 +1702,19 @@ class MiniMaxH3Runner:
             if sage_fp8_attention:
                 sage_handle = install_dense_sage_fp8(sampling_mp)
             if float(step_cache_thresh) > 0.0:
-                cache_handle = install_dense_step_cache(sampling_mp, thresh=float(step_cache_thresh), total_steps=int(steps))
+                eff_offload = (streamer is not None) if step_cache_offload_to_cpu is None else bool(step_cache_offload_to_cpu)
+                cache_handle = install_dense_step_cache(
+                    sampling_mp,
+                    thresh=float(step_cache_thresh),
+                    warmup_steps=int(step_cache_warmup),
+                    tail_steps=int(step_cache_tail),
+                    max_consecutive_skips=int(step_cache_max_skips),
+                    total_steps=int(steps),
+                    mode=str(step_cache_mode),
+                    video_damping=float(step_cache_video_damping),
+                    audio_damping=float(step_cache_audio_damping),
+                    offload_cache_to_cpu=eff_offload,
+                )
             sigmas = BasicScheduler.execute(sampling_mp, scheduler_name, int(steps), 1.0)[0]
             sampler = KSamplerSelect.execute(sampler_name)[0]
             noise = RandomNoise.execute(int(seed))[0]
