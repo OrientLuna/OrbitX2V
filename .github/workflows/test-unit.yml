@@ -1,19 +1,20 @@
-name: Core Tests
+name: Test / Unit
 
 on:
   workflow_call:
+    inputs:
+      extended:
+        type: boolean
+        default: false
 
 jobs:
   pytest:
-    name: ${{ matrix.os }} / py${{ matrix.python }}
+    name: Unit / ${{ matrix.os }} / py${{ matrix.python }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     strategy:
       fail-fast: false
-      max-parallel: 6
-      matrix:
-        os: [ubuntu-24.04, windows-2025]
-        python: ["3.11", "3.12", "3.13"]
+      matrix: ${{ fromJSON(inputs.extended && '{"os":["ubuntu-24.04","windows-2025"],"python":["3.11","3.12","3.13"]}' || '{"include":[{"os":"ubuntu-24.04","python":"3.12"},{"os":"windows-2025","python":"3.13"}]}') }}
 
     steps:
       - name: Check out repository
@@ -37,7 +38,7 @@ jobs:
           PY="${{ steps.setup-py.outputs.python-path }}"
           uv pip install --python "$PY" --index-url https://download.pytorch.org/whl/cpu torch
           uv pip install --python "$PY" pytest safetensors huggingface-hub comfy-kitchen diffusers transformers accelerate numpy pillow psutil
-          uv pip install --python "$PY" --no-deps --no-build-isolation -e .
+          uv pip install --python "$PY" --no-deps -e .
 
       - name: Verify CPU-only PyTorch runtime
         shell: bash
@@ -60,6 +61,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: junit-${{ matrix.os }}-py${{ matrix.python }}
+          name: junit-unit-${{ matrix.os }}-py${{ matrix.python }}
           path: junit.xml
           if-no-files-found: ignore

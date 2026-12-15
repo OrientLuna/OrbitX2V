@@ -36,20 +36,19 @@ def main() -> None:
         json.loads(cf.read_text(encoding="utf-8"))
 
     env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "utf-8"
     env.pop("PYTHONPATH", None)
     cli_exe = Path(sys.executable).parent / ("orbit-x2v.exe" if os.name == "nt" else "orbit-x2v")
     cli_cmd = [str(cli_exe)] if cli_exe.is_file() else [sys.executable, "-m", "orbit_x2v.cli"]
 
-    cmds = [["--help"], ["magi2-plan", "--help"]]
-    if args.with_torch:
-        cmds.append(["magi2-plan"])
+    cmds = [["--help"], ["magi2-plan", "--help"], ["magi2-plan"]]
 
     for cli_args in cmds:
         proc = subprocess.run(
             cli_cmd + cli_args,
             env=env,
             capture_output=True,
-            text=True,
+            encoding="utf-8", errors="replace",
             timeout=60,
         )
         if proc.returncode != 0:

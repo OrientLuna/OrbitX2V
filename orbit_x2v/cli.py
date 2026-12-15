@@ -270,20 +270,18 @@ def _run_probe_self_tests() -> dict[str, Any]:
     repo_root = Path(__file__).resolve().parent.parent
     tests_dir = repo_root / "tests"
     if (repo_root / "pyproject.toml").is_file() and (repo_root / "orbit_x2v").is_dir() and tests_dir.is_dir():
-        existing_pp = os.environ.get("PYTHONPATH", "")
-        merged_pp = f"{repo_root}{os.pathsep}{existing_pp}" if existing_pp else str(repo_root)
-        env = {**os.environ, "PYTHONPATH": merged_pp, "CUDA_VISIBLE_DEVICES": ""}
+        env = {**os.environ, "CUDA_VISIBLE_DEVICES": "", "PYTHONIOENCODING": "utf-8"}
         cmd = [
-            sys.executable,
-            "-m",
-            "pytest",
+            sys.executable, "-X", "utf8", "-c",
+            "import sys; sys.path.insert(0, sys.argv.pop(1)); import pytest; sys.exit(pytest.main())",
+            str(repo_root),
             "-q",
             str(tests_dir),
             "--ignore",
             str(tests_dir / "test_orbit_x2v.py"),
         ]
         try:
-            proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+            proc = subprocess.run(cmd, env=env, capture_output=True, encoding="utf-8", errors="replace", check=False)
             if proc.returncode == 0 or "No module named pytest" not in (proc.stdout + proc.stderr):
                 lines = [ln.strip() for ln in (proc.stdout + "\n" + proc.stderr).splitlines() if ln.strip()]
                 summary = lines[-1] if lines else f"returncode={proc.returncode}"
@@ -1048,7 +1046,7 @@ def _cmd_run(args: argparse.Namespace) -> None:
 
 
 def _cmd_magi2_plan(args: argparse.Namespace) -> None:
-    from .adapters.magi2 import compute_magi2_tier1_slots_per_layer
+    from .magi2_plan import compute_magi2_tier1_slots_per_layer
 
     if args.paradigm == "single":
         k, summary = compute_magi2_tier1_slots_per_layer(

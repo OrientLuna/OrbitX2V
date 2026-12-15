@@ -1,11 +1,11 @@
-name: Package Build & Clean Install
+name: Test / Package
 
 on:
   workflow_call:
 
 jobs:
   build:
-    name: Build sdist & wheel
+    name: Package / Build
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -46,7 +46,7 @@ jobs:
           path: dist/*
 
   verify-install:
-    name: Clean install (${{ matrix.os }} / py${{ matrix.python }})
+    name: Install / ${{ matrix.os }} / py${{ matrix.python }}
     needs: build
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
@@ -54,8 +54,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-24.04
-            python: "3.11"
           - os: ubuntu-24.04
             python: "3.12"
           - os: windows-2025
@@ -103,7 +101,7 @@ jobs:
             fi
             "$VPY" -m pip check
             (cd "$TMP_DIR" && env -u PYTHONPATH "$VPY" -I "$SMOKE_SCRIPT")
-            if [ "$kind" = "wheel" ]; then
+            if [ "$kind" = "wheel" ] && { [ "$GITHUB_REF_TYPE" = tag ] || [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; }; then
               "$VPY" -m pip install --index-url https://download.pytorch.org/whl/cpu torch
               "$VPY" -m pip check
               (cd "$TMP_DIR" && env -u PYTHONPATH "$VPY" -I "$SMOKE_SCRIPT" --with-torch)

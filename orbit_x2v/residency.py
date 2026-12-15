@@ -362,8 +362,8 @@ class FileBackedWeightReader:
                 t = torch.empty(meta.shape, dtype=meta.torch_dtype)
             elif self.backend == WeightReaderBackend.MMAP:
                 mm_obj = self._get_mmap(meta.shard_path)
-                buf = memoryview(mm_obj)[meta.file_offset : meta.file_offset + meta.nbytes]
-                raw_copy = bytearray(buf)
+                with memoryview(mm_obj)[meta.file_offset : meta.file_offset + meta.nbytes] as buf:
+                    raw_copy = bytearray(buf)
                 u8 = torch.frombuffer(raw_copy, dtype=torch.uint8)
                 t = u8.view(meta.torch_dtype).reshape(meta.shape).clone()
             else:

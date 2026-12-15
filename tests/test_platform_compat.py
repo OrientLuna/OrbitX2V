@@ -154,3 +154,79 @@ def test_w3a8_int8_runtime_truth_table(monkeypatch):
     # Supported algo + comfy-kitchen>=0.2.42 passes.
     monkeypatch.setattr(importlib_metadata, "version", lambda name: "0.2.42" if name == "comfy-kitchen" else "0.0.0")
     validate_w3a8_int8_runtime(w3a8_meta, "model.safetensors")
+
+
+def test_mapped_storage_outlives_context_and_releases_file(tmp_path):
+    import gc
+    from orbit_x2v.dense.streaming import MmapHostPinnedRegion
+
+    path = tmp_path / "二进制.bin"
+    path.touch()
+    with pytest.raises(ValueError, match="empty"):
+        MmapHostPinnedRegion(path, register_cuda=False)
+    path.write_bytes(bytes(range(32)))
+    with MmapHostPinnedRegion(path, register_cuda=False) as region:
+        view = region.slice_tensor(4, (8,), torch.uint8)[1:]
+        assert region.slice_tensor(3, (), torch.uint8).item() == 3
+        with pytest.raises(ValueError):
+            region.slice_tensor(1, (1,), torch.float32)
+        with pytest.raises(ValueError):
+            region.slice_tensor(0, (-1,), torch.uint8)
+    region.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        region.slice_tensor(0, (1,), torch.uint8)
+    assert view.tolist() == list(range(5, 12))
+    del view
+    gc.collect()
+    path.unlink()
+
+
+def test_parallel_reader_rejects_truncation_and_unlocks(tmp_path):
+    from orbit_x2v.dense.parallel_loader import load_safetensors_parallel
+
+    path = tmp_path / "权重.safetensors"
+    tensors = {"scalar": torch.tensor(3), "empty": torch.empty(0), "bin": torch.arange(256, dtype=torch.uint8)}
+    save_file(tensors, str(path))
+    loaded, _ = load_safetensors_parallel(path)
+    assert all(torch.equal(v, loaded[k]) for k, v in tensors.items())
+    path.write_bytes(path.read_bytes()[:-1])
+    with pytest.raises(ValueError, match="offsets"):
+        load_safetensors_parallel(path)
+    path.unlink()
+
+
+def test_optional_cudart_and_unregister_retry(monkeypatch):
+    from orbit_x2v.backends import runtime
+
+    pool = runtime.CudaHostMemoryManager()
+    rt = SimpleNamespace(cudaHostUnregister=Mock(side_effect=[1, 0]))
+    monkeypatch.setattr(pool, "_get_cudart", lambda: rt)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    pool._entries = [(123, torch.ones(1), 32)]
+    pool._registered_bytes = 32
+    assert pool.unregister_all() == 0 and pool.registered_bytes == 32
+    assert pool.unregister_all() == 1 and pool.registered_bytes == 0
+    rt.cudaHostRegister = Mock(side_effect=[TypeError, 0])
+    assert pool.host_call(rt, 2**40, 32) == 0
+    rt.cudaHostRegister.assert_called_with(2**40, 32, 0)
+
+
+def test_cgroup_path_does_not_escape_root(tmp_path):
+    from orbit_x2v.hardware import _iter_cgroup_ancestors
+    for rel in (r"sub\..\..\escape", r"C:\host", "/x/../y"):
+        assert _iter_cgroup_ancestors(tmp_path, rel) == [tmp_path]
+
+
+def test_late_wrapper_rejects_identity_owned_state():
+    base = torch.nn.Linear(2, 2)
+    base._v = object()
+    for attr, value in (("_combined_linear", object()), ("_prefetch", {}), ("_pins", {"weights": {}})):
+        setattr(base, attr, value)
+        with pytest.raises(RuntimeError):
+            SVDQuantBypassLinear(base)
+        delattr(base, attr)
+    wrapper = SVDQuantBypassLinear(base)
+    assert wrapper.__dict__["_pins"] is base.__dict__["_pins"]
+    wrapper._combined_linear = object()
+    del wrapper._combined_linear
+    assert wrapper._combined_linear is None and not hasattr(base, "_combined_linear")

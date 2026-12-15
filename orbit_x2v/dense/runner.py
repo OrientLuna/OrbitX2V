@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ctypes
 import gc
 import json
 import os
@@ -11,6 +10,8 @@ import sys
 import tempfile
 import time
 import wave
+import weakref
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
@@ -219,12 +220,8 @@ def _load_video_tensor_and_audio(
 
 def _malloc_trim_linux() -> None:
     """Return freed glibc heap arenas (after unloading 15G CLIP / 8.8G UNET) back to Linux OS."""
-    if not sys.platform.startswith("linux"):
-        return
-    try:
-        ctypes.CDLL("libc.so.6").malloc_trim(0)
-    except Exception:
-        pass
+    from ..pinned_memory import malloc_trim
+    malloc_trim()
 
 
 def resolve_stage_reserve_vram_gb(
@@ -378,6 +375,8 @@ def _mux_mp4(
         finally:
             if proc.poll() is None:
                 proc.kill()
+                proc.wait()
+            proc.stdin.close()
 
 
 def resolve_keep_gpu_blocks(
@@ -476,6 +475,45 @@ class DenseGenerationResult:
     conditioning_cache_hit: bool = False
 
 
+@contextmanager
+def _sampling_streamer(mp, dm, keep, device):
+    """Scope CLI ownership and Comfy accounting to one sampling call."""
+    from .streaming import FixedSlotBlockStreamer, measure_model_block_bytes
+
+    if getattr(mp, "is_dynamic", lambda: False)():
+        raise RuntimeError("CLI block streaming requires a static patcher")
+    fixed, blocks = measure_model_block_bytes(dm)
+    with closing(FixedSlotBlockStreamer(dm, keep_gpu_blocks=keep, device=device)) as streamer:
+        resident = fixed + sum(blocks[:keep]) + sum(t.numel() * t.element_size() for t in getattr(streamer, "slot_arenas", ()))
+        # Slots are already allocated. Comfy should neither load the rest nor
+        # partially evict individual leaves while the sampler owns the arenas.
+        def load_objects_only(*args, **kwargs):
+            patch = getattr(mp, "patch_model", None)
+            if callable(patch):
+                patch(load_weights=False)
+            return 0
+
+        overrides = {
+            "load": lambda *a, **kw: None,
+            "partially_load": load_objects_only,
+            "model_size": lambda: resident,
+            "loaded_size": lambda: resident,
+            "current_loaded_device": lambda: device,
+            "partially_unload": lambda *a, **kw: 0,
+        }
+        missing = object()
+        saved = {key: vars(mp).get(key, missing) for key in overrides}
+        vars(mp).update(overrides)
+        try:
+            yield streamer
+        finally:
+            for key, value in saved.items():
+                if value is missing:
+                    vars(mp).pop(key, None)
+                else:
+                    vars(mp)[key] = value
+
+
 class MiniMaxH3Runner:
     """Headless 3-stage isolated or persistent-resident MiniMax-H3 runner (no ComfyUI HTTP server required)."""
 
@@ -544,11 +582,19 @@ class MiniMaxH3Runner:
     def _track_owned(self, obj: Any) -> Any:
         if obj is None:
             return obj
-        self._owned_model_ids.add(id(obj))
-        for attr in ("patcher", "first_stage_model", "model"):
-            inner = getattr(obj, attr, None)
-            if inner is not None:
-                self._owned_model_ids.add(id(inner))
+        # LoadedModel holds a patcher. A sibling can share its inner model
+        # without belonging to this runner. Expire ids before Python reuses them.
+        ids = self._owned_model_ids
+        for owner in (obj, getattr(obj, "patcher", None)):
+            if owner is None:
+                continue
+            key = id(owner)
+            if key not in ids:
+                try:
+                    weakref.finalize(owner, ids.discard, key).atexit = False
+                except TypeError:
+                    continue
+                ids.add(key)
         return obj
 
     def close(self) -> None:
@@ -670,24 +716,24 @@ class MiniMaxH3Runner:
             runtime = get_device_runtime("auto")
 
         if discard_models:
-            # Drop only runner-owned models (or all when un-scoped) without spilling multi-GB back to CPU.
-            loaded = list(getattr(comfy.model_management, "current_loaded_models", ()))
-            kept: list[Any] = []
+            # Prefer LoadedModel.model_unload so Comfy owns its finalizers.
+            registry = getattr(comfy.model_management, "current_loaded_models", [])
+            loaded = list(registry)
             to_drop: list[Any] = []
             for lm in loaded:
                 mp = getattr(lm, "model", None)
-                is_owned = (
-                    owned_model_ids is None
-                    or id(mp) in owned_model_ids
-                    or id(getattr(mp, "model", None)) in owned_model_ids
-                )
-                if is_owned:
-                    to_drop.append(lm)
-                else:
-                    kept.append(lm)
-            if hasattr(comfy.model_management, "current_loaded_models"):
-                comfy.model_management.current_loaded_models[:] = kept
-            for lm in to_drop:
+                if mp is not None and (owned_model_ids is None or id(mp) in owned_model_ids):
+                    to_drop.append((lm, mp))
+            for lm, owner in to_drop:
+                if getattr(lm, "model", None) is not owner or not any(item is lm for item in registry):
+                    continue
+                unload = getattr(lm, "model_unload", None)
+                if callable(unload) and unload() is False:
+                    continue
+                registry[:] = [item for item in registry if item is not lm]
+                if callable(unload):
+                    continue
+                # Legacy LoadedModel without a lifecycle API.
                 fin = getattr(lm, "model_finalizer", None)
                 if fin is not None:
                     try:
@@ -716,8 +762,6 @@ class MiniMaxH3Runner:
                 mp = None
                 lm = None
             del loaded, to_drop
-        elif not is_explicit_cpu:
-            comfy.model_management.unload_all_models()
 
         if not is_explicit_cpu:
             comfy.model_management.soft_empty_cache()
@@ -825,10 +869,10 @@ class MiniMaxH3Runner:
             return vae
         return self._track_owned(vae)
 
-    def _get_unet(self, unet_path: Path, *, pruned_loader: bool, parallel_workers: int):
+    def _get_unet(self, unet_path: Path, *, pruned_loader: bool, parallel_workers: int, disable_dynamic: bool = False):
         import comfy.sd
 
-        key = f"unet:{unet_path.resolve()}:pruned={bool(pruned_loader)}"
+        key = f"unet:{unet_path.resolve()}:pruned={bool(pruned_loader)}:static={disable_dynamic}"
         if self.resident and key in self._resident_cache:
             return self._resident_cache[key]
         unet_opts: dict[str, Any] = {"load_device": self.device}
@@ -841,9 +885,10 @@ class MiniMaxH3Runner:
                 unet_path,
                 model_options=unet_opts,
                 parallel_workers=int(parallel_workers),
+                disable_dynamic=disable_dynamic,
             )
         else:
-            mp = comfy.sd.load_diffusion_model(str(unet_path), model_options=unet_opts)
+            mp = comfy.sd.load_diffusion_model(str(unet_path), model_options=unet_opts, disable_dynamic=disable_dynamic)
         self._track_owned(mp)
         if self.resident:
             self._resident_cache[key] = mp
@@ -914,11 +959,11 @@ class MiniMaxH3Runner:
         from .fast_attention import install_dense_sage_fp8
         from .loader import detect_storage_kind
         from .step_cache import install_dense_step_cache
-        from .streaming import FixedSlotBlockStreamer, _find_block_container, install_sequence_chunked_mlp
+        from .streaming import _find_block_container, install_sequence_chunked_mlp
 
         self.runtime.reset_peak_memory_stats(self.device)
         eff_parallel_workers = 1 if detect_storage_kind(unet_p) != "non_rotational" else int(parallel_workers)
-        model_patcher = self._get_unet(unet_p, pruned_loader=pruned_loader, parallel_workers=eff_parallel_workers)
+        model_patcher = self._get_unet(unet_p, pruned_loader=pruned_loader, parallel_workers=eff_parallel_workers, disable_dynamic=policy.offload)
 
         pi_contract = None
         if pi_h3_adapter is not None:
@@ -972,8 +1017,7 @@ class MiniMaxH3Runner:
         streamer = None
         sage_handle = None
         cache_handle = None
-        orig_load = model_patcher.load
-        orig_model_size = model_patcher.model_size
+        leases = ExitStack()
         cache_skipped = 0
         eff_steps = len(custom_sigmas) - 1 if (custom_sigmas is not None and len(custom_sigmas) >= 2) else int(steps)
         cache_total = int(eff_steps)
@@ -982,20 +1026,20 @@ class MiniMaxH3Runner:
         try:
             try:
                 if policy.offload and resolved_keep < n_blocks:
-                    streamer = FixedSlotBlockStreamer(dm, keep_gpu_blocks=resolved_keep, device=self.device)
-                    # Prevent ComfyUI load_models_gpu() inside SamplerCustomAdvanced from pulling offloaded blocks to VRAM.
-                    model_patcher.load = lambda *a, **kw: None
-                    model_patcher.model_size = lambda: 0
+                    streamer = leases.enter_context(_sampling_streamer(model_patcher, dm, resolved_keep, self.device))
 
                 if pi_contract is not None and bool(pi_h3_dwd) and pi_contract.is_dwd and hasattr(model_patcher, "get_additional_models_with_key"):
                     dwd_loaded = list(model_patcher.get_additional_models_with_key("lakonlab_dwd") or ())
                     if dwd_loaded:
                         import comfy.model_management
 
+                        for head in dwd_loaded:
+                            self._track_owned(head)
                         comfy.model_management.load_models_gpu(dwd_loaded)
 
                 if sage_fp8_attention:
                     sage_handle = install_dense_sage_fp8(model_patcher)
+                    leases.callback(sage_handle.uninstall)
                 if float(step_cache_thresh) > 0.0:
                     eff_offload = (streamer is not None) if step_cache_offload_to_cpu is None else bool(step_cache_offload_to_cpu)
                     cache_handle = install_dense_step_cache(
@@ -1010,6 +1054,7 @@ class MiniMaxH3Runner:
                         audio_damping=float(step_cache_audio_damping),
                         offload_cache_to_cpu=eff_offload,
                     )
+                    leases.callback(cache_handle.uninstall)
 
                 if custom_sigmas is not None and len(custom_sigmas) >= 2:
                     sigmas = torch.tensor([float(s) for s in custom_sigmas], dtype=torch.float32)
@@ -1034,21 +1079,12 @@ class MiniMaxH3Runner:
                     cache_skipped = st.steps_cached
                     cache_total = st.steps_total
             finally:
-                if dwd_loaded:
-                    for dm_head in dwd_loaded:
-                        if hasattr(dm_head, "unpatch_model"):
-                            try:
-                                dm_head.unpatch_model(self.device if self.resident else torch.device("cpu"), unpatch_weights=True)
-                            except Exception:
-                                pass
-                if cache_handle is not None:
-                    cache_handle.uninstall()
-                if sage_handle is not None:
-                    sage_handle.uninstall()
-                model_patcher.load = orig_load
-                model_patcher.model_size = orig_model_size
-                if streamer is not None:
-                    streamer.close()
+                try:
+                    if dwd_loaded and not self.resident:
+                        self._clear_vram(discard_models=True, owned_model_ids={id(h) for h in dwd_loaded},
+                                         runtime=self.runtime)
+                finally:
+                    leases.close()
                 if pi_h3_adapter is not None:
                     from .pi_h3 import restore_pi_h3_materialized_patches
 
@@ -1057,12 +1093,12 @@ class MiniMaxH3Runner:
             res_mb = self.runtime.max_memory_reserved(self.device) / (1024**2)
             return out_latent, pi_contract, eff_steps, cache_skipped, cache_total, alloc_mb, res_mb
         finally:
-            del guider, noise, sampler, sigmas, blocks, blocks_raw, orig_load, orig_model_size, streamer, sage_handle, cache_handle, dm, model_patcher
+            del guider, noise, sampler, sigmas, blocks, blocks_raw, leases, streamer, sage_handle, cache_handle, dm, model_patcher
             if not self.resident:
                 self._clear_vram(
                     discard_models=True,
                     drop_cache_paths=[unet_p],
-                    owned_model_ids=self._owned_model_ids if self._owned_model_ids else None,
+                    owned_model_ids=set(self._owned_model_ids),
                     runtime=self.runtime,
                 )
 
@@ -1256,7 +1292,7 @@ class MiniMaxH3Runner:
             cond_cache_hit = True
         else:
             if not self.resident:
-                self._clear_vram(runtime=self.runtime)
+                self._clear_vram(discard_models=True, owned_model_ids=set(self._owned_model_ids), runtime=self.runtime)
                 s1_reserve = resolve_stage_reserve_vram_gb(
                     self._total_vram_gb,
                     self.vram_budget_gb,
@@ -1355,7 +1391,7 @@ class MiniMaxH3Runner:
                 self._clear_vram(
                     discard_models=True,
                     drop_cache_paths=s1_drop,
-                    owned_model_ids=self._owned_model_ids if self._owned_model_ids else None,
+                    owned_model_ids=set(self._owned_model_ids),
                     runtime=self.runtime,
                 )
         s1_time = time.perf_counter() - t1
@@ -1424,7 +1460,7 @@ class MiniMaxH3Runner:
                 self._clear_vram(
                     discard_models=True,
                     drop_cache_paths=[upscaler_p],
-                    owned_model_ids=self._owned_model_ids if self._owned_model_ids else None,
+                    owned_model_ids=set(self._owned_model_ids),
                     runtime=self.runtime,
                 )
 
@@ -1501,7 +1537,7 @@ class MiniMaxH3Runner:
             self._clear_vram(
                 discard_models=True,
                 drop_cache_paths=[dec_file] if dec_file is not None else (),
-                owned_model_ids=self._owned_model_ids if self._owned_model_ids else None,
+                owned_model_ids=set(self._owned_model_ids),
                 runtime=self.runtime,
             )
 
@@ -1517,7 +1553,7 @@ class MiniMaxH3Runner:
             self._clear_vram(
                 discard_models=True,
                 drop_cache_paths=[audio_vae_file] if audio_vae_file is not None else (),
-                owned_model_ids=self._owned_model_ids if self._owned_model_ids else None,
+                owned_model_ids=set(self._owned_model_ids),
                 runtime=self.runtime,
             )
 
@@ -1605,7 +1641,7 @@ class MiniMaxH3Runner:
         from ..uma import resolve_runtime_policy
         from .fast_attention import install_dense_sage_fp8
         from .step_cache import install_dense_step_cache
-        from .streaming import FixedSlotBlockStreamer, install_sequence_chunked_mlp
+        from .streaming import install_sequence_chunked_mlp
 
         is_acc = self.runtime.is_available() and self.runtime.backend_name in ("cuda", "rocm")
         if runtime_paradigm is not None or is_acc:
@@ -1623,7 +1659,7 @@ class MiniMaxH3Runner:
         # Stage 1: Text + optional reference image encode
         t1 = time.perf_counter()
         if not self.resident:
-            self._clear_vram(runtime=self.runtime)
+            self._clear_vram(discard_models=True, owned_model_ids=set(self._owned_model_ids), runtime=self.runtime)
             _apply_comfy_reserve_vram_gb(resolve_stage_reserve_vram_gb(self._total_vram_gb, self.vram_budget_gb, stage=1, stage1_vram_budget_gb=self.stage1_vram_budget_gb, runtime_paradigm=policy.paradigm))
         try:
             clip = self._get_clip(eff_clip_name, clip_path=clip_path)
@@ -1644,7 +1680,7 @@ class MiniMaxH3Runner:
             self._clear_vram(
                 discard_models=True,
                 drop_cache_paths=drop,
-                owned_model_ids=self._owned_model_ids if self._owned_model_ids else None,
+                owned_model_ids=set(self._owned_model_ids),
                 runtime=self.runtime,
             )
         s1_time = time.perf_counter() - t1
@@ -1657,7 +1693,7 @@ class MiniMaxH3Runner:
         from .loader import detect_storage_kind
 
         eff_parallel_workers = 1 if detect_storage_kind(unet_p) != "non_rotational" else int(parallel_workers)
-        model_patcher = self._get_unet(unet_p, pruned_loader=pruned_loader, parallel_workers=eff_parallel_workers)
+        model_patcher = self._get_unet(unet_p, pruned_loader=pruned_loader, parallel_workers=eff_parallel_workers, disable_dynamic=policy.offload)
         dm = model_patcher.model.diffusion_model
         from .streaming import _find_block_container
 
@@ -1693,14 +1729,13 @@ class MiniMaxH3Runner:
         streamer = None
         sage_handle = None
         cache_handle = None
-        orig_load, orig_size = sampling_mp.load, sampling_mp.model_size
+        leases = ExitStack()
         try:
             if policy.offload and resolved_keep < n_blocks:
-                streamer = FixedSlotBlockStreamer(dm, keep_gpu_blocks=resolved_keep, device=self.device)
-                sampling_mp.load = lambda *a, **kw: None
-                sampling_mp.model_size = lambda: 0
+                streamer = leases.enter_context(_sampling_streamer(sampling_mp, dm, resolved_keep, self.device))
             if sage_fp8_attention:
                 sage_handle = install_dense_sage_fp8(sampling_mp)
+                leases.callback(sage_handle.uninstall)
             if float(step_cache_thresh) > 0.0:
                 eff_offload = (streamer is not None) if step_cache_offload_to_cpu is None else bool(step_cache_offload_to_cpu)
                 cache_handle = install_dense_step_cache(
@@ -1715,26 +1750,20 @@ class MiniMaxH3Runner:
                     audio_damping=float(step_cache_audio_damping),
                     offload_cache_to_cpu=eff_offload,
                 )
+                leases.callback(cache_handle.uninstall)
             sigmas = BasicScheduler.execute(sampling_mp, scheduler_name, int(steps), 1.0)[0]
             sampler = KSamplerSelect.execute(sampler_name)[0]
             noise = RandomNoise.execute(int(seed))[0]
             guider = BasicGuider.execute(sampling_mp, positive)[0]
             out_latent, _ = SamplerCustomAdvanced.execute(noise, guider, sampler, sigmas, latent)
         finally:
-            if cache_handle is not None:
-                cache_handle.uninstall()
-            if sage_handle is not None:
-                sage_handle.uninstall()
-            sampling_mp.load = orig_load
-            sampling_mp.model_size = orig_size
-            if streamer is not None:
-                streamer.close()
+            leases.close()
         if not self.resident:
-            del guider, noise, sampler, sigmas, positive, latent, blocks, blocks_raw, orig_load, orig_size, streamer, sage_handle, cache_handle, dm, sampling_mp, model_patcher
+            del guider, noise, sampler, sigmas, positive, latent, blocks, blocks_raw, leases, streamer, sage_handle, cache_handle, dm, sampling_mp, model_patcher
             self._clear_vram(
                 discard_models=True,
                 drop_cache_paths=[unet_p],
-                owned_model_ids=self._owned_model_ids if self._owned_model_ids else None,
+                owned_model_ids=set(self._owned_model_ids),
                 runtime=self.runtime,
             )
         s2_time = time.perf_counter() - t2
@@ -1752,7 +1781,7 @@ class MiniMaxH3Runner:
             self._clear_vram(
                 discard_models=True,
                 drop_cache_paths=[vae_file] if vae_file else (),
-                owned_model_ids=self._owned_model_ids if self._owned_model_ids else None,
+                owned_model_ids=set(self._owned_model_ids),
                 runtime=self.runtime,
             )
         s3_time = time.perf_counter() - t3

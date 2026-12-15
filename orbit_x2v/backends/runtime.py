@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
+import mmap
+import os
 import threading
 from abc import ABC, abstractmethod
 from contextlib import nullcontext
@@ -17,7 +19,7 @@ from typing import Any, Callable
 import psutil
 import torch
 
-PAGE_SIZE = 4096
+PAGE_SIZE = mmap.PAGESIZE
 
 
 def align_page_bytes(nbytes: int, alignment: int = PAGE_SIZE) -> int:
@@ -365,17 +367,24 @@ class CudaHostMemoryManager(HostMemoryManager):
                 return None
             if hasattr(torch.cuda, "cudart"):
                 rt = torch.cuda.cudart()
-                if rt is not None:
+                if hasattr(rt, "cudaHostRegister") and hasattr(rt, "cudaHostUnregister"):
                     return rt
         except Exception:
             pass
-        lib_name = ctypes.util.find_library("cudart")
+        if os.name != "posix":
+            return None
+        try:
+            lib_name = ctypes.util.find_library("cudart")
+        except (OSError, TypeError, ValueError):
+            lib_name = None
         for cand in ([lib_name] if lib_name else []) + ["libcudart.so", "libcudart.so.12", "libcudart.so.13"]:
             if not cand:
                 continue
             try:
-                return ctypes.CDLL(cand)
-            except OSError:
+                rt = ctypes.CDLL(cand)
+                if hasattr(rt, "cudaHostRegister") and hasattr(rt, "cudaHostUnregister"):
+                    return rt
+            except (OSError, TypeError, ValueError):
                 continue
         return None
 
@@ -390,6 +399,20 @@ class CudaHostMemoryManager(HostMemoryManager):
         except Exception:
             return False
 
+    @staticmethod
+    def host_call(rt: Any, ptr: int, size: int | None = None, flags: int = 0) -> int:
+        """Keep pointers full-width for ctypes and use integers for torch's pybind API."""
+        try:
+            fn = rt.cudaHostUnregister if size is None else rt.cudaHostRegister
+            args = () if size is None else (ctypes.c_size_t(size), ctypes.c_uint(flags))
+            try:
+                rc = fn(ctypes.c_void_p(ptr), *args)
+            except TypeError:
+                rc = fn(ptr) if size is None else fn(ptr, size, flags)
+            return 0 if rc is None else int(rc)
+        except (AttributeError, TypeError, ValueError, OSError, RuntimeError, ctypes.ArgumentError):
+            return -1
+
     def _register_buffer(self, view: torch.Tensor, backing: torch.Tensor, reg_bytes: int) -> bool:
         ptr = int(view.data_ptr())
         if ptr == 0 or reg_bytes <= 0:
@@ -397,15 +420,7 @@ class CudaHostMemoryManager(HostMemoryManager):
         cudart = self._get_cudart()
         if cudart is None or not hasattr(cudart, "cudaHostRegister"):
             return False
-        try:
-            err = int(cudart.cudaHostRegister(ctypes.c_void_p(ptr), ctypes.c_size_t(reg_bytes), ctypes.c_uint(0)))
-        except TypeError:
-            try:
-                err = int(cudart.cudaHostRegister(ptr, reg_bytes, 0))
-            except Exception:
-                return False
-        except Exception:
-            return False
+        err = self.host_call(cudart, ptr, reg_bytes, 0)
         if err != 0:
             return False
         with self._lock:
@@ -475,20 +490,20 @@ class CudaHostMemoryManager(HostMemoryManager):
             try:
                 torch.cuda.synchronize()
             except Exception:
-                pass
+                # A failed fence does not establish that queued copies finished.
+                with self._lock:
+                    self._entries.extend(entries)
+                    self._registered_bytes += sum(size for _, _, size in entries)
+                raise
         unregistered = 0
-        for ptr, _backing, _reg_bytes in entries:
-            if cudart is not None and hasattr(cudart, "cudaHostUnregister"):
-                try:
-                    cudart.cudaHostUnregister(ctypes.c_void_p(ptr))
-                except TypeError:
-                    try:
-                        cudart.cudaHostUnregister(ptr)
-                    except Exception:
-                        pass
-                except Exception:
-                    pass
+        for ptr, backing, reg_bytes in entries:
+            if self.host_call(cudart, ptr) == 0:
                 unregistered += 1
+            else:
+                # A registered pointer still owns its storage. Retain it for retry.
+                with self._lock:
+                    self._entries.append((ptr, backing, reg_bytes))
+                    self._registered_bytes += reg_bytes
         return unregistered
 
 

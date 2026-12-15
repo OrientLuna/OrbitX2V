@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import ctypes
 import dataclasses
+from functools import wraps
+import threading
 from enum import Enum
 import mmap
 import os
+import sys
 import types
 import warnings
 from concurrent.futures import ThreadPoolExecutor
@@ -16,6 +19,7 @@ from typing import Any, Sequence
 
 import torch
 
+from ..pinned_memory import _get_libc
 from .block_protocol import BlockSequenceProtocol, find_block_containers, resolve_block_sequence_adapter
 from ..backends.runtime import (
     CudaHostMemoryManager,
@@ -29,18 +33,7 @@ def _align_up(n: int, align: int) -> int:
     return (n + align - 1) // align * align
 
 
-_LIBC_INST: ctypes.CDLL | None = None
-_MADV_DONTNEED = 4
-
-
-def _get_libc() -> ctypes.CDLL | None:
-    global _LIBC_INST
-    if _LIBC_INST is None:
-        try:
-            _LIBC_INST = ctypes.CDLL("libc.so.6", use_errno=True)
-        except OSError:
-            _LIBC_INST = None
-    return _LIBC_INST
+_MADV_DONTNEED = getattr(mmap, "MADV_DONTNEED", None)
 
 
 def _find_file_mmap_ranges(file_path: str | Path) -> list[tuple[int, int, int]]:
@@ -51,7 +44,7 @@ def _find_file_mmap_ranges(file_path: str | Path) -> list[tuple[int, int, int]]:
         target = str(file_path)
     ranges: list[tuple[int, int, int]] = []
     maps_p = Path("/proc/self/maps")
-    if not maps_p.is_file():
+    if not sys.platform.startswith("linux") or not maps_p.is_file():
         return ranges
     try:
         for line in maps_p.read_text(encoding="utf-8", errors="ignore").splitlines():
@@ -76,28 +69,29 @@ def _release_mmap_tensor_pages(
     fd: int | None = None,
 ) -> int:
     """Release strictly interior page-aligned mmap pages for one copied tensor without touching boundaries."""
-    if ptr <= 0 or nbytes < 4096 or not mmap_ranges:
+    if ptr <= 0 or nbytes < mmap.PAGESIZE or not mmap_ranges:
         return 0
     end_ptr = ptr + nbytes
     for vma_start, vma_end, foff in mmap_ranges:
         if ptr >= vma_start and end_ptr <= vma_end:
-            p0 = _align_up(ptr, 4096)
-            p1 = end_ptr & ~4095
+            p0 = _align_up(ptr, mmap.PAGESIZE)
+            p1 = end_ptr - end_ptr % mmap.PAGESIZE
             if p1 <= p0:
                 return 0
             length = p1 - p0
             libc = _get_libc()
-            if libc is not None and hasattr(libc, "madvise"):
+            released = False
+            if _MADV_DONTNEED is not None and libc is not None and hasattr(libc, "madvise"):
                 try:
-                    libc.madvise(ctypes.c_void_p(p0), ctypes.c_size_t(length), ctypes.c_int(_MADV_DONTNEED))
+                    released = libc.madvise(ctypes.c_void_p(p0), ctypes.c_size_t(length), ctypes.c_int(_MADV_DONTNEED)) == 0
                 except Exception:
                     pass
-            if fd is not None and hasattr(os, "posix_fadvise"):
+            if fd is not None and hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
                 try:
                     os.posix_fadvise(fd, foff + (p0 - vma_start), length, os.POSIX_FADV_DONTNEED)
                 except OSError:
                     pass
-            return length
+            return length if released else 0
     return 0
 
 
@@ -299,9 +293,12 @@ class MmapHostPinnedRegion:
 
         self.path = Path(path)
         self.read_only = bool(read_only)
-        self._fd = open(self.path, "rb" if self.read_only else "r+b")
+        self.pinned = False
         access = mmap.ACCESS_READ if self.read_only else mmap.ACCESS_WRITE
-        self._mm = mmap.mmap(self._fd.fileno(), 0, access=access)
+        with open(self.path, "rb" if self.read_only else "r+b") as fd:
+            if not os.fstat(fd.fileno()).st_size:
+                raise ValueError("Cannot map an empty file")
+            self._mm = mmap.mmap(fd.fileno(), 0, access=access)
         self.size = len(self._mm)
         self._np_view = np.frombuffer(self._mm, dtype=np.uint8)
         self._ptr = ctypes.c_void_p(int(self._np_view.__array_interface__["data"][0]))
@@ -309,18 +306,19 @@ class MmapHostPinnedRegion:
 
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", UserWarning)
-            self._base_u8 = torch.frombuffer(self._mm, dtype=torch.uint8)
+            self._base_u8 = torch.from_numpy(self._np_view)
         del self._np_view
         self._cudart = None
         self.pinned = False
         self.pin_reason = "disabled"
 
+        if not register_cuda:
+            self.pin_reason = "register_cuda=False"
+            return
         avail_bytes = HostMemoryManager.effective_host_available_bytes()
         required_headroom = int(min_free_ram_gib * (1024**3))
         rt = get_device_runtime("auto")
-        if not register_cuda:
-            self.pin_reason = "register_cuda=False"
-        elif rt.backend_name != "cuda":
+        if rt.backend_name != "cuda":
             self.pin_reason = f"{rt.backend_name}_runtime_no_cudaHostRegister"
         elif avail_bytes < self.size + required_headroom:
             self.pin_reason = (
@@ -332,10 +330,7 @@ class MmapHostPinnedRegion:
                 self.pin_reason = "cudart_not_found"
             else:
                 flags = 1 | (8 if self.read_only else 0)
-                try:
-                    rc = int(cudart.cudaHostRegister(self._ptr, ctypes.c_size_t(self.size), ctypes.c_uint(flags)))
-                except TypeError:
-                    rc = int(cudart.cudaHostRegister(int(self._ptr.value or 0), self.size, flags))
+                rc = CudaHostMemoryManager.host_call(cudart, self._ptr.value, self.size, flags)
                 if rc == 0:
                     self._cudart = cudart
                     self.pinned = True
@@ -345,33 +340,30 @@ class MmapHostPinnedRegion:
 
     def slice_tensor(self, offset: int, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
         """Create a zero-copy PyTorch tensor view into the mapped region."""
+        if self._mm is None:
+            raise RuntimeError("Mapped region is closed")
         elem_size = torch.empty((), dtype=dtype).element_size()
+        if offset % elem_size or any(d < 0 for d in shape):
+            raise ValueError("Unaligned offset or negative dimension")
         numel = 1
         for d in shape:
             numel *= int(d)
         if offset < 0 or offset + numel * elem_size > self.size:
             raise ValueError(f"Slice out of range: offset={offset}, bytes={numel * elem_size}, size={self.size}")
         t_u8 = self._base_u8[offset : offset + numel * elem_size]
-        return t_u8.view(dtype).view(*shape)
+        return t_u8.view(dtype).view(shape)
 
     def close(self) -> None:
         if getattr(self, "_mm", None) is None:
             return
-        if self.pinned and self._cudart is not None and hasattr(self._cudart, "cudaHostUnregister"):
-            try:
-                self._cudart.cudaHostUnregister(self._ptr)
-            except Exception:
-                pass
+        if self.pinned:
+            if CudaHostMemoryManager.host_call(self._cudart, self._ptr.value) != 0:
+                raise RuntimeError("cudaHostUnregister failed; mapping retained for retry")
             self.pinned = False
-        if getattr(self, "_base_u8", None) is not None:
-            del self._base_u8
-        try:
-            self._mm.close()
-        finally:
-            self._mm = None
-            if getattr(self, "_fd", None) is not None:
-                self._fd.close()
-                self._fd = None
+        # NumPy exports the buffer for the full tensor storage lifetime, including
+        # slices that escaped the context. The last storage owner unmaps it.
+        self._base_u8 = None
+        self._mm = None
 
     def __enter__(self) -> "MmapHostPinnedRegion":
         return self
@@ -380,7 +372,10 @@ class MmapHostPinnedRegion:
         self.close()
 
     def __del__(self) -> None:
-        self.close()
+        try:
+            self.close()
+        except RuntimeError as exc:
+            warnings.warn(str(exc), ResourceWarning)
 
 
 def _is_quantized_tensor(obj: Any) -> bool:
@@ -572,9 +567,78 @@ def _move_module_to_device(mod: torch.nn.Module, device: torch.device) -> None:
             sub._invalidate_bypass_caches()
 
 
+class _ModelGate:
+    """One reentrant lock per diffusion model, independent across deep copies."""
+
+    def __init__(self):
+        self.lock = threading.RLock()
+
+    def __deepcopy__(self, memo):
+        return type(self)()
+
+
+def model_lifecycle_lock(dm):
+    gate = vars(dm).get("_orbit_lifecycle_gate")
+    if gate is None:
+        gate = vars(dm).setdefault("_orbit_lifecycle_gate", _ModelGate())
+    return gate.lock
+
+
+def _serialized(fn):
+    @wraps(fn)
+    def guarded(self, *args, **kwargs):
+        with self._lock:
+            if self._closed:
+                if fn.__name__ == "close":
+                    return
+                raise RuntimeError("Block streamer is closed")
+            return fn(self, *args, **kwargs)
+    return guarded
+
+
+def _initialize_streamer(fn):
+    @wraps(fn)
+    def guarded(self, dm, *args, **kwargs):
+        self.dm = dm
+        self._closed = False
+        self._active = 0
+        with self._lock:
+            if getattr(dm, "_orbit_block_streamer", None) is not None:
+                raise RuntimeError("Diffusion model already has a block streamer")
+            if any(getattr(m, "_v", None) is not None or getattr(m, "_prefetch", None) is not None
+                   for m in dm.modules()):
+                raise RuntimeError("DynamicVRAM owns this model; use a static patcher before streaming")
+            try:
+                fn(self, dm, *args, **kwargs)
+            except BaseException:
+                self._remove_hooks()
+                pool = getattr(self, "_exact_pin_pool", None)
+                if pool is not None:
+                    pool.unregister_all()
+                raise
+    return guarded
+
+
+def _execution(fn):
+    @wraps(fn)
+    @_serialized
+    def guarded(self, *args, **kwargs):
+        self._active += 1
+        try:
+            return fn(self, *args, **kwargs)
+        finally:
+            self._active -= 1
+    return guarded
+
+
 class FixedSlotBlockStreamer:
     """2-slot fixed-address arena ring-buffer streamer for blocks, sub-blocks, or linear groups."""
 
+    @property
+    def _lock(self):
+        return model_lifecycle_lock(self.dm)
+
+    @_initialize_streamer
     def __init__(
         self,
         dm: torch.nn.Module,
@@ -673,7 +737,7 @@ class FixedSlotBlockStreamer:
         ckpt_fd: int | None = None
         if ckpt_path and mmap_ranges and drop_os_page_cache:
             try:
-                ckpt_fd = os.open(ckpt_path, os.O_RDONLY)
+                ckpt_fd = os.open(ckpt_path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
             except OSError:
                 ckpt_fd = None
 
@@ -776,6 +840,26 @@ class FixedSlotBlockStreamer:
             self.ev_h2d_done = []
             self.ev_compute_done = []
 
+        self._install_hooks()
+
+    @contextmanager
+    def cloning(self):
+        """Do not deepcopy live locks, CUDA events or hooks bound to the source."""
+        with self._lock:
+            if self._active or getattr(self, "_editing", False):
+                raise RuntimeError("Cannot copy a streamer during forward")
+            self.restore_host_refs()
+            self._remove_hooks()
+            state = vars(self.dm).pop("_orbit_streamer_state", None)
+            try:
+                yield
+            finally:
+                if state is not None:
+                    self.dm._orbit_streamer_state = state
+                self._install_hooks()
+
+    def _install_hooks(self):
+        dm = self.dm
         if self.granularity != StreamingGranularity.BLOCK:
             self._orig_run_blocks = None
             if self.keep < self.n_blocks:
@@ -800,11 +884,30 @@ class FixedSlotBlockStreamer:
                 self._install_generic_block_hooks()
         dm._orbit_block_streamer = self
         if hasattr(dm, "register_forward_pre_hook") and callable(dm.register_forward_pre_hook):
-            def _residency_pre_hook(_mod, _inputs) -> None:
-                self.ensure_resident()
-                return None
+            local = threading.local()
 
-            self._residency_hook_handle = dm.register_forward_pre_hook(_residency_pre_hook)
+            def _residency_pre_hook(_mod, _inputs):
+                self._lock.acquire()
+                if self._closed:
+                    self._lock.release()
+                    raise RuntimeError("Block streamer closed before forward")
+                local.depth = getattr(local, "depth", 0) + 1
+                self._active += 1
+                self.ensure_resident()
+
+            def _release_after_forward(_mod, _inputs, _output):
+                if getattr(local, "depth", 0):
+                    try:
+                        if _output is None:
+                            self._prefetched_idx = None
+                            self.restore_host_refs()
+                    finally:
+                        local.depth -= 1
+                        self._active -= 1
+                        self._lock.release()
+
+            self._forward_end_handle = dm.register_forward_hook(_release_after_forward, always_call=True)
+            self._residency_hook_handle = dm.register_forward_pre_hook(_residency_pre_hook, prepend=True)
 
     def _move_ungrouped_subtree_to_device(self, blk: torch.nn.Module, covered_subs: set[int]) -> None:
         """Move tensors on block-level scaffolding outside grouped leaves to ``self.device``."""
@@ -1022,6 +1125,7 @@ class FixedSlotBlockStreamer:
             "rebind_count": int(getattr(self, "_rebind_count", 0)),
         }
 
+    @_serialized
     def ensure_resident(self, *, rebind: bool | None = None) -> dict[str, Any]:
         """Fast O(1) residency check; auto-rebind or raise RuntimeError if an external loader evicted blocks."""
         if self.device.type == "cpu":
@@ -1164,7 +1268,7 @@ class FixedSlotBlockStreamer:
         for idx in range(keep, n_blocks):
             blk = self._blocks[idx]
             self._generic_hook_handles.append(blk.register_forward_pre_hook(_make_pre(idx)))
-            self._generic_hook_handles.append(blk.register_forward_hook(_make_post(idx)))
+            self._generic_hook_handles.append(blk.register_forward_hook(_make_post(idx), always_call=True))
 
     def _estimate_block_pack_bytes(self, blk: torch.nn.Module) -> int:
         cursor = 0
@@ -1328,7 +1432,7 @@ class FixedSlotBlockStreamer:
         release_spans: list[tuple[int, int]] = []
         for src_t, off, nbytes in entries:
             if nbytes > 0:
-                if collect_mmap_spans and src_t.device.type == "cpu" and nbytes >= 4096:
+                if collect_mmap_spans and src_t.device.type == "cpu" and nbytes >= mmap.PAGESIZE:
                     release_spans.append((int(src_t.data_ptr()), int(nbytes)))
                 tc = src_t.detach()
                 if tc.device.type != "cpu":
@@ -1405,7 +1509,7 @@ class FixedSlotBlockStreamer:
 
     @staticmethod
     def _apply_bindings(bindings: list[tuple[torch.nn.Module, str, str, Any]]) -> None:
-        synced: set[int] = set()
+        wrappers = {}
         for sub, kind_slot, name, obj in bindings:
             if kind_slot == "param":
                 sub._parameters[name] = (
@@ -1415,17 +1519,40 @@ class FixedSlotBlockStreamer:
                 sub._buffers[name] = obj
             else:
                 setattr(sub, name, list(obj) if isinstance(obj, list) else obj)
-            if hasattr(sub, "_sync_base_tensors") and id(sub) not in synced:
-                sub._sync_base_tensors()
-                if hasattr(sub, "_invalidate_bypass_caches"):
-                    sub._invalidate_bypass_caches()
-                synced.add(id(sub))
+            if hasattr(sub, "_sync_base_tensors"):
+                wrappers[id(sub)] = sub
+        # The bias and auxiliary buffers can follow the weight in the same
+        # batch. Publish only after all components point to the new arena.
+        for sub in wrappers.values():
+            sub._sync_base_tensors()
+            if hasattr(sub, "_invalidate_bypass_caches"):
+                sub._invalidate_bypass_caches()
+
+    @contextmanager
+    def edit_weights(self):
+        """Repack once per outer edit, including nested loader/adapter calls."""
+        with self._lock:
+            if self._active or self._closed:
+                raise RuntimeError("Cannot edit weights during forward or after close")
+            if self.granularity != StreamingGranularity.BLOCK:
+                raise RuntimeError("Apply adapters before constructing a grouped streamer")
+            if getattr(self, "_editing", False):
+                yield
+                return
+            self.restore_host_refs()
+            self._editing = True
+            try:
+                yield
+            finally:
+                self._editing = False
+                self.refresh_offloaded_blocks()
 
     def _build_block_slot_bindings(
         self, specs_list: list[tuple[torch.nn.Module, str, str, dict[str, Any]]]
     ) -> list[list[tuple[torch.nn.Module, str, str, Any]]]:
         return [self._build_arena_bindings(self.slot_arenas[s], specs_list) for s in (0, 1)]
 
+    @_serialized
     def refresh_offloaded_blocks(self, block_indices: Any = None) -> None:
         """Repack CPU offloaded blocks into host_packed in-place after external weight mutations."""
         self.dm._orbit_weight_epoch = int(getattr(self.dm, "_orbit_weight_epoch", 0)) + 1
@@ -1436,6 +1563,8 @@ class FixedSlotBlockStreamer:
             with self.runtime.device_context(self.device):
                 if self.copy_stream is not None:
                     self.copy_stream.synchronize()
+                for event in self.ev_compute_done:
+                    event.synchronize()
                 cur = self.runtime.current_stream(self.device)
                 if cur is not None:
                     cur.synchronize()
@@ -1509,6 +1638,7 @@ class FixedSlotBlockStreamer:
     def _bind_slot(self, blk_idx: int, slot: int) -> None:
         self._apply_bindings(self.slot_bindings[blk_idx][slot])
 
+    @_serialized
     def restore_host_refs(self) -> None:
         if self._unpartitioned_orig_refs:
             self._apply_bindings(self._unpartitioned_orig_refs)
@@ -1517,6 +1647,7 @@ class FixedSlotBlockStreamer:
         for refs in self.orig_refs.values():
             self._apply_bindings(refs)
 
+    @_execution
     def run_single_block(self, idx: int, run_fn):
         """Run a single block (streamed via slot arena when idx >= keep, or directly when resident)."""
         blk_idx = int(idx)
@@ -1530,11 +1661,14 @@ class FixedSlotBlockStreamer:
             if self.has_streams and compute_stream is not None:
                 compute_stream.wait_event(self.ev_h2d_done[slot])
             self._bind_slot(blk_idx, slot)
-            out = run_fn(blk_idx, block)
-            if self.has_streams and compute_stream is not None:
-                self.ev_compute_done[slot].record(compute_stream)
-            return out
+            try:
+                return run_fn(blk_idx, block)
+            finally:
+                if self.has_streams and compute_stream is not None:
+                    self.ev_compute_done[slot].record(compute_stream)
+                self._apply_bindings(self.orig_refs[blk_idx])
 
+    @_execution
     def step_blocks(self, run_fn, *, start_idx: int = 0) -> None:
         """Execute run_fn(block_idx, block) for blocks[start_idx:] with 2-slot double-buffered prefetch."""
         self.ensure_resident()
@@ -1589,6 +1723,7 @@ class FixedSlotBlockStreamer:
                 if self.keep < self.n_blocks:
                     self.restore_host_refs()
 
+    @_execution
     def _run_blocks_streamed(self, h, t_emb, mod_segments, layout, transformer_options):
         if self._orig_run_blocks is not None and self.keep < self.n_blocks and not self.slot_arenas:
             # Closed-streamer fallback if an external object_patch closure still references this method
@@ -1633,7 +1768,10 @@ class FixedSlotBlockStreamer:
             self.step_blocks(run_one)
             return h
 
-    def close(self) -> None:
+    def _remove_hooks(self) -> None:
+        if getattr(self, "_forward_end_handle", None) is not None:
+            self._forward_end_handle.remove()
+            self._forward_end_handle = None
         if getattr(self, "_residency_hook_handle", None) is not None:
             try:
                 self._residency_hook_handle.remove()
@@ -1658,17 +1796,28 @@ class FixedSlotBlockStreamer:
             elif getattr(self.dm, "_run_blocks", None) == self._run_blocks_streamed:
                 self.dm._run_blocks = self._orig_run_blocks
             self._orig_run_blocks = None
-        if getattr(self, "has_streams", False) and self.keep < getattr(self, "n_blocks", 0):
-            try:
-                with self.runtime.device_context(self.device):
-                    if getattr(self, "copy_stream", None) is not None:
-                        self.copy_stream.synchronize()
-                    cur = self.runtime.current_stream(self.device)
-                    if cur is not None:
-                        cur.synchronize()
-            except Exception:
-                pass
+
+    @_serialized
+    def close(self) -> None:
+        if self._active or getattr(self, "_editing", False):
+            raise RuntimeError("Cannot close a streamer from its active forward or weight edit")
+        if self.has_streams and self.keep < self.n_blocks:
+            with self.runtime.device_context(self.device):
+                if self.copy_stream is not None:
+                    self.copy_stream.synchronize()
+                for event in self.ev_compute_done:
+                    event.synchronize()
+                cur = self.runtime.current_stream(self.device)
+                if cur is not None:
+                    cur.synchronize()
+        pin_pool = getattr(self, "_exact_pin_pool", None)
+        if pin_pool is not None:
+            pin_pool.unregister_all()
+            if pin_pool.registered_bytes:
+                raise RuntimeError("Host buffers still registered; retry streamer close")
         self.restore_host_refs()
+        self._remove_hooks()
+        self._closed = True
         self.slot_bindings.clear()
         self.group_slot_bindings.clear()
         self.slot_arenas.clear()
@@ -1680,9 +1829,6 @@ class FixedSlotBlockStreamer:
         self.group_orig_refs.clear()
         self._unpartitioned_orig_refs.clear()
         self._stream_groups.clear()
-        pin_pool = getattr(self, "_exact_pin_pool", None)
-        if pin_pool is not None:
-            pin_pool.unregister_all()
 
     def __enter__(self) -> "FixedSlotBlockStreamer":
         return self

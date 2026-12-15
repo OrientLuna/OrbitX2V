@@ -89,14 +89,15 @@ def _scan_ast_guards() -> list[str]:
 
 def _run_cold_imports(modules: list[str]) -> None:
     env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "utf-8"
     env.pop("PYTHONPATH", None)
     for mod in modules:
         proc = subprocess.run(
-            [sys.executable, "-I", "-c", f"import {mod}"],
+            [sys.executable, "-I", "-X", "utf8", "-c", f"import {mod}"],
             cwd=str(REPO_ROOT.parent),
             env=env,
             capture_output=True,
-            text=True,
+            encoding="utf-8", errors="replace",
             timeout=60,
         )
         if proc.returncode != 0:
@@ -111,11 +112,11 @@ def _run_cold_imports(modules: list[str]) -> None:
             "assert pm.malloc_trim() is False"
         )
         proc = subprocess.run(
-            [sys.executable, "-I", "-c", win_probe],
+            [sys.executable, "-I", "-X", "utf8", "-c", win_probe],
             cwd=str(REPO_ROOT.parent),
             env=env,
             capture_output=True,
-            text=True,
+            encoding="utf-8", errors="replace",
             timeout=60,
         )
         if proc.returncode != 0:

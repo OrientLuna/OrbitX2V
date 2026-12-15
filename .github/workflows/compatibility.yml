@@ -1,4 +1,4 @@
-name: Scheduled Compatibility & Windows Portable
+name: Compatibility / Extended
 
 on:
   schedule:
@@ -9,61 +9,10 @@ permissions:
   contents: read
 
 jobs:
-  floating-deps-matrix:
-    uses: ./.github/workflows/test-core.yml
+  unit:
+    uses: ./.github/workflows/test-unit.yml
+    with:
+      extended: true
 
-  windows-portable-py313:
-    name: Windows Embeddable Python 3.13
-    runs-on: windows-2025
-    timeout-minutes: 25
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-
-      - name: Set up host Python 3.13 for wheel build
-        id: setup-py
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
-
-      - name: Set up uv
-        uses: astral-sh/setup-uv@v5
-        with:
-          enable-cache: true
-          cache-dependency-glob: pyproject.toml
-
-      - name: Prepare Windows Embeddable Python 3.13 & test base wheel
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $tmp = "${{ runner.temp }}\portable_test"
-          $pyDir = "$tmp\python_embeded"
-          New-Item -ItemType Directory -Force -Path $tmp, $pyDir | Out-Null
-
-          $embedZip = "$tmp\python-3.13.3-embed-amd64.zip"
-          Invoke-WebRequest -Uri "https://www.python.org/ftp/python/3.13.3/python-3.13.3-embed-amd64.zip" -OutFile $embedZip
-          Expand-Archive -Path $embedZip -DestinationPath $pyDir -Force
-
-          $pth = "$pyDir\python313._pth"
-          (Get-Content $pth) -replace '^\s*#\s*import site', 'import site' | Set-Content $pth
-          Add-Content -Path $pth -Value "Lib\site-packages"
-
-          $siteDir = "$pyDir\Lib\site-packages"
-          New-Item -ItemType Directory -Force -Path $siteDir | Out-Null
-
-          python -m pip install --upgrade pip build
-          python -m build --wheel --outdir "$tmp\dist"
-          $whl = (Get-ChildItem "$tmp\dist\*.whl")[0].FullName
-
-          uv pip install --python "$pyDir\python.exe" --target "$siteDir" --index-url https://download.pytorch.org/whl/cpu torch
-          uv pip install --python "$pyDir\python.exe" --target "$siteDir" "$whl"
-
-          Push-Location $tmp
-          try {
-            $env:PYTHONPATH = ""
-            & "$pyDir\python.exe" -c "import sys, orbit_x2v, orbit_x2v.pinned_memory as pm, orbit_x2v.runtime_primitives, orbit_x2v.cli; assert pm._get_libc() is None; assert pm.fadvise_sequential('x') is False; assert pm.malloc_trim() is False; print('PORTABLE_PY313_OK', orbit_x2v.__version__, sys.executable)"
-            & "$pyDir\python.exe" -m orbit_x2v.cli --help | Out-Null
-            & "$pyDir\python.exe" -m orbit_x2v.cli magi2-plan | Out-Null
-          } finally {
-            Pop-Location
-          }
+  portable:
+    uses: ./.github/workflows/test-portable.yml

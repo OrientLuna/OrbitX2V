@@ -15,6 +15,7 @@ import sys
 import threading
 import weakref
 from dataclasses import dataclass, field
+from functools import wraps
 from pathlib import Path
 from typing import Any, Literal
 
@@ -663,7 +664,12 @@ class SVDQuantBypassLinear(torch.nn.Module):
         scale: float = 1.0,
     ) -> None:
         super().__init__()
+        self.validate_wrap(base)
         object.__setattr__(self, "_base_mod", base)
+        # comfy.pinned_memory uses module.__dict__.setdefault, bypassing
+        # descriptors. A late wrapper and its op must see the same pin table.
+        if hasattr(base, "_v") or hasattr(base, "_pin_state"):
+            self.__dict__["_pins"] = vars(base).setdefault("_pins", {})
         w_param = base._parameters.get("weight")
         if w_param is None or isinstance(w_param, torch.nn.Parameter):
             self.register_parameter("weight", w_param)
@@ -754,6 +760,15 @@ class SVDQuantBypassLinear(torch.nn.Module):
         self._lora_cache[lkey] = (a_t, b_t)
         return a_t, b_t
 
+    @staticmethod
+    def validate_wrap(base: torch.nn.Module) -> None:
+        # CombinedLinear.linears and an in-flight prefetch both retain actual
+        # module identities. A property proxy cannot transfer those references.
+        if getattr(base, "_pins", None):
+            raise RuntimeError("Cannot replace a pinned ComfyUI module; unload it before attaching LoRA")
+        if getattr(base, "_prefetch", None) is not None or getattr(base, "_combined_linear", None) is not None:
+            raise RuntimeError("Cannot wrap a prefetched or combined linear; unload it before attaching LoRA")
+
     def _sync_base_tensors(self) -> None:
         base_mod = object.__getattribute__(self, "_base_mod")
         base_params = getattr(base_mod, "_parameters", None)
@@ -784,6 +799,7 @@ class SVDQuantBypassLinear(torch.nn.Module):
     _combined_linear = property(
         lambda self: getattr(self.base, "_combined_linear", None),
         lambda self, group: setattr(self.base, "_combined_linear", group),
+        lambda self: delattr(self.base, "_combined_linear"),
     )
     _v = _comfy_runtime_attr("_v")
     _prefetch = _comfy_runtime_attr("_prefetch")
@@ -1864,6 +1880,24 @@ def _classify_adapter_entry(entry: dict[str, Any]) -> str | None:
     return None
 
 
+def _adapter_edit(fn):
+    @wraps(fn)
+    def guarded(model_patcher_or_dm, *args, **kwargs):
+        from .streaming import model_lifecycle_lock
+
+        model = getattr(model_patcher_or_dm, "model", model_patcher_or_dm)
+        dm = getattr(model, "diffusion_model", model_patcher_or_dm)
+        if not isinstance(dm, torch.nn.Module):
+            return fn(model_patcher_or_dm, *args, **kwargs)
+        with model_lifecycle_lock(dm):
+            owner = getattr(dm, "_orbit_block_streamer", None)
+            edit = getattr(owner, "edit_weights", nullcontext)
+            with edit():
+                return fn(model_patcher_or_dm, *args, **kwargs)
+    return guarded
+
+
+@_adapter_edit
 def apply_lora_to_svdquant_model(
     model_patcher_or_dm: Any,
     lora_sd: dict[str, torch.Tensor],
@@ -1991,6 +2025,8 @@ def apply_lora_to_svdquant_model(
                     f"dora_scale={tuple(pair['dora_scale'].shape)} vs out={exp_out}"
                 )
 
+        if not isinstance(targets[mod_path], SVDQuantBypassLinear):
+            SVDQuantBypassLinear.validate_wrap(targets[mod_path])
         validated_plan.append((lora_base, mod_path, fmt, pair, out_slice, swap_halves))
 
     dora_quant_warned = False
@@ -2134,6 +2170,7 @@ def apply_lora_to_svdquant_model(
     )
 
 
+@_adapter_edit
 def clear_svdquant_lora_adapters(model_patcher_or_dm: Any, *, source: str | None = None) -> int:
     """Remove dynamic runtime LoRA/delta adapters (all or filtered by ``source``) from SVDQuantBypassLinear."""
     dm = getattr(getattr(model_patcher_or_dm, "model", model_patcher_or_dm), "diffusion_model", model_patcher_or_dm)
@@ -2151,6 +2188,7 @@ def clear_svdquant_lora_adapters(model_patcher_or_dm: Any, *, source: str | None
     return removed
 
 
+@_adapter_edit
 def fuse_svdquant_bypass_lora(
     model_patcher_or_dm: Any,
     *,

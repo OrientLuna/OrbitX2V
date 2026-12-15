@@ -118,6 +118,8 @@ def _iter_cgroup_ancestors(root: Path, rel_path: str) -> list[Path]:
     cur = root
     dirs.append(cur)
     for part in clean_parts:
+        if part == ".." or (len(part) >= 2 and part[1] == ":"):
+            return [root]
         cur = cur / part
         dirs.append(cur)
     dirs.reverse()

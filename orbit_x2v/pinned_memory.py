@@ -17,8 +17,8 @@ import torch
 
 from .backends.runtime import CudaHostMemoryManager, PAGE_SIZE, align_page_bytes as align_page
 
-POSIX_FADV_SEQUENTIAL = 2
-POSIX_FADV_DONTNEED = 4
+POSIX_FADV_SEQUENTIAL = getattr(os, "POSIX_FADV_SEQUENTIAL", 2)
+POSIX_FADV_DONTNEED = getattr(os, "POSIX_FADV_DONTNEED", 4)
 
 _LIBC_LOCK = threading.Lock()
 _LIBC: ctypes.CDLL | None = None
@@ -43,22 +43,14 @@ def _get_libc() -> ctypes.CDLL | None:
 
 def _posix_fadvise(path: str | Path, advice: int) -> bool:
     """Invoke Linux posix_fadvise(fd, 0, 0, advice) safely on ``path``."""
-    libc = _get_libc()
-    if libc is None or not hasattr(libc, "posix_fadvise"):
+    if os.name != "posix" or not hasattr(os, "posix_fadvise"):
         return False
-    fd = -1
     try:
-        fd = os.open(os.fspath(path), os.O_RDONLY)
-        rc = int(libc.posix_fadvise(ctypes.c_int(fd), ctypes.c_longlong(0), ctypes.c_longlong(0), ctypes.c_int(int(advice))))
-        return rc == 0
-    except OSError:
+        with open(path, "rb") as src:
+            os.posix_fadvise(src.fileno(), 0, 0, advice)
+        return True
+    except (OSError, ValueError, TypeError, OverflowError):
         return False
-    finally:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
 
 
 def fadvise_dontneed(path: str | Path) -> bool:

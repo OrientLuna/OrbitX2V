@@ -1,9 +1,21 @@
-name: CI
+name: CI / Fast
 
 on:
   pull_request:
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+      - 'blogs/**'
+      - 'assets/**'
+      - 'LICENSE'
   push:
     branches: [main]
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+      - 'blogs/**'
+      - 'assets/**'
+      - 'LICENSE'
   workflow_dispatch:
 
 permissions:
@@ -14,8 +26,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  test-core:
-    uses: ./.github/workflows/test-core.yml
+  test-unit:
+    uses: ./.github/workflows/test-unit.yml
 
   test-package:
     uses: ./.github/workflows/test-package.yml

@@ -183,3 +183,133 @@ def test_loader_rejects_ptd_step_lora_and_standard_lora(tmp_path: Path, monkeypa
     )
     with pytest.raises(ValueError, match="appears to be a LoRA adapter file"):
         load_pruned_diffusion_model(lora_p)
+
+
+def test_forward_serializes_close_and_releases_on_failure():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    model = _ToyDiT()
+    entered, resume, closing = Event(), Event(), Event()
+    streamer = FixedSlotBlockStreamer(model, keep_gpu_blocks=0, device="cpu")
+
+    def block(*_):
+        entered.set()
+        assert resume.wait(5)
+        raise ValueError("forward failure")
+
+    def close():
+        closing.set()
+        streamer.close()
+
+    handle = model.blocks[0].register_forward_pre_hook(block)
+    with ThreadPoolExecutor(2) as pool:
+        work = pool.submit(model, torch.ones(1, 16))
+        try:
+            assert entered.wait(5)
+            finish = pool.submit(close)
+            assert closing.wait(5)
+            assert not finish.done()
+        finally:
+            resume.set()
+        with pytest.raises(ValueError, match="forward failure"):
+            work.result(5)
+        finish.result(5)
+    handle.remove()
+    streamer.close()
+    assert not hasattr(model, "_orbit_block_streamer")
+    assert not model._forward_hooks and not model._forward_pre_hooks
+    assert model(torch.ones(1, 16)).isfinite().all()
+
+
+def test_exclusive_streamer_and_failed_registration(monkeypatch):
+    model = _ToyDiT()
+    model.blocks[1]._v = object()
+    with pytest.raises(RuntimeError, match="DynamicVRAM"):
+        FixedSlotBlockStreamer(model, device="cpu")
+    del model.blocks[1]._v
+    with FixedSlotBlockStreamer(model, device="cpu", keep_gpu_blocks=0) as st:
+        with pytest.raises(RuntimeError, match="already"):
+            FixedSlotBlockStreamer(model, device="cpu")
+        with pytest.raises(RuntimeError, match="active forward"):
+            st.step_blocks(lambda *_: st.close())
+    monkeypatch.setattr(model, "register_forward_pre_hook", lambda *a, **kw: pytest.fail("injected"))
+    with pytest.raises(pytest.fail.Exception, match="injected"):
+        FixedSlotBlockStreamer(model, device="cpu", keep_gpu_blocks=0)
+    assert not hasattr(model, "_orbit_block_streamer")
+    assert all(not m._forward_hooks and not m._forward_pre_hooks for m in model.modules())
+
+
+def test_runner_sampling_lease_restores_methods_on_error():
+    from types import SimpleNamespace
+    from orbit_x2v.dense.runner import _sampling_streamer
+
+    dm = _ToyDiT()
+    mp = SimpleNamespace(model_size=lambda: 1)
+    with pytest.raises(ValueError):
+        with _sampling_streamer(mp, dm, 1, torch.device("cpu")):
+            assert mp.loaded_size() == mp.model_size() > 1
+            assert mp.partially_unload(None, 100) == 0
+            raise ValueError
+    assert mp.model_size() == 1 and not hasattr(mp, "loaded_size")
+    assert not hasattr(dm, "_orbit_block_streamer")
+
+
+def test_absolute_eviction_target_with_policy_cap():
+    from orbit_x2v.dense.stage_admission import StageMemorySnapshot, plan_stage2_admission
+
+    snapshot = StageMemorySnapshot(24, 14, 6, 4, 100)
+    plan = plan_stage2_admission(snapshot, dit_resident_bytes=3, activation_reserve_bytes=1,
+                                 max_vram_bytes=9, headroom_bytes=0)
+    assert plan.needs_eviction and plan.target_free_bytes == 16
+    uma = StageMemorySnapshot(24, 3, 6, 4, 3, is_unified_memory=True)
+    plan = plan_stage2_admission(uma, dit_resident_bytes=9, activation_reserve_bytes=1, headroom_bytes=0)
+    assert plan.needs_eviction and plan.target_free_bytes == 4
+
+
+def test_late_lora_rebuilds_slot_bindings_and_restores_bias():
+    from orbit_x2v.dense.loader import apply_lora_to_svdquant_model, clear_svdquant_lora_adapters
+
+    dm = _ToyDiT()
+    x = torch.ones(1, 16)
+    base = dm.blocks[0].proj
+    original = base(x).detach()
+    with FixedSlotBlockStreamer(dm, keep_gpu_blocks=0, device="cpu") as streamer:
+        report = apply_lora_to_svdquant_model(dm, {
+            "blocks.0.proj.lora_down.weight": torch.ones(1, 16),
+            "blocks.0.proj.lora_up.weight": torch.ones(16, 1),
+        })
+        assert report.matched_keys == 1
+        wrapped = dm.blocks[0].proj
+        def check(_, block):
+            assert block.proj.weight is base.weight and block.proj.bias is base.bias
+            return block.proj(x)
+        assert torch.allclose(streamer.run_single_block(0, check), original + 16, atol=1e-4)
+        assert wrapped.bias is base.bias
+        assert clear_svdquant_lora_adapters(dm) == 1
+        assert torch.allclose(streamer.run_single_block(0, check), original)
+
+
+def test_scoped_runner_unload_survives_registry_mutation(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from orbit_x2v.dense.runner import MiniMaxH3Runner
+
+    mp = SimpleNamespace(model=object())
+    sibling = SimpleNamespace(model=SimpleNamespace(model=mp.model), model_unload=Mock())
+    added = object()
+    registry = [sibling]
+    def unload():
+        registry.insert(0, added)
+        return True
+    lm = SimpleNamespace(model=mp, model_unload=Mock(side_effect=unload))
+    registry.append(lm)
+    mm = SimpleNamespace(current_loaded_models=registry)
+    monkeypatch.setitem(sys.modules, "comfy", SimpleNamespace(model_management=mm))
+    monkeypatch.setitem(sys.modules, "comfy.model_management", mm)
+    cpu = SimpleNamespace(backend_name="cpu", empty_cache=lambda: None)
+    for ids in (set(), {id(mp)}):
+        MiniMaxH3Runner._clear_vram(discard_models=True, owned_model_ids=ids, runtime=cpu)
+    assert registry == [added, sibling]
+    lm.model_unload.assert_called_once()
+    sibling.model_unload.assert_not_called()

@@ -1,4 +1,4 @@
-name: Publish orbit-x2v to PyPI
+name: Publish / PyPI
 
 on:
   push:
@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   check-version:
-    name: Verify version & tag
+    name: Version / Tag
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -26,20 +26,25 @@ jobs:
       - name: Check version consistency
         run: |
           if [[ "${{ github.ref_type }}" == "tag" ]]; then
-            python ci/check_version.py --tag "${{ github.ref_name }}" --strict-semver
+            python ci/check_version.py --tag "$GITHUB_REF_NAME" --strict-semver
           else
             python ci/check_version.py --strict-semver
           fi
 
-  gate-core:
-    uses: ./.github/workflows/test-core.yml
+  gate-unit:
+    uses: ./.github/workflows/test-unit.yml
+    with:
+      extended: true
 
   gate-package:
     uses: ./.github/workflows/test-package.yml
 
+  gate-portable:
+    uses: ./.github/workflows/test-portable.yml
+
   publish:
     name: Publish tested artifacts to PyPI via OIDC
-    needs: [check-version, gate-core, gate-package]
+    needs: [check-version, gate-unit, gate-package, gate-portable]
     runs-on: ubuntu-24.04
     if: github.repository_owner == 'OrientLuna'
     permissions:
