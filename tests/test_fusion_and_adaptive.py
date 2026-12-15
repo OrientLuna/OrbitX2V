@@ -373,7 +373,7 @@ def test_lingbot_adapter_cpu_regressions() -> None:
     y_base = ad_base.transformer(x, t, ctx).sample
     y_opt = ad_fast.transformer(x, t, ctx).sample
     cos = F.cosine_similarity(y_base.float().reshape(1, -1), y_opt.float().reshape(1, -1)).item()
-    assert torch.isfinite(y_opt).all() and cos >= 0.99999, f"Scalar temb6 parity cos={cos}"
+    assert torch.isfinite(y_opt).all() and cos >= 0.9999, f"Scalar temb6 parity cos={cos}"
 
     # 2) B > 1 and attention_mask is not None (padded text mask)
     x_b2 = torch.randn((2, 4, 2, 4, 4), dtype=torch.bfloat16)

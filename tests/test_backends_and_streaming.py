@@ -1585,6 +1585,7 @@ def test_stage_rpc_buffered_bytes_cap_and_lingbot_runtime_eviction(tmp_path: Pat
 
 def test_round18_lingbot_nonstreaming_rpc_trickle_and_bit_fingerprint(monkeypatch, tmp_path: Path) -> None:
     """Round-18 P0/P1 regressions: non-streaming LingBot load, RPC trickle/multi-chunk cap, and 1-ULP bit fingerprint."""
+    import select
     import socket
     import threading
     import time
@@ -1666,11 +1667,16 @@ def test_round18_lingbot_nonstreaming_rpc_trickle_and_bit_fingerprint(monkeypatc
             ).encode("ascii")
         )
         for part in parts:
+            readable, _, _ = select.select([trickle], [], [], 0.0)
+            if readable:
+                break
             try:
                 trickle.sendall(part)
             except OSError:
                 break
-            time.sleep(0.045)
+            readable, _, _ = select.select([trickle], [], [], 0.05)
+            if readable:
+                break
         resp = b""
         while True:
             try:
@@ -1873,6 +1879,10 @@ def test_streamer_single_copy_host_storage_and_external_run_blocks_coexistence()
 
 def test_release_mmap_tensor_pages_interior_clean(tmp_path) -> None:
     """Verify _find_file_mmap_ranges + _release_mmap_tensor_pages drops strictly interior pages safely."""
+    if not sys.platform.startswith("linux"):
+        import pytest as _pytest
+
+        _pytest.skip("Linux /proc/self/maps + madvise(MADV_DONTNEED) interior page release")
     import mmap as _mmap
     import os
     from orbit_x2v.dense.streaming import (

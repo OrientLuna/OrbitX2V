@@ -224,7 +224,7 @@ def _scan_safetensors_dir(
                 scanned.append(
                     {
                         "path": str(ckpt_p),
-                        "rel_path": str(ckpt_p.relative_to(base)),
+                        "rel_path": ckpt_p.relative_to(base).as_posix(),
                         "detected_family": family.family_id,
                         "detected_variant": "unknown",
                         "asset_role": "non_dit_auxiliary",
@@ -249,7 +249,7 @@ def _scan_safetensors_dir(
             scanned.append(
                 {
                     "path": str(ckpt_p),
-                    "rel_path": str(ckpt_p.relative_to(base)),
+                    "rel_path": ckpt_p.relative_to(base).as_posix(),
                     "detected_family": family.family_id,
                     "detected_variant": spec.variant,
                     "confidence": round(float(confidence), 3),
@@ -260,7 +260,7 @@ def _scan_safetensors_dir(
                 }
             )
         except Exception as exc:
-            scanned.append({"path": str(ckpt_p), "rel_path": str(ckpt_p.relative_to(base)), "error": str(exc)})
+            scanned.append({"path": str(ckpt_p), "rel_path": ckpt_p.relative_to(base).as_posix(), "error": str(exc)})
     return scanned
 
 

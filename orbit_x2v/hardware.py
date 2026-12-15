@@ -113,7 +113,7 @@ def _parse_stat_inactive_file(stat_path: Path, keys: tuple[str, ...]) -> int:
 
 
 def _iter_cgroup_ancestors(root: Path, rel_path: str) -> list[Path]:
-    clean_parts = [p for p in Path(rel_path).parts if p not in ("", "/", ".")]
+    clean_parts = [p for p in rel_path.replace("\\", "/").split("/") if p not in ("", ".")]
     dirs: list[Path] = []
     cur = root
     dirs.append(cur)

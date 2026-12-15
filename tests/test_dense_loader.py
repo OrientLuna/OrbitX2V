@@ -250,7 +250,11 @@ def test_should_use_parallel_loader_respects_aimdo_and_headroom(monkeypatch, tmp
     import types
     import psutil as _ps
     import orbit_x2v.hardware as hw_mod
+    import orbit_x2v.dense.loader as loader_mod
     from orbit_x2v.dense.loader import _should_use_parallel_loader
+
+    monkeypatch.setattr(loader_mod, "_is_rotational_storage", lambda _p: False)
+    monkeypatch.setattr(loader_mod, "detect_storage_kind", lambda _p: "non_rotational")
 
     f = tmp_path / "dummy.safetensors"
     f.write_bytes(b"0" * 1024)

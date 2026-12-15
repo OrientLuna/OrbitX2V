@@ -101,6 +101,7 @@ class StageRPCServer:
                     self.send_header("Connection", "close")
                 self.end_headers()
                 self.wfile.write(body)
+                self.wfile.flush()
 
             def do_GET(self) -> None:  # noqa: N802
                 if urlparse(self.path).path == "/health":
