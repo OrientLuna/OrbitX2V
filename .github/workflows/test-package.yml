@@ -1,0 +1,111 @@
+name: Package Build & Clean Install
+
+on:
+  workflow_call:
+
+jobs:
+  build:
+    name: Build sdist & wheel
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build & validate distribution archives
+        run: |
+          python -m pip install --upgrade pip build twine
+          python -m build
+          python -m twine check --strict dist/*
+          python - <<'PY'
+          import tarfile, zipfile
+          from pathlib import Path
+          bad_exts = (".safetensors", ".pt", ".pth", ".gguf", ".mp4", ".ckpt")
+          wheels = list(Path("dist").glob("*.whl"))
+          sdists = list(Path("dist").glob("*.tar.gz"))
+          assert len(wheels) == 1 and len(sdists) == 1, f"Unexpected dist files: {list(Path('dist').iterdir())}"
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = zf.namelist()
+              assert any("share/orbit-x2v/configs/" in n for n in names), "Missing configs in wheel"
+              assert not any(n.lower().endswith(bad_exts) for n in names), "Unexpected binary weight in wheel"
+          with tarfile.open(sdists[0], "r:gz") as tf:
+              names = tf.getnames()
+              assert not any(n.lower().endswith(bad_exts) for n in names), "Unexpected binary weight in sdist"
+          print("DIST_AUDIT_OK:", wheels[0].name, sdists[0].name)
+          PY
+
+      - name: Upload built distributions
+        uses: actions/upload-artifact@v4
+        with:
+          name: orbit-x2v-dist
+          path: dist/*
+
+  verify-install:
+    name: Clean install (${{ matrix.os }} / py${{ matrix.python }})
+    needs: build
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            python: "3.11"
+          - os: ubuntu-24.04
+            python: "3.12"
+          - os: windows-2025
+            python: "3.13"
+
+    steps:
+      - name: Check out repository (for smoke script only)
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python }}
+        id: setup-py
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Download built distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: orbit-x2v-dist
+          path: ${{ runner.temp }}/dist
+
+      - name: Smoke-test wheel & sdist in isolated venvs outside source tree
+        shell: bash
+        run: |
+          BASE_PY="${{ steps.setup-py.outputs.python-path }}"
+          TMP_DIR="${{ runner.temp }}"
+          SMOKE_SCRIPT="${GITHUB_WORKSPACE}/ci/smoke_installed.py"
+          WHL=$(ls "$TMP_DIR"/dist/*.whl | head -n 1)
+          SDIST=$(ls "$TMP_DIR"/dist/*.tar.gz | head -n 1)
+
+          for kind in wheel sdist; do
+            VENV_DIR="$TMP_DIR/smoke-$kind"
+            rm -rf "$VENV_DIR"
+            "$BASE_PY" -m venv "$VENV_DIR"
+            if [ -f "$VENV_DIR/Scripts/python.exe" ]; then
+              VPY="$VENV_DIR/Scripts/python.exe"
+            else
+              VPY="$VENV_DIR/bin/python"
+            fi
+            "$VPY" -m pip install --upgrade pip
+            if [ "$kind" = "wheel" ]; then
+              "$VPY" -m pip install "$WHL"
+            else
+              "$VPY" -m pip install "$SDIST"
+            fi
+            "$VPY" -m pip check
+            (cd "$TMP_DIR" && env -u PYTHONPATH "$VPY" -I "$SMOKE_SCRIPT")
+            if [ "$kind" = "wheel" ]; then
+              "$VPY" -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+              "$VPY" -m pip check
+              (cd "$TMP_DIR" && env -u PYTHONPATH "$VPY" -I "$SMOKE_SCRIPT" --with-torch)
+            fi
+          done

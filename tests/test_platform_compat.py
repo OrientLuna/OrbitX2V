@@ -81,3 +81,76 @@ def test_late_wrapper_shares_dynamic_state():
     del wrapped._v
     assert not hasattr(wrapped, "_v") and not hasattr(base, "_v")
     assert set(wrapped.state_dict()) == {"weight", "bias"}
+
+
+@pytest.mark.parametrize("backend", ["pread", "mmap"])
+def test_reader_binary_payload_and_handle_release(tmp_path, backend):
+    payload = bytes(range(256)) + b"\x1a\x00\r\n\x1a" * 32
+    data = {"raw_bytes": torch.frombuffer(bytearray(payload), dtype=torch.uint8).clone()}
+    path = tmp_path / "测试_权重_0x1a.safetensors"
+    save_file(data, str(path))
+
+    with FileBackedWeightReader(path, backend=backend) as reader:
+        out = reader.read_tensor("raw_bytes")
+        assert torch.equal(out, data["raw_bytes"])
+
+    # Verify no lingering file handles or open mmaps prevent rename/unlink on Windows.
+    renamed = tmp_path / "测试_权重_renamed.safetensors"
+    path.rename(renamed)
+    renamed.unlink()
+    assert not path.exists() and not renamed.exists()
+
+
+def test_cold_import_subprocesses():
+    env = os.environ.copy()
+    env.pop("PYTHONPATH", None)
+    for mod in (
+        "orbit_x2v",
+        "orbit_x2v.cli",
+        "orbit_x2v.pinned_memory",
+        "orbit_x2v.residency",
+        "orbit_x2v.runtime_primitives",
+        "orbit_x2v.dense.loader",
+        "orbit_x2v.dense.text_encoder",
+    ):
+        proc = subprocess.run(
+            [sys.executable, "-I", "-c", f"import {mod}"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert proc.returncode == 0, f"{mod}: {proc.stderr}"
+
+
+def test_w3a8_int8_runtime_truth_table(monkeypatch):
+    import importlib.metadata as importlib_metadata
+    import json
+    import types
+    from orbit_x2v.dense.loader import validate_w3a8_int8_runtime
+
+    w3a8_meta = {"_quantization_metadata": json.dumps({"layers": {"blk.0": {"format": "w3a8_int8"}}})}
+    non_w3a8_meta = {"_quantization_metadata": json.dumps({"layers": {"blk.0": {"format": "nvfp4"}}})}
+
+    # Non-w3a8 checkpoints do not trigger the runtime check even if dependencies are absent.
+    qops_empty = types.SimpleNamespace(QUANT_ALGOS={})
+    monkeypatch.setitem(sys.modules, "comfy", types.SimpleNamespace(quant_ops=qops_empty))
+    monkeypatch.setitem(sys.modules, "comfy.quant_ops", qops_empty)
+    validate_w3a8_int8_runtime(non_w3a8_meta, "nvfp4.safetensors")
+
+    # Missing w3a8_int8 algo in comfy.quant_ops fails fast.
+    monkeypatch.setattr(importlib_metadata, "version", lambda name: "0.2.44" if name == "comfy-kitchen" else "0.0.0")
+    with pytest.raises(RuntimeError, match="w3a8_int8"):
+        validate_w3a8_int8_runtime(w3a8_meta, "model.safetensors")
+
+    # Supported algo + older comfy-kitchen fails fast.
+    qops_ok = types.SimpleNamespace(QUANT_ALGOS={"w3a8_int8": object()})
+    monkeypatch.setitem(sys.modules, "comfy", types.SimpleNamespace(quant_ops=qops_ok))
+    monkeypatch.setitem(sys.modules, "comfy.quant_ops", qops_ok)
+    monkeypatch.setattr(importlib_metadata, "version", lambda name: "0.2.41" if name == "comfy-kitchen" else "0.0.0")
+    with pytest.raises(RuntimeError, match="comfy-kitchen>=0.2.42"):
+        validate_w3a8_int8_runtime(w3a8_meta, "model.safetensors")
+
+    # Supported algo + comfy-kitchen>=0.2.42 passes.
+    monkeypatch.setattr(importlib_metadata, "version", lambda name: "0.2.42" if name == "comfy-kitchen" else "0.0.0")
+    validate_w3a8_int8_runtime(w3a8_meta, "model.safetensors")

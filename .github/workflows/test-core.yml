@@ -1,0 +1,64 @@
+name: Core Tests
+
+on:
+  workflow_call:
+
+jobs:
+  pytest:
+    name: ${{ matrix.os }} / py${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+        python: ["3.11", "3.12", "3.13"]
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python }}
+        id: setup-py
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install CPU-only PyTorch and test dependencies
+        shell: bash
+        run: |
+          PY="${{ steps.setup-py.outputs.python-path }}"
+          uv pip install --python "$PY" --index-url https://download.pytorch.org/whl/cpu torch
+          uv pip install --python "$PY" pytest safetensors huggingface-hub comfy-kitchen diffusers transformers accelerate numpy pillow psutil
+          uv pip install --python "$PY" --no-deps --no-build-isolation -e .
+
+      - name: Verify CPU-only PyTorch runtime
+        shell: bash
+        run: |
+          "${{ steps.setup-py.outputs.python-path }}" -c "import torch; print(torch.__version__, torch.version.cuda); assert torch.version.cuda is None"
+
+      - name: Run version & platform import checks
+        shell: bash
+        run: |
+          PY="${{ steps.setup-py.outputs.python-path }}"
+          "$PY" ci/check_version.py
+          "$PY" ci/check_platform_imports.py --mode full
+
+      - name: Run unit tests
+        shell: bash
+        run: |
+          "${{ steps.setup-py.outputs.python-path }}" -m pytest -q -rs --ignore=tests/test_orbit_x2v.py --junitxml=junit.xml
+
+      - name: Upload JUnit report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-${{ matrix.os }}-py${{ matrix.python }}
+          path: junit.xml
+          if-no-files-found: ignore
