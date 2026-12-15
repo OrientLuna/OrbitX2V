@@ -96,10 +96,10 @@ def test_sequence_chunked_mlp_exact_cpu() -> None:
 
 def test_mmap_host_pinned_region_cpu_slicing() -> None:
     arr = torch.arange(0, 1024, dtype=torch.float32).reshape(32, 32)
-    with tempfile.NamedTemporaryFile() as tmp:
-        tmp.write(arr.numpy().tobytes())
-        tmp.flush()
-        with MmapHostPinnedRegion(tmp.name, register_cuda=False) as region:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_file = Path(tmpdir) / "mmap_region.bin"
+        tmp_file.write_bytes(arr.numpy().tobytes())
+        with MmapHostPinnedRegion(tmp_file, register_cuda=False) as region:
             assert region.pinned is False
             assert region.pin_reason == "register_cuda=False"
             t = region.slice_tensor(offset=0, shape=(32, 32), dtype=torch.float32)
@@ -772,8 +772,8 @@ def test_round4_fusion_kernels_bidirectional_uninstall_and_rpc_limits(monkeypatc
             return _call
 
     monkeypatch.setattr(fk, "_require_triton", lambda: None)
-    monkeypatch.setattr(fk, "_rmsnorm_rope_inplace_kernel", _DummyKernel("rope"))
-    monkeypatch.setattr(fk, "_residual_gate_rmsnorm_kernel", _DummyKernel("resgate"))
+    monkeypatch.setattr(fk, "_rmsnorm_rope_inplace_kernel", _DummyKernel("rope"), raising=False)
+    monkeypatch.setattr(fk, "_residual_gate_rmsnorm_kernel", _DummyKernel("resgate"), raising=False)
 
     x_nc = torch.randn(1, 2, 2, 8).transpose(1, 2)
     with _pytest.raises(ValueError, match="contiguous"):

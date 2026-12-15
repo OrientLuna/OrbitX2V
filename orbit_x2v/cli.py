@@ -1089,7 +1089,6 @@ def _cmd_magi2_plan(args: argparse.Namespace) -> None:
 
 def main() -> None:
     from . import __version__
-    from .runtime_primitives import BACKEND_SUPPORT_STATUS
 
     parser = argparse.ArgumentParser(
         prog="orbit-x2v",

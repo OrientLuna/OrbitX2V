@@ -16,7 +16,19 @@ from typing import Any, Optional
 import psutil
 import torch
 import torch.nn as nn
-from safetensors import safe_open
+
+try:
+    from safetensors import safe_open
+except ImportError:
+    safe_open = None  # type: ignore[assignment]
+
+
+def _require_safe_open():
+    if safe_open is None:
+        raise ImportError(
+            "safetensors is required to load MAGI-2 checkpoints. Install it via `pip install safetensors`."
+        )
+    return safe_open
 
 from ..kernels_nvfp4 import triton_tiered_nvfp4_mh_moe_fwd, unswizzle_nvfp4_to_device_layout
 from ..pinned_memory import ExactPinnedPool, fadvise_dontneed, malloc_trim
@@ -618,7 +630,7 @@ def _parallel_load_tier0(
         shard_name, keys = item
         shard_path = ckpt_dir / shard_name
         out: dict[str, torch.Tensor] = {}
-        with safe_open(str(shard_path), framework="pt") as handle:
+        with _require_safe_open()(str(shard_path), framework="pt") as handle:
             for k in keys:
                 out[k] = handle.get_tensor(k).to(device=key_to_device[k])
         return out
@@ -725,7 +737,7 @@ def _prepare_one_moe_layer_cpu(
             def _load_key(key_name: str) -> torch.Tensor:
                 sh = weight_map[key_name]
                 if sh not in shard_cache:
-                    shard_cache[sh] = safe_open(str(ckpt_dir / sh), framework="pt")
+                    shard_cache[sh] = _require_safe_open()(str(ckpt_dir / sh), framework="pt")
                 return shard_cache[sh].get_tensor(key_name)
 
             w_f = _load_key(w_key)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import asdict, dataclass, field
-from typing import Any, Callable, Literal, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Literal, Sequence
 
 import psutil
 
@@ -13,7 +13,8 @@ try:
 except ImportError:  # Windows has no getrusage/ru_majflt.
     resource = None
 
-from .plugins.hardware_probe import HardwareSnapshot
+if TYPE_CHECKING:
+    from .plugins.hardware_probe import HardwareSnapshot
 
 AdmissionState = Literal["resident", "streamed", "tier3_disk", "fail_fast"]
 

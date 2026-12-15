@@ -109,4 +109,5 @@ def test_svdquant_bypass_preserves_non_parameter_tensor_subclass_weight() -> Non
     with torch.no_grad():
         y = wrapped(x)
         expected = base(x) + (x @ la.t()) @ lb.t()
-    assert torch.allclose(y, expected, atol=1e-3, rtol=1e-3)
+    # bfloat16 (7 mantissa bits, 1 ULP ~ 7.8e-3) allows 1-ULP difference between fused addmm_ and separate ops.
+    assert torch.allclose(y, expected, atol=5e-3, rtol=1e-2)

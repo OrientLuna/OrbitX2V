@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import py_compile
 import subprocess
 import sys
@@ -51,10 +52,10 @@ def test_pinned_memory() -> None:
     assert pool.unregister_all() == expected_unreg
     assert pool.registered_bytes == 0
 
-    with tempfile.NamedTemporaryFile() as tmp:
-        tmp.write(b"orbit_x2v")
-        tmp.flush()
-        assert isinstance(fadvise_dontneed(tmp.name), bool)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_file = Path(tmpdir) / "fadvise.bin"
+        tmp_file.write_bytes(b"orbit_x2v")
+        assert isinstance(fadvise_dontneed(tmp_file), bool)
     assert isinstance(malloc_trim(0), bool)
 
 
@@ -223,7 +224,8 @@ def test_cli_and_compile() -> None:
     for py_file in sorted((REPO_ROOT / "orbit_x2v").rglob("*.py")):
         py_compile.compile(str(py_file), doraise=True)
 
-    env = {"CUDA_VISIBLE_DEVICES": "", "PATH": "/usr/local/bin:/usr/bin:/bin"}
+    env = os.environ.copy()
+    env["CUDA_VISIBLE_DEVICES"] = ""
     res_info = subprocess.run(
         [sys.executable, "-B", "-m", "orbit_x2v.cli", "info"],
         cwd=str(REPO_ROOT),
