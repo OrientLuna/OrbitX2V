@@ -918,7 +918,7 @@ def test_pruned_loader_sets_fp8_opt_and_cached_patcher_init(tmp_path: Path, monk
         def get_model(self, _sd, _prefix=""):
             seen_optimizations.append(dict(self.optimizations))
             return types.SimpleNamespace(
-                diffusion_model=torch.nn.Module(),
+                diffusion_model=torch.nn.Sequential(torch.nn.Linear(2, 2)),
                 manual_cast_dtype=None,
                 load_model_weights=lambda sd, *_a, **_kw: sd.clear(),
             )
@@ -1007,6 +1007,20 @@ def test_pruned_loader_sets_fp8_opt_and_cached_patcher_init(tmp_path: Path, monk
     )
     assert seen_optimizations == [{"fp8": True}]
     assert mp.cached_patcher_init is not None
+    assert mp.is_dynamic()
+
+    # The same loader must isolate embedded bypasses, including cached rebuilds.
+    def embedded(*args, **kwargs):
+        return {"0.weight": torch.eye(2), "0.lora_A": torch.ones(1, 2), "0.lora_B": torch.ones(2, 1)}, {}
+
+    with monkeypatch.context() as patch:
+        patch.setattr(comfy_utils, "load_torch_file", embedded)
+        static = loader_mod.load_pruned_diffusion_model(ckpt)
+        assert not static.is_dynamic()
+        assert isinstance(static.model.diffusion_model[0], loader_mod.SVDQuantBypassLinear)
+        factory, args = static.cached_patcher_init
+        assert args[-1] is True
+        assert not factory(*args).is_dynamic()
 
     orig_loader = loader_mod.load_pruned_diffusion_model
     monkeypatch.setattr(

@@ -2,6 +2,13 @@
 
 All notable changes to **OrbitX2V (`orbit-x2v`)** are documented in this file.
 
+## [0.5.4.1] - 2026-12-15
+
+- Fixed Windows loading paths that assumed POSIX cache hints, page fault counters or positional reads were available.
+- Fixed SVDQuant prefetch failures in ComfyUI and shared prefetch state with runtime LoRA wrappers.
+
+[Release notes](docs/RELEASE_NOTES_v0.5.4.1.md) · [中文说明](docs/RELEASE_NOTES_v0.5.4.1_zh.md)
+
 ## [0.5.4] - 2026-12-14
 
 ### Fixed & Hardened

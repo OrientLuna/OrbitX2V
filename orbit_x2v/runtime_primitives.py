@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
-import resource
 import time
 from dataclasses import asdict, dataclass, field
 from typing import Any, Callable, Literal, Sequence
 
 import psutil
+
+try:
+    import resource
+except ImportError:  # Windows has no getrusage/ru_majflt.
+    resource = None
 
 from .plugins.hardware_probe import HardwareSnapshot
 
@@ -407,7 +411,7 @@ class ThrashSample:
     step: int
     duration_s: float
     rss_gib: float
-    major_faults: int
+    major_faults: int | None
     thrashing: bool
     reason: str = ""
 
@@ -433,13 +437,15 @@ class ProgressThrashMonitor:
         self.on_thrash = on_thrash
         self._proc = psutil.Process()
         self._step_start_t: float | None = None
-        self._step_start_majflt: int = 0
+        self._step_start_majflt: int | None = 0
         self._baseline_durations: list[float] = []
         self._initial_rss_gib: float = self.current_rss_gib()
         self.history: list[ThrashSample] = []
 
     @staticmethod
-    def _current_major_faults() -> int:
+    def _current_major_faults() -> int | None:
+        if resource is None:
+            return None
         return int(resource.getrusage(resource.RUSAGE_SELF).ru_majflt)
 
     def current_rss_gib(self) -> float:
@@ -462,11 +468,11 @@ class ProgressThrashMonitor:
         else:
             dur = float(duration_s)
         rss = self.current_rss_gib() if rss_gib is None else float(rss_gib)
-        majflt = (
-            max(0, self._current_major_faults() - self._step_start_majflt)
-            if major_faults is None
-            else int(major_faults)
-        )
+        majflt = major_faults
+        if majflt is None and self._step_start_majflt is not None:
+            current = self._current_major_faults()
+            if current is not None:
+                majflt = max(0, current - self._step_start_majflt)
 
         reasons: list[str] = []
         step_idx = int(step)
@@ -477,13 +483,13 @@ class ProgressThrashMonitor:
                 baseline = sorted(self._baseline_durations)[len(self._baseline_durations) // 2]
                 if len(self._baseline_durations) < 3 and dur <= baseline * self.stall_multiplier:
                     self._baseline_durations.append(max(dur, 1e-4))
-                if dur > baseline * self.stall_multiplier and majflt >= self.max_major_faults_per_step // 4:
+                if dur > baseline * self.stall_multiplier and majflt is not None and majflt >= self.max_major_faults_per_step // 4:
                     reasons.append(
                         f"step latency {dur:.2f}s > {self.stall_multiplier:.1f}x baseline ({baseline:.2f}s) with {majflt} major faults"
                     )
         if self.max_step_seconds is not None and dur > self.max_step_seconds:
             reasons.append(f"step latency {dur:.2f}s exceeded ceiling {self.max_step_seconds:.2f}s")
-        if majflt >= self.max_major_faults_per_step:
+        if majflt is not None and majflt >= self.max_major_faults_per_step:
             reasons.append(f"major page faults {majflt} >= {self.max_major_faults_per_step}")
         if rss - self._initial_rss_gib > self.max_rss_growth_gib:
             reasons.append(

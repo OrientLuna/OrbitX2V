@@ -628,6 +628,16 @@ def _get_svdq_low_workspace(
     return buf[:needed_elems].view(rows, cols)
 
 
+def _comfy_runtime_attr(name: str) -> property:
+    # ComfyUI sets state on the wrapper, but base.forward consumes it. Preserve
+    # AttributeError before allocation and after cleanup (hasattr is a guard).
+    return property(
+        lambda self: getattr(self.base, name),
+        lambda self, value: setattr(self.base, name, value),
+        lambda self: delattr(self.base, name),
+    )
+
+
 class SVDQuantBypassLinear(torch.nn.Module):
     """Flat-keyed frozen quantized linear + BF16 SVDQuant bypass + dynamic LoRA/delta adapters (zero repack).
 
@@ -769,6 +779,22 @@ class SVDQuantBypassLinear(torch.nn.Module):
     @property
     def out_features(self):
         return self.base.out_features
+
+    # A runtime LoRA may wrap a layer after DynamicVRAM has allocated it.
+    _combined_linear = property(
+        lambda self: getattr(self.base, "_combined_linear", None),
+        lambda self, group: setattr(self.base, "_combined_linear", group),
+    )
+    _v = _comfy_runtime_attr("_v")
+    _prefetch = _comfy_runtime_attr("_prefetch")
+    _v_signature = _comfy_runtime_attr("_v_signature")
+    _v_weight = _comfy_runtime_attr("_v_weight")
+    _v_bias = _comfy_runtime_attr("_v_bias")
+    _v_relayout = _comfy_runtime_attr("_v_relayout")
+    _pin_state = _comfy_runtime_attr("_pin_state")
+    seed_key = _comfy_runtime_attr("seed_key")
+    weight_lowvram_function = _comfy_runtime_attr("weight_lowvram_function")
+    bias_lowvram_function = _comfy_runtime_attr("bias_lowvram_function")
 
     @property
     def comfy_cast_weights(self):
@@ -1558,6 +1584,11 @@ def load_pruned_diffusion_model(
                 f"OrbitX2VLoadH3UNET [{family_plugin.family_id}] rebuilt {rebuilt} heterogeneous submodules in {unet_path}"
             )
 
+    # Select before assigning weights. Cached rebuilds must keep the same policy.
+    if lora_pairs and not disable_dynamic:
+        disable_dynamic = True
+        if comfy.model_patcher.CoreModelPatcher is not comfy.model_patcher.ModelPatcher:
+            logging.info("OrbitX2V: using static ModelPatcher for %d embedded SVDQuant bypasses", len(lora_pairs))
     ModelPatcher = comfy.model_patcher.ModelPatcher if disable_dynamic else comfy.model_patcher.CoreModelPatcher
     model_patcher = ModelPatcher(
         model,

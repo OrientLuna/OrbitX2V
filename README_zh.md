@@ -1,18 +1,18 @@
-# OrbitX2V (`orbit-x2v`) · `v0.5.4`
+# OrbitX2V (`orbit-x2v`) · `v0.5.4.1`
 
 [English](README.md) | **简体中文**
 
 > 面向消费级显卡、工作站、大容量统一内存及多卡环境的视频与音视频扩散推理引擎。
 
 - **开箱即用的硬件与后端自适应**：`orbit-x2v probe` 自动探测加速卡、实时可用显存/`cgroup` 余量与存储介质（`HDD`/`SSD`），结合实时 `comfy_kitchen` 后端查询与 CUDA OOM 安全检查点，自动匹配全常驻、单拷贝 2 槽流式、`comfy_aimdo` 协同或异构多卡策略。
-- **多架构模型与低显存覆盖**：原生支持联合定制 `MiniMini-H3`（含 `pi-H3` 2/4 步 + `DWD` 像素直出与 `Qwen3-VL-8B` NF4/INT8 轻量文本编码）、`Wan2.2 A14B` 双专家、`HunyuanVideo 1.5`、`LTX-2.5 22B INT8`、`LingBot-30B` 与 `MAGI-2-114B`，完整端到端出图覆盖物理 `10–20 GB` 消费级独显、`24–48 GB` 工作站与 `128 GB+` 统一内存。
-- **支持边界与生态**：当前主运行时面向 **CUDA**；非 CUDA 加速后端（`ROCm` / `NPU` / `MPS` / `XPU`）**暂不可用**（仅保留抽象接口作远期路线图）；MoE 支持覆盖已验证家系适配器而非全家族零代码通用执行。支持零重打包通用 `LoRA / LoCon / LoHa / LoKr / DoRA` 旁路与 [`ComfyUI-OrbitX2V`](https://github.com/OrientLuna/ComfyUI-OrbitX2V)。详细兼容列表与更新见 [`docs/COMPATIBILITY_MATRIX_zh.md`](docs/COMPATIBILITY_MATRIX_zh.md)、[`docs/RELEASE_NOTES_v0.5.0_zh.md`](docs/RELEASE_NOTES_v0.5.0_zh.md) 与 [`CHANGELOG.md`](CHANGELOG.md)。
+- **模型与硬件**  下表按模型列出实测配置。显存需求随权重、分辨率、帧数和卸载策略变化。
+- **运行环境**  推理使用 **CUDA**。MoE 通过对应模型的适配器运行。支持的量化层可直接挂载 LoRA，无需重新打包权重。参见 [ComfyUI 节点](https://github.com/OrientLuna/ComfyUI-OrbitX2V)、[兼容矩阵](docs/COMPATIBILITY_MATRIX_zh.md)和 [v0.5.4.1 更新说明](docs/RELEASE_NOTES_v0.5.4.1_zh.md)。
 
 ---
 
 ## 支持的模型列表
 
-OrbitX2V 按张量结构签名与元数据自动识别模型家族（兼容任意重命名的社区权重、适配器与 LoRA）：
+OrbitX2V 根据张量结构和元数据识别下列模型家族，通常无需保留原始文件名。
 
 | 架构家族 | 代表权重与兼容范围 | 支持任务与已验证边界 | 使用入口 |
 | :--- | :--- | :--- | :--- |
@@ -30,7 +30,7 @@ OrbitX2V 按张量结构签名与元数据自动识别模型家族（兼容任�
 | 硬件档位 | 适用模型 | 典型表现与实测亮点 |
 | :--- | :--- | :--- |
 | **消费级独显（`10–16 GB` 显存）** | `MiniMini-H3`（+ `pi-H3 DWD`）、`FastH3-Omni`、`Sulphur-3`、**`LTX-2.5 22B`（`16 GB`）**、`Wan2.2 A14B FP8`、`HunyuanVideo 1.5 FP8`、`LingBot-30B`（`12 GB*+`） | **`10 GB`**：`MiniMini-H3 + pi-H3 DWD`（`8.40 GiB`）、`Wan2.2 A14B`（`7.02 GiB`）、`HunyuanVideo 1.5`（`6.33 GiB`）；**`12 GB*`**：`MiniMini-H3 576p×124f`（`11.44 GiB`）、`LingBot-30B`（`10.0 GiB`）；**`16 GB`**：`LTX-2.5` `768×512×97` Base（`14.51 GiB`）-> x2 `1024p` Refine（`13.95 GiB`）、`FastH3-Omni`（`13.92–14.00 GiB`）、`MiniMini-H3 576p`（`11.5–15.5 GiB`，`1.61×`）、`1080p` Stage-2（`12.68 GiB`） |
-| **工作站与大显存独显（`20–48 GB+` 显存）** | `MiniMini-H3`、官方 `MiniMax-H3`、**`TriPrism`（`24 GB`）**、`HunyuanVideo 1.5`、`Wan2.2 A14B/VACE`、`LTX-2.5 22B`、`LingBot-30B`、`MAGI-2-114B` | **`20 GB`**：`MiniMini-H3 576p×124f + pi-H3 DWD`（`15.52 GiB`）及全部 `10–16 GB` 端到端工作流；**`24 GB`**：官方 `MiniMax-H3`（`23.77 GiB`）与 `TriPrism`（`20.52 GiB`），并由 Stage-2 动态准入防 32B TE 重叠；**`48 GB`**：`MiniMini-H3` **`2.18×`**（双卡 **`4.36×`**）、`Wan2.2-VACE` **`1.192×`**、`UlyssesSP SP=2` **`1.671×`**、`MAGI-2` 双卡 **`2.41×`** |
+| **工作站与大显存独显（`20–48 GB+` 显存）** | `MiniMini-H3`、官方 `MiniMax-H3`、**`TriPrism`（`24 GB`）**、`HunyuanVideo 1.5`、`Wan2.2 A14B/VACE`、`LTX-2.5 22B`、`LingBot-30B`、`MAGI-2-114B` | **`20 GB`**：`MiniMini-H3 576p×124f + pi-H3 DWD`（`15.52 GiB`）；**`24 GB`**：官方 `MiniMax-H3`（`23.77 GiB`）与 `TriPrism`（`20.52 GiB`），并由 Stage-2 动态准入防 32B TE 重叠；**`48 GB`**：`MiniMini-H3` **`2.18×`**（双卡 **`4.36×`**）、`Wan2.2-VACE` **`1.192×`**、`UlyssesSP SP=2` **`1.671×`**、`MAGI-2` 双卡 **`2.41×`** |
 | **大容量统一内存（`128 GB+` UMA）** | `MiniMax-H3` / `MiniMini-H3`（含无分块原生 `2K`）、`LingBot-30B` | 自动 `uma_resident` 零重载（热态 Stage-1 **`49×`**、`576p` **`1.84×`**、无分块 `1080p`/`2K` **`1.10×`**）；`LingBot-30B` `6,144` 全专家零 Swap 常驻（三阶段 CLI 宿主峰值 `6.42 GiB`） |
 | **异构多卡 / 跨机协同** | `MiniMini-H3` / 官方 `MiniMax-H3` / 跨机 RPC | 自动选择跨卡 Stage-Split 或 Weighted PP；支持绕过代理的局域网 HTTP RPC（`1.29 ms` 回环开销） |
 
@@ -96,7 +96,7 @@ ComfyUI 画布节点、配套公开权重自动发现（`Lakonik/pi-H3` 与 `Qwe
 - [`docs/COMPATIBILITY_MATRIX_zh.md`](docs/COMPATIBILITY_MATRIX_zh.md)（[EN](docs/COMPATIBILITY_MATRIX.md)）— 真实显卡 E2E 已闭环模型、编码器与算子兼容矩阵
 - [`docs/HARDWARE_MATRIX_zh.md`](docs/HARDWARE_MATRIX_zh.md)（[EN](docs/HARDWARE_MATRIX.md)）— 硬件支持列表与实测性能矩阵
 - [`docs/ARCHITECTURE_zh.md`](docs/ARCHITECTURE_zh.md)（[EN](docs/ARCHITECTURE.md)）— 引擎架构、插件机制与执行范式设计
-- [`docs/RELEASE_NOTES_v0.5.0_zh.md`](docs/RELEASE_NOTES_v0.5.0_zh.md)（[EN](docs/RELEASE_NOTES_v0.5.0.md)）· [`docs/RELEASE_NOTES_v0.4.3_zh.md`](docs/RELEASE_NOTES_v0.4.3_zh.md) · [`CHANGELOG.md`](CHANGELOG.md) — 发布说明与更新日志
+- [v0.5.4.1 更新说明](docs/RELEASE_NOTES_v0.5.4.1_zh.md) · [`docs/RELEASE_NOTES_v0.5.0_zh.md`](docs/RELEASE_NOTES_v0.5.0_zh.md)（[EN](docs/RELEASE_NOTES_v0.5.0.md)）· [`docs/RELEASE_NOTES_v0.4.3_zh.md`](docs/RELEASE_NOTES_v0.4.3_zh.md) · [`CHANGELOG.md`](CHANGELOG.md) — 发布说明与更新日志
 - [`docs/FRAMEWORK_COMPARISON.md`](docs/FRAMEWORK_COMPARISON.md) — 第三方推理框架同口径对标测试报告
 - [`docs/DEMO_ARCHIVE_zh.md`](docs/DEMO_ARCHIVE_zh.md)（[EN](docs/DEMO_ARCHIVE.md)）· [`benchmarks/v0.3.0_baselines.json`](benchmarks/v0.3.0_baselines.json)
 

@@ -168,8 +168,15 @@ def _pread_exact(fd: int, nbytes: int, offset: int) -> bytes:
     chunks: list[bytes] = []
     remaining = int(nbytes)
     cur_off = int(offset)
+    # Indexing owns a private fd and read_tensor serializes shared fd access.
+    pread = getattr(os, "pread", None)
+    if pread is None:
+        os.lseek(fd, cur_off, os.SEEK_SET)
     while remaining > 0:
-        chunk = os.pread(fd, remaining, cur_off)
+        if pread is not None:
+            chunk = pread(fd, remaining, cur_off)
+        else:
+            chunk = os.read(fd, min(remaining, 64 * 1024 * 1024))
         if not chunk:
             raise EOFError(
                 f"Unexpected EOF reading {nbytes} bytes at offset {offset} (remaining={remaining})"
@@ -237,7 +244,7 @@ class SafetensorsShardIndex:
         return paths
 
     def _index_single_shard(self, shard_path: Path) -> None:
-        fd = os.open(shard_path, os.O_RDONLY)
+        fd = os.open(shard_path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
         try:
             raw_len = _pread_exact(fd, 8, 0)
             (header_len,) = struct.unpack("<Q", raw_len)
@@ -335,7 +342,7 @@ class FileBackedWeightReader:
     def _get_fd(self, shard_path: Path) -> int:
         fd = self._fds.get(shard_path)
         if fd is None:
-            fd = os.open(shard_path, os.O_RDONLY)
+            fd = os.open(shard_path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
             self._fds[shard_path] = fd
         return fd
 

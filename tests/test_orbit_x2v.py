@@ -29,6 +29,19 @@ def _get_model_root() -> Path:
     return p
 
 
+if __name__ != "__main__":
+    import pytest
+
+    @pytest.fixture
+    def model_root(monkeypatch):
+        raw = os.environ.get("ORBIT_X2V_MODEL_ROOT")
+        if not raw or not torch.cuda.is_available():
+            pytest.skip("Requires CUDA and ORBIT_X2V_MODEL_ROOT pointing to the LingBot checkpoint")
+        root = Path(raw).resolve(strict=True)
+        monkeypatch.syspath_prepend(str(root))
+        return root
+
+
 def test_tiered_dequant_exact(model_root: Path) -> None:
     import lingbot_sdnq_runtime
     from orbit_x2v.kernels import triton_dequantize_uint4, triton_dequantize_uint4_tiered

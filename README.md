@@ -1,18 +1,18 @@
-# OrbitX2V (`orbit-x2v`) · `v0.5.4`
+# OrbitX2V (`orbit-x2v`) · `v0.5.4.1`
 
 **English** | [简体中文](README_zh.md)
 
 > Video and audio-video diffusion inference engine for consumer GPUs, workstations, high-memory unified systems, and multi-GPU deployments.
 
 - **Zero-Config Hardware & Backend Adaptation**: `orbit-x2v probe` inspects accelerators, live memory/cgroup headroom, and storage media (`HDD`/`SSD`), while live `comfy_kitchen` backend probing and CUDA OOM backoff checkpoints pick resident, single-copy block-streamed, `comfy_aimdo`-deferred, or multi-GPU plans automatically.
-- **Broad Model & Tight-VRAM Support**: Runs co-designed `MiniMini-H3` (plus `pi-H3` 2/4-step + `DWD` and `Qwen3-VL-8B` NF4/INT8 lightweight text encoding), `Wan2.2 A14B` dual-expert, `HunyuanVideo 1.5`, `LTX-2.5 22B INT8`, `LingBot-30B`, and `MAGI-2-114B` end-to-end across physical `10–20 GB` consumer GPUs, `24–48 GB` workstations, and `128 GB+` unified memory.
-- **Scope & Ecosystem**: Primary execution targets **CUDA**. Non-CUDA accelerator backends (`ROCm` / `NPU` / `MPS` / `XPU`) are currently unavailable (abstraction contracts only on the long-term roadmap); MoE support covers validated model adapters rather than universal zero-code MoE execution. Supports universal zero-repack `LoRA / LoCon / LoHa / LoKr / DoRA` bypasses and [`ComfyUI-OrbitX2V`](https://github.com/OrientLuna/ComfyUI-OrbitX2V). See [`docs/COMPATIBILITY_MATRIX.md`](docs/COMPATIBILITY_MATRIX.md), [`docs/RELEASE_NOTES_v0.5.0.md`](docs/RELEASE_NOTES_v0.5.0.md), and [`CHANGELOG.md`](CHANGELOG.md).
+- **Models and hardware**  The tables below list tested configurations by model. VRAM use varies with the checkpoint, resolution, frame count and offload settings.
+- **Runtime**  Inference uses **CUDA**. MoE models use family-specific adapters. Supported quantized layers can apply LoRAs without repacking weights. See the [ComfyUI nodes](https://github.com/OrientLuna/ComfyUI-OrbitX2V), [compatibility matrix](docs/COMPATIBILITY_MATRIX.md) and [v0.5.4.1 release notes](docs/RELEASE_NOTES_v0.5.4.1.md).
 
 ---
 
 ## Supported Models
 
-OrbitX2V classifies model families dynamically from tensor structure and metadata (supporting renamed community checkpoints, adapters, and LoRAs):
+OrbitX2V identifies the following model families from tensor structure and metadata, so checkpoints can usually be renamed.
 
 | Architecture Family | Representative Checkpoints & Compatibility | Supported Tasks & Verification Scope | Entry Point |
 | :--- | :--- | :--- | :--- |
@@ -30,7 +30,7 @@ OrbitX2V classifies model families dynamically from tensor structure and metadat
 | Hardware Tier | Supported Models | Typical Behavior & Verified Highlights |
 | :--- | :--- | :--- |
 | **Consumer GPUs (`10–16 GB` VRAM)** | `MiniMini-H3` (+ `pi-H3 DWD`), `FastH3-Omni`, `Sulphur-3`, **`LTX-2.5 22B` (`16 GB`)**, `Wan2.2 A14B FP8`, `HunyuanVideo 1.5 FP8`, `LingBot-30B` (`12 GB*+`) | **`10 GB`**: `MiniMini-H3 + pi-H3 DWD` (`8.40 GiB`), `Wan2.2 A14B` (`7.02 GiB`), `HunyuanVideo 1.5` (`6.33 GiB`); **`12 GB*`**: `MiniMini-H3 576p×124f` (`11.44 GiB`), `LingBot-30B` (`10.0 GiB`); **`16 GB`**: `LTX-2.5` `768×512×97` Base (`14.51 GiB`) -> x2 `1024p` Refine (`13.95 GiB`), `FastH3-Omni` (`13.92–14.00 GiB`), `MiniMini-H3 576p` (`11.5–15.5 GiB`, `1.61×` E2E), `1080p` Stage-2 (`12.68 GiB`) |
-| **Workstations (`20–48 GB+` VRAM)** | `MiniMini-H3`, Official `MiniMax-H3`, **`TriPrism` (`24 GB`)**, `HunyuanVideo 1.5`, `Wan2.2 A14B/VACE`, `LTX-2.5 22B`, `LingBot-30B`, `MAGI-2-114B` | **`20 GB`**: `MiniMini-H3 576p×124f + pi-H3 DWD` (`15.52 GiB`) plus all `10–16 GB` E2E workflows; **`24 GB`**: Official `MiniMax-H3` (`23.77 GiB`) & `TriPrism` (`20.52 GiB`) with Stage-2 dynamic anti-overlap eviction; **`48 GB`**: `MiniMini-H3` **`2.18×`** (`4.36×` `DP=2`), `Wan2.2-VACE` **`1.192×`**, `UlyssesSP SP=2` **`1.671×`**, `MAGI-2` **`2.41×`** (`PP=2`) |
+| **Workstations (`20–48 GB+` VRAM)** | `MiniMini-H3`, Official `MiniMax-H3`, **`TriPrism` (`24 GB`)**, `HunyuanVideo 1.5`, `Wan2.2 A14B/VACE`, `LTX-2.5 22B`, `LingBot-30B`, `MAGI-2-114B` | **`20 GB`**: `MiniMini-H3 576p×124f + pi-H3 DWD` (`15.52 GiB`); **`24 GB`**: Official `MiniMax-H3` (`23.77 GiB`) & `TriPrism` (`20.52 GiB`) with Stage-2 dynamic anti-overlap eviction; **`48 GB`**: `MiniMini-H3` **`2.18×`** (`4.36×` `DP=2`), `Wan2.2-VACE` **`1.192×`**, `UlyssesSP SP=2` **`1.671×`**, `MAGI-2` **`2.41×`** (`PP=2`) |
 | **Unified-Memory Systems (`128 GB+` UMA)** | `MiniMax-H3` / `MiniMini-H3` (incl. untiled native `2K`), `LingBot-30B` | Automatic zero-reload `uma_resident` (`49×` warm Stage-1, `1.84×` at `576p`, `1.10×` untiled `1080p`/`2K`); `LingBot-30B` holds `6,144/6,144` experts zero-swap (`6.42 GiB` RSS with 3-stage CLI) |
 | **Heterogeneous Multi-GPU & Multi-Node** | `MiniMini-H3` / Official `MiniMax-H3` / Cross-node Stage RPC | Automatically selects cross-GPU Stage-Split or Weighted PP; supports proxy-bypass LAN HTTP RPC (`1.29 ms` loopback) |
 
@@ -96,7 +96,7 @@ See [`docs/DEMO_ARCHIVE.md`](docs/DEMO_ARCHIVE.md) for the complete asset catalo
 - [`docs/COMPATIBILITY_MATRIX.md`](docs/COMPATIBILITY_MATRIX.md) ([简体中文](docs/COMPATIBILITY_MATRIX_zh.md)) — E2E verified checkpoint, Stage-1 encoder & feature matrix
 - [`docs/HARDWARE_MATRIX.md`](docs/HARDWARE_MATRIX.md) — Hardware support & measured benchmark matrix
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Package layout, plugin contracts, and execution paradigms
-- [`docs/RELEASE_NOTES_v0.5.0.md`](docs/RELEASE_NOTES_v0.5.0.md) · [`docs/RELEASE_NOTES_v0.4.3.md`](docs/RELEASE_NOTES_v0.4.3.md) · [`CHANGELOG.md`](CHANGELOG.md) — Release notes & changelog
+- [v0.5.4.1 release notes](docs/RELEASE_NOTES_v0.5.4.1.md) · [`docs/RELEASE_NOTES_v0.5.0.md`](docs/RELEASE_NOTES_v0.5.0.md) · [`docs/RELEASE_NOTES_v0.4.3.md`](docs/RELEASE_NOTES_v0.4.3.md) · [`CHANGELOG.md`](CHANGELOG.md) — Release notes & changelog
 - [`docs/FRAMEWORK_COMPARISON.md`](docs/FRAMEWORK_COMPARISON.md) — Third-party inference engine benchmark comparisons
 - [`docs/DEMO_ARCHIVE.md`](docs/DEMO_ARCHIVE.md) · [`benchmarks/v0.3.0_baselines.json`](benchmarks/v0.3.0_baselines.json)
 

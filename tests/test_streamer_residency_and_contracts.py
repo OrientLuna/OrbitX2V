@@ -50,6 +50,8 @@ def _ensure_comfy_stubs(monkeypatch: pytest.MonkeyPatch) -> None:
         if cand.is_dir() and str(cand) not in sys.path:
             sys.path.insert(0, str(cand))
     try:
+        from comfy.cli_args import args
+        monkeypatch.setattr(args, "cpu", True)
         import comfy.model_detection  # noqa: F401
         return
     except ImportError:

@@ -31,11 +31,12 @@ def _get_libc() -> ctypes.CDLL | None:
         return _LIBC
     with _LIBC_LOCK:
         if not _LIBC_INITIALIZED:
-            try:
-                libc_name = ctypes.util.find_library("c")
-                _LIBC = ctypes.CDLL(libc_name) if libc_name else ctypes.CDLL(None)
-            except OSError:
-                _LIBC = None
+            _LIBC = None
+            if os.name == "posix":
+                try:
+                    _LIBC = ctypes.CDLL(ctypes.util.find_library("c") or None)
+                except (OSError, TypeError, ValueError):
+                    pass
             _LIBC_INITIALIZED = True
     return _LIBC
 
