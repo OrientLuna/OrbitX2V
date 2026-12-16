@@ -567,6 +567,118 @@ def _move_module_to_device(mod: torch.nn.Module, device: torch.device) -> None:
             sub._invalidate_bypass_caches()
 
 
+def measure_module_device_bytes(mod: torch.nn.Module) -> dict[str, int]:
+    """Sum unique tensor bytes owned by ``mod`` grouped by device type (``cuda``, ``cpu``, ``meta``, etc.)."""
+    totals: dict[str, int] = {}
+    seen_ids: set[int] = set()
+
+    def _add_tensor(t: Any) -> None:
+        if _is_quantized_tensor(t):
+            _add_tensor(t._qdata)
+            for _, val in _iter_params_fields(t._params):
+                if torch.is_tensor(val):
+                    _add_tensor(val)
+            return
+        if not torch.is_tensor(t):
+            return
+        tid = id(t)
+        if tid in seen_ids:
+            return
+        seen_ids.add(tid)
+        dev_type = str(t.device.type)
+        nb = int(t.numel()) * int(t.element_size())
+        totals[dev_type] = totals.get(dev_type, 0) + nb
+
+    for sub in mod.modules():
+        for p in sub._parameters.values():
+            if p is not None:
+                _add_tensor(p.data)
+        for b in sub._buffers.values():
+            if b is not None:
+                _add_tensor(b)
+        for attr in ("_lora_adapters", "_delta_adapters"):
+            adapters = getattr(sub, attr, None)
+            if isinstance(adapters, list):
+                for t0, t1, _eff, _slc in adapters:
+                    _add_tensor(t0)
+                    _add_tensor(t1)
+        _add_tensor(getattr(sub, "_weight_override", None))
+    return totals
+
+
+def should_evict_weights_on_unload(
+    dm: torch.nn.Module,
+    *,
+    min_headroom_bytes: int = 4 * (1024**3),
+) -> tuple[bool, dict[str, Any]]:
+    """Return True when unloading GPU weights to CPU RAM would violate host headroom and disk re-hydration is available."""
+    ckpt_raw = getattr(dm, "_orbit_ckpt_path", None)
+    ckpt_exists = bool(ckpt_raw and Path(str(ckpt_raw)).is_file())
+    dev_bytes = measure_module_device_bytes(dm)
+    gpu_bytes = int(dev_bytes.get("cuda", 0))
+    avail_bytes = int(get_host_memory_manager().effective_host_available_bytes())
+    env_raw = os.environ.get("ORBIT_EVICT_ON_UNLOAD", "").strip().lower()
+    diag: dict[str, Any] = {
+        "ckpt_exists": ckpt_exists,
+        "gpu_bytes": gpu_bytes,
+        "cpu_bytes": int(dev_bytes.get("cpu", 0)),
+        "host_avail_bytes": avail_bytes,
+        "min_headroom_bytes": int(min_headroom_bytes),
+        "env_override": env_raw or None,
+    }
+    if not ckpt_exists or gpu_bytes <= 0:
+        return False, diag
+    if env_raw in ("1", "true", "yes", "on"):
+        return True, diag
+    if env_raw in ("0", "false", "no", "off"):
+        return False, diag
+    if avail_bytes > 0 and avail_bytes < (gpu_bytes + int(min_headroom_bytes)):
+        return True, diag
+    return False, diag
+
+
+def _tensor_meta_dtype(obj: Any) -> torch.dtype:
+    if _is_quantized_tensor(obj):
+        return obj._qdata.dtype
+    if torch.is_tensor(obj):
+        return obj.dtype
+    return torch.float32
+
+
+def evict_module_weights_to_meta(mod: torch.nn.Module) -> int:
+    """Release CUDA and CPU storages of ``mod`` to 0-element ``meta`` tensors and return freed byte count."""
+    before = measure_module_device_bytes(mod)
+    freed_bytes = sum(int(v) for k, v in before.items() if k != "meta")
+    meta_dev = torch.device("meta")
+    for sub in mod.modules():
+        for pname, p in list(sub._parameters.items()):
+            if p is None:
+                continue
+            dt = _tensor_meta_dtype(p.data)
+            if not _is_quantized_tensor(p.data) and p.device == meta_dev and p.numel() == 0:
+                continue
+            sub._parameters[pname] = torch.nn.Parameter(torch.empty(0, dtype=dt, device=meta_dev), requires_grad=False)
+        for bname, b in list(sub._buffers.items()):
+            if b is None:
+                continue
+            dt = _tensor_meta_dtype(b)
+            if not _is_quantized_tensor(b) and b.device == meta_dev and b.numel() == 0:
+                continue
+            sub._buffers[bname] = torch.empty(0, dtype=dt, device=meta_dev)
+        for attr in ("_lora_adapters", "_delta_adapters"):
+            if isinstance(getattr(sub, attr, None), list):
+                setattr(sub, attr, [])
+        if getattr(sub, "_weight_override", None) is not None:
+            sub._weight_override = None
+        if hasattr(sub, "_invalidate_bypass_caches"):
+            sub._invalidate_bypass_caches()
+    try:
+        mod._orbit_weights_evicted = True
+    except Exception:
+        pass
+    return freed_bytes
+
+
 class _ModelGate:
     """One reentrant lock per diffusion model, independent across deep copies."""
 

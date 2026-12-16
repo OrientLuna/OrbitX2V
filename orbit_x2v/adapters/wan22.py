@@ -12,12 +12,14 @@ from typing import Any, Callable, Literal
 
 import torch
 
+from ..backends.runtime import get_host_memory_manager
 from ..dense.runner import resolve_keep_gpu_blocks
 from ..dense.streaming import (
     FixedSlotBlockStreamer,
     _find_block_container,
     _measure_module_tree_bytes,
     _move_module_to_device,
+    evict_module_weights_to_meta,
     install_sequence_chunked_mlp,
     measure_model_block_bytes,
 )
@@ -139,11 +141,108 @@ def _build_vace_branch_key(args: tuple[Any, ...], kwargs: dict[str, Any]) -> tup
     )
 
 
+def _tree_tensor_bytes(val: Any) -> int:
+    """Sum byte size of all tensors inside a nested tuple/list/dict structure."""
+    if torch.is_tensor(val):
+        return int(val.numel()) * int(val.element_size())
+    if isinstance(val, (tuple, list)):
+        return sum(_tree_tensor_bytes(v) for v in val)
+    if isinstance(val, dict):
+        return sum(_tree_tensor_bytes(v) for v in val.values())
+    return 0
+
+
+class _PinnedHintPool:
+    """Reusable pre-allocated pinned CPU tensor buffers keyed by ``(cache_key, block_idx)``."""
+
+    def __init__(self, *, use_pin: bool = True) -> None:
+        self.use_pin = bool(use_pin)
+        self._slots: dict[tuple[Any, int], Any] = {}
+
+    def _alloc_cpu_buf(self, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
+        if self.use_pin and torch.cuda.is_available():
+            try:
+                return torch.empty(shape, dtype=dtype, device="cpu", pin_memory=True)
+            except Exception:
+                pass
+        return torch.empty(shape, dtype=dtype, device="cpu")
+
+    def _store_tree(self, src: Any, existing: Any, cuda_devs: set[int]) -> Any:
+        if torch.is_tensor(src):
+            s_det = src.detach()
+            if s_det.device.type == "cuda" and s_det.device.index is not None:
+                cuda_devs.add(int(s_det.device.index))
+            if (
+                torch.is_tensor(existing)
+                and existing.device.type == "cpu"
+                and existing.shape == s_det.shape
+                and existing.dtype == s_det.dtype
+            ):
+                existing.copy_(s_det, non_blocking=True)
+                return existing
+            buf = self._alloc_cpu_buf(tuple(s_det.shape), s_det.dtype)
+            buf.copy_(s_det, non_blocking=True)
+            return buf
+        if isinstance(src, tuple):
+            ex_seq = existing if isinstance(existing, tuple) and len(existing) == len(src) else (None,) * len(src)
+            return tuple(self._store_tree(sv, ev, cuda_devs) for sv, ev in zip(src, ex_seq))
+        if isinstance(src, list):
+            ex_seq = existing if isinstance(existing, list) and len(existing) == len(src) else [None] * len(src)
+            return [self._store_tree(sv, ev, cuda_devs) for sv, ev in zip(src, ex_seq)]
+        if isinstance(src, dict):
+            ex_map = existing if isinstance(existing, dict) else {}
+            return {k: self._store_tree(sv, ex_map.get(k), cuda_devs) for k, sv in src.items()}
+        return src
+
+    def store(self, cache_key: Any, block_idx: int, tree: Any) -> Any:
+        slot_key = (cache_key, int(block_idx))
+        cuda_devs: set[int] = set()
+        buf_tree = self._store_tree(tree, self._slots.get(slot_key), cuda_devs)
+        if cuda_devs:
+            for dev_idx in cuda_devs:
+                torch.cuda.synchronize(dev_idx)
+        self._slots[slot_key] = buf_tree
+        return buf_tree
+
+    def _restore_tree(self, buf_tree: Any, target_device: torch.device | None) -> Any:
+        if torch.is_tensor(buf_tree):
+            if target_device is not None and target_device.type != "cpu":
+                dst = torch.empty(buf_tree.shape, dtype=buf_tree.dtype, device=target_device)
+                dst.copy_(buf_tree, non_blocking=True)
+                return dst
+            return buf_tree.clone()
+        if isinstance(buf_tree, tuple):
+            return tuple(self._restore_tree(v, target_device) for v in buf_tree)
+        if isinstance(buf_tree, list):
+            return [self._restore_tree(v, target_device) for v in buf_tree]
+        if isinstance(buf_tree, dict):
+            return {k: self._restore_tree(v, target_device) for k, v in buf_tree.items()}
+        return buf_tree
+
+    def restore(self, cache_key: Any, block_idx: int, target_device: torch.device | None) -> Any:
+        slot_key = (cache_key, int(block_idx))
+        buf_tree = self._slots.get(slot_key)
+        if buf_tree is None:
+            return None
+        return self._restore_tree(buf_tree, target_device)
+
+    def evict(self, cache_key: Any) -> None:
+        dead = [k for k in self._slots if k[0] == cache_key]
+        for k in dead:
+            self._slots.pop(k, None)
+
+    def clear(self) -> None:
+        self._slots.clear()
+
+
+_VALID_VACE_STORAGE_MODES = ("auto", "gpu", "cpu_pinned", "bypass")
+
+
 class VaceHintStepCache:
     """Conservative, thread-safe step cache for ``WanModel.forward_vace`` / ``VaceWanModel.vace_blocks`` hints.
 
-    Guarantees full recomputation during warmup steps, cooldown steps, immediately after an
-    expert boundary switch, across distinct requests/CFG branches, or whenever input drift meets/exceeds ``threshold``.
+    Supports 3-tier adaptive hint storage (``gpu`` / ``cpu_pinned`` with pre-allocated reusable buffers /
+    ``bypass`` under tight memory) while maintaining strict boundary/drift/branch safety.
     """
 
     def __init__(
@@ -156,12 +255,21 @@ class VaceHintStepCache:
         cpu_offload: bool = False,
         pin_cpu_cache: bool = True,
         max_entries: int = 2,
+        storage_mode: Literal["auto", "gpu", "cpu_pinned", "bypass"] | None = None,
     ) -> None:
         self.threshold = float(threshold)
         self.warmup_steps = max(0, int(warmup_steps))
         self.cooldown_steps = max(0, int(cooldown_steps))
         self.total_steps = int(total_steps) if total_steps is not None else None
-        self.cpu_offload = bool(cpu_offload)
+        if storage_mode is not None:
+            req_mode = str(storage_mode).strip().lower()
+            if req_mode not in _VALID_VACE_STORAGE_MODES:
+                raise ValueError(f"Unsupported VaceHintStepCache storage_mode={storage_mode!r}")
+            self.requested_storage_mode: str = req_mode
+            self.cpu_offload = bool(cpu_offload) or (req_mode == "cpu_pinned")
+        else:
+            self.cpu_offload = bool(cpu_offload)
+            self.requested_storage_mode = "cpu_pinned" if self.cpu_offload else "gpu"
         self.pin_cpu_cache = bool(pin_cpu_cache)
         self.max_entries = max(1, int(max_entries))
 
@@ -172,6 +280,13 @@ class VaceHintStepCache:
         self._cached_sig: torch.Tensor | None = None
         self._cached_device: torch.device | None = None
         self._entries: OrderedDict[tuple[str | None, tuple[Any, ...]], tuple[torch.Tensor | None, Any, torch.device | None]] = OrderedDict()
+        self._pinned_pool = _PinnedHintPool(use_pin=self.pin_cpu_cache)
+        self.active_storage_mode: str | None = None
+        self.observed_hint_bytes: int = 0
+        self.bypasses: int = 0
+        self.bypass_reason: str = ""
+        self.total_store_ms: float = 0.0
+        self.total_restore_ms: float = 0.0
         self.hits: int = 0
         self.misses: int = 0
 
@@ -183,6 +298,10 @@ class VaceHintStepCache:
             self._cached_sig = None
             self._cached_device = None
             self._entries.clear()
+            self._pinned_pool.clear()
+            self.active_storage_mode = None
+            self.observed_hint_bytes = 0
+            self.bypass_reason = ""
             if total_steps is not None:
                 self.total_steps = int(total_steps)
 
@@ -192,6 +311,63 @@ class VaceHintStepCache:
             self._cached_sig = None
             self._cached_device = None
             self._entries.clear()
+            self._pinned_pool.clear()
+
+    def stats_dict(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "requested_storage_mode": self.requested_storage_mode,
+                "active_storage_mode": self.active_storage_mode,
+                "observed_hint_bytes": int(self.observed_hint_bytes),
+                "hits": int(self.hits),
+                "misses": int(self.misses),
+                "bypasses": int(self.bypasses),
+                "bypass_reason": self.bypass_reason,
+                "total_store_ms": round(self.total_store_ms, 3),
+                "total_restore_ms": round(self.total_restore_ms, 3),
+            }
+
+    def _resolve_effective_mode(
+        self,
+        sample_hint_bytes: int,
+        *,
+        total_blocks: int = 1,
+        device: torch.device | None = None,
+    ) -> tuple[str, int, str]:
+        est_step_bytes = max(0, int(sample_hint_bytes)) * max(1, int(total_blocks))
+        self.observed_hint_bytes = max(self.observed_hint_bytes, est_step_bytes)
+        if self.requested_storage_mode != "auto":
+            return self.requested_storage_mode, self.max_entries, "explicit"
+        if device is None or device.type != "cuda" or not torch.cuda.is_available():
+            if self.cpu_offload:
+                return "cpu_pinned", self.max_entries, "cpu_device_offload"
+            return "gpu", self.max_entries, "cpu_device"
+
+        gib = 1024**3
+        try:
+            dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+            vram_free_b, _ = torch.cuda.mem_get_info(dev_idx)
+        except Exception:
+            vram_free_b = 0
+        host_avail_b = int(get_host_memory_manager().effective_host_available_bytes())
+
+        # E1 calibration: <=2.5 GiB hints take ~6.7 ms on GPU (3x workspace/cache headroom),
+        # while ~5 GiB 81f hints only fit on GPU with ample free VRAM and otherwise use 1-copy pre-allocated pinned RAM.
+        if (est_step_bytes <= int(2.5 * gib) and vram_free_b >= int(est_step_bytes * 2.2) + 3 * gib) or (
+            vram_free_b >= int(est_step_bytes * 2.5) + 6 * gib
+        ):
+            return "gpu", self.max_entries, "vram_headroom_sufficient"
+        if host_avail_b >= int(est_step_bytes * 1.5) + 6 * gib:
+            eff_max = min(self.max_entries, 2) if host_avail_b >= int(est_step_bytes * 2.5) + 8 * gib else 1
+            return "cpu_pinned", eff_max, "pinned_pool_budgeted"
+        return (
+            "bypass",
+            0,
+            (
+                f"insufficient_vram_and_host_ram(hint={est_step_bytes / gib:.2f}GiB,"
+                f"vram_free={vram_free_b / gib:.2f}GiB,host_avail={host_avail_b / gib:.2f}GiB)"
+            ),
+        )
 
     def _check_entry_drift(self, sig: torch.Tensor | None, ref_sig: torch.Tensor | None) -> bool:
         if sig is None or ref_sig is None or sig.shape != ref_sig.shape:
@@ -237,12 +413,16 @@ class VaceHintStepCache:
         hints: Any,
         restore_dev: torch.device | None,
         expert_name: str | None,
+        *,
+        max_entries_override: int | None = None,
     ) -> None:
         sig_cpu = sig.detach().to(device="cpu", dtype=torch.float32).clone() if sig is not None else None
         self._entries[cache_key] = (sig_cpu, hints, restore_dev)
         self._entries.move_to_end(cache_key)
-        while len(self._entries) > self.max_entries:
-            self._entries.popitem(last=False)
+        cap = max(1, int(max_entries_override)) if max_entries_override is not None else self.max_entries
+        while len(self._entries) > cap:
+            evicted_key, _ = self._entries.popitem(last=False)
+            self._pinned_pool.evict(evicted_key)
         self._cached_sig = sig_cpu
         self._cached_hints = hints
         self._cached_device = restore_dev
@@ -286,20 +466,44 @@ class VaceHintStepCache:
                     cur_step = cache.step_index
                     hit, hints_cached, cached_dev = cache._lookup_entry(ckey, sig, expert_name=expert_name, step_idx=cur_step)
                     if hit:
+                        t_res0 = time.perf_counter()
                         cache.hits += 1
                         cache.step_index += 1
                         cache.last_expert_name = expert_name
                         restore_dev = _infer_tree_device(args) or _infer_tree_device(kwargs) or cached_dev
-                        return _clone_hint_tree(hints_cached, target_device=restore_dev)
+                        if cache.active_storage_mode == "cpu_pinned":
+                            restored = cache._pinned_pool.restore(ckey, 0, restore_dev)
+                            if restored is None:
+                                restored = _clone_hint_tree(hints_cached, target_device=restore_dev)
+                        else:
+                            restored = _clone_hint_tree(hints_cached, target_device=restore_dev)
+                        cache.total_restore_ms += (time.perf_counter() - t_res0) * 1000.0
+                        return restored
 
                 out = orig(*args, **kwargs)
                 restore_dev = _infer_tree_device(out) or _infer_tree_device(args) or _infer_tree_device(kwargs)
-                store_dev = torch.device("cpu") if cache.cpu_offload else None
-                stored = _clone_hint_tree(out, target_device=store_dev, pin_memory=cache.pin_cpu_cache)
+                eff_mode, eff_cap, reason = cache._resolve_effective_mode(
+                    _tree_tensor_bytes(out), total_blocks=1, device=restore_dev
+                )
+                cache.active_storage_mode = eff_mode
+                if eff_mode == "bypass":
+                    cache.bypass_reason = reason
+                    with cache._lock:
+                        cache.bypasses += 1
+                        cache.step_index += 1
+                        cache.last_expert_name = expert_name
+                    return out
+
+                t_st0 = time.perf_counter()
+                if eff_mode == "cpu_pinned":
+                    stored = cache._pinned_pool.store(ckey, 0, out)
+                else:
+                    stored = _clone_hint_tree(out, target_device=None, pin_memory=False)
+                cache.total_store_ms += (time.perf_counter() - t_st0) * 1000.0
                 with cache._lock:
                     cache.misses += 1
                     cache.step_index += 1
-                    cache._store_entry(ckey, sig, stored, restore_dev, expert_name)
+                    cache._store_entry(ckey, sig, stored, restore_dev, expert_name, max_entries_override=eff_cap)
                 return out
 
             mod._orbit_vace_restore = ("method", had_instance_attr, saved_instance_attr, None)
@@ -349,19 +553,31 @@ class VaceHintStepCache:
                                 cache.step_index += 1
                                 cache.last_expert_name = expert_name
                                 ctx["hit"] = True
+                                ctx["bypass"] = False
                                 ctx["sig"] = sig
                                 ctx["ckey"] = ckey
                                 ctx["blocks"] = hints_cached
                                 ctx["restore_dev"] = in_dev or cached_dev
                             else:
                                 ctx["hit"] = False
+                                ctx["bypass"] = False
+                                ctx["mode"] = None
+                                ctx["max_cap"] = cache.max_entries
                                 ctx["sig"] = sig
                                 ctx["ckey"] = ckey
                                 ctx["blocks"] = {}
                                 ctx["restore_dev"] = in_dev
 
                     if ctx["hit"] and idx in ctx["blocks"]:
-                        return _clone_hint_tree(ctx["blocks"][idx], target_device=ctx["restore_dev"])
+                        t_res0 = time.perf_counter()
+                        if cache.active_storage_mode == "cpu_pinned" and ctx.get("ckey") is not None:
+                            restored = cache._pinned_pool.restore(ctx["ckey"], idx, ctx["restore_dev"])
+                            if restored is None:
+                                restored = _clone_hint_tree(ctx["blocks"][idx], target_device=ctx["restore_dev"])
+                        else:
+                            restored = _clone_hint_tree(ctx["blocks"][idx], target_device=ctx["restore_dev"])
+                        cache.total_restore_ms += (time.perf_counter() - t_res0) * 1000.0
+                        return restored
 
                     try:
                         out = fn(*args, **kwargs)
@@ -369,18 +585,43 @@ class VaceHintStepCache:
                         if not ctx["hit"]:
                             ctx["blocks"] = {}
                             ctx["ckey"] = None
+                            ctx["bypass"] = False
                         raise
 
                     if not ctx["hit"]:
                         out_dev = _infer_tree_device(out)
                         if out_dev is not None:
                             ctx["restore_dev"] = out_dev
-                        store_dev = torch.device("cpu") if cache.cpu_offload else None
-                        ctx["blocks"][idx] = _clone_hint_tree(
-                            out,
-                            target_device=store_dev,
-                            pin_memory=cache.pin_cpu_cache,
-                        )
+                        if idx == 0 or ctx.get("mode") is None:
+                            eff_mode, eff_cap, reason = cache._resolve_effective_mode(
+                                _tree_tensor_bytes(out),
+                                total_blocks=n_vace_blocks,
+                                device=ctx["restore_dev"],
+                            )
+                            ctx["mode"] = eff_mode
+                            ctx["max_cap"] = eff_cap
+                            cache.active_storage_mode = eff_mode
+                            if eff_mode == "bypass":
+                                ctx["bypass"] = True
+                                cache.bypass_reason = reason
+                        if ctx.get("bypass"):
+                            if idx == (n_vace_blocks - 1):
+                                with cache._lock:
+                                    cache.bypasses += 1
+                                    cache.step_index += 1
+                                    cache.last_expert_name = expert_name
+                                ctx["blocks"] = {}
+                                ctx["ckey"] = None
+                                ctx["bypass"] = False
+                            return out
+
+                        t_st0 = time.perf_counter()
+                        if ctx.get("mode") == "cpu_pinned" and ctx.get("ckey") is not None:
+                            ctx["blocks"][idx] = cache._pinned_pool.store(ctx["ckey"], idx, out)
+                        else:
+                            ctx["blocks"][idx] = _clone_hint_tree(out, target_device=None, pin_memory=False)
+                        cache.total_store_ms += (time.perf_counter() - t_st0) * 1000.0
+
                         if idx == (n_vace_blocks - 1) and len(ctx["blocks"]) == n_vace_blocks and ctx["ckey"] is not None:
                             committed_blocks = dict(ctx["blocks"])
                             with cache._lock:
@@ -392,6 +633,7 @@ class VaceHintStepCache:
                                     committed_blocks,
                                     ctx["restore_dev"],
                                     expert_name,
+                                    max_entries_override=int(ctx.get("max_cap") or cache.max_entries),
                                 )
                             ctx["blocks"] = {}
                             ctx["ckey"] = None
@@ -524,6 +766,11 @@ class Wan22DualExpertAdapter:
             cooldown_steps=self.config.vace_stepcache_cooldown_steps,
             total_steps=total_steps,
             cpu_offload=self._resolve_vace_stepcache_cpu_offload(),
+            storage_mode=(
+                "auto"
+                if self.config.vace_stepcache_cpu_offload == "auto"
+                else ("cpu_pinned" if self.config.vace_stepcache_cpu_offload else "gpu")
+            ),
         )
         self._prefetch_executor: ThreadPoolExecutor | None = None
         self._prefetch_future: Future[Any] | None = None
@@ -690,12 +937,21 @@ class Wan22DualExpertAdapter:
             if self._active_streamer is not None:
                 self._active_streamer.close()
                 self._active_streamer = None
+            will_host_evict = bool(
+                self._should_evict_inactive_from_host()
+                and self._loaders.get(active_name) is not None
+                and mod is not None
+            )
             if mod is not None and self.device.type != "cpu":
-                _move_module_to_device(mod, torch.device("cpu"))
+                if will_host_evict:
+                    # Drop GPU weights directly instead of pulling them to newly allocated CPU RAM before deletion
+                    evict_module_weights_to_meta(mod)
+                else:
+                    _move_module_to_device(mod, torch.device("cpu"))
                 gc.collect()
                 self.runtime.empty_cache()
             self._resident_experts.discard(active_name)
-            if self._should_evict_inactive_from_host() and self._loaders.get(active_name) is not None and mod is not None:
+            if will_host_evict:
                 ckpt_path = getattr(mod, "_orbit_ckpt_path", None)
                 self.experts[active_name] = None
                 self._pinned_experts.discard(active_name)
