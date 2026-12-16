@@ -768,11 +768,15 @@ class _ModelGate:
         return type(self)()
 
 
-def model_lifecycle_lock(dm):
+def _model_lifecycle_gate(dm) -> _ModelGate:
     gate = vars(dm).get("_orbit_lifecycle_gate")
     if gate is None:
         gate = vars(dm).setdefault("_orbit_lifecycle_gate", _ModelGate())
-    return gate.lock
+    return gate
+
+
+def model_lifecycle_lock(dm):
+    return _model_lifecycle_gate(dm).lock
 
 
 def _serialized(fn):
@@ -791,6 +795,7 @@ def _initialize_streamer(fn):
     @wraps(fn)
     def guarded(self, dm, *args, **kwargs):
         self.dm = dm
+        self._gate = _model_lifecycle_gate(dm)
         self._closed = False
         self._active = 0
         with self._lock:
@@ -827,7 +832,15 @@ class FixedSlotBlockStreamer:
 
     @property
     def _lock(self):
-        return model_lifecycle_lock(self.dm)
+        if self.dm is not None:
+            gate = _model_lifecycle_gate(self.dm)
+            self._gate = gate
+            return gate.lock
+        gate = getattr(self, "_gate", None)
+        if gate is None:
+            gate = _ModelGate()
+            self._gate = gate
+        return gate.lock
 
     @_initialize_streamer
     def __init__(
@@ -1995,6 +2008,8 @@ class FixedSlotBlockStreamer:
 
     @_serialized
     def close(self) -> None:
+        if getattr(self, "_closed", False):
+            return
         if self._active or getattr(self, "_editing", False):
             raise RuntimeError("Cannot close a streamer from its active forward or weight edit")
         if self.has_streams and self.keep < self.n_blocks:
@@ -2025,6 +2040,13 @@ class FixedSlotBlockStreamer:
         self.group_orig_refs.clear()
         self._unpartitioned_orig_refs.clear()
         self._stream_groups.clear()
+        if isinstance(getattr(self, "_block_specs", None), dict):
+            self._block_specs.clear()
+        if isinstance(getattr(self, "_group_specs", None), dict):
+            self._group_specs.clear()
+        self._blocks = []
+        self._adapter = None
+        self.dm = None
 
     def __enter__(self) -> "FixedSlotBlockStreamer":
         return self
