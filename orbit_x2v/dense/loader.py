@@ -303,57 +303,13 @@ def validate_h3_checkpoint_runtime(
                 pass
 
 
-@dataclass(frozen=True)
-class StrictLoadAudit:
-    """Zero-silent-drop structural & quantization compatibility audit for MiniMax-H3 / community variants."""
-
-    num_blocks: int
-    block_indices: tuple[int, ...]
-    uses_adaln_curves: bool
-    adaln_curve_grid: int | None
-    time_embed_dim: int | None
-    has_s3_corrector: bool
-    has_pdd_heads: bool
-    has_vsa_gates: bool
-    quant_formats: tuple[str, ...]
-    unrecognized_quant_keys: tuple[str, ...]
-    strict_ok: bool
-    warnings: tuple[str, ...] = ()
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "num_blocks": self.num_blocks,
-            "block_indices": list(self.block_indices),
-            "uses_adaln_curves": self.uses_adaln_curves,
-            "adaln_curve_grid": self.adaln_curve_grid,
-            "time_embed_dim": self.time_embed_dim,
-            "has_s3_corrector": self.has_s3_corrector,
-            "has_pdd_heads": self.has_pdd_heads,
-            "has_vsa_gates": self.has_vsa_gates,
-            "quant_formats": list(self.quant_formats),
-            "unrecognized_quant_keys": list(self.unrecognized_quant_keys),
-            "strict_ok": self.strict_ok,
-            "warnings": list(self.warnings),
-        }
-
-
-_KNOWN_H3_QUANT_FORMATS: frozenset[str] = frozenset({
-    "nvfp4",
-    "mxfp4",
-    "int8",
-    "int8_tensorwise",
-    "int8_convrot",
-    "convrot-int8",
-    "asym_w4a8_int8",
-    "w3a8_int8",
-    "w6a8_int8",
-    "w6a8",
-    "w4a8",
-    "fp8",
-    "float8_e4m3fn",
-    "bf16",
-    "fp16",
-})
+from .canonical_keys import KeyRemapPlan, resolve_family_key_rules, resolve_module_path, strip_checkpoint_prefix
+from .checkpoint_audit import (
+    LoadConsumptionAudit,
+    StrictLoadAudit,
+    audit_checkpoint_header,
+    finalize_load_audit,
+)
 
 
 def audit_h3_state_dict_compatibility(
@@ -361,115 +317,8 @@ def audit_h3_state_dict_compatibility(
     metadata: Mapping[str, Any] | None,
     ckpt_path: str | Path = "",
 ) -> StrictLoadAudit:
-    """Audit block count (e.g. 42 vs 50), AdaLN curve tables, community modules, and quant metadata strictly."""
-    raw_map = dict(header_or_keys or {})
-    meta = {str(k): str(v) for k, v in (metadata or {}).items()}
-    norm_entries: dict[str, Any] = {}
-    for k, v in raw_map.items():
-        ks = str(k)
-        if ks == "__metadata__":
-            continue
-        nk = ks[len("diffusion_model.") :] if ks.startswith("diffusion_model.") else ks
-        norm_entries[nk] = v
-
-    blk_ids_set: set[int] = set()
-    blk_re = re.compile(r"^(?:blocks|transformer_blocks)\.(\d+)\.")
-    for nk in norm_entries:
-        m = blk_re.match(nk)
-        if m:
-            blk_ids_set.add(int(m.group(1)))
-    block_indices = tuple(sorted(blk_ids_set))
-    num_blocks = len(block_indices)
-
-    warnings: list[str] = []
-    has_block_gap = False
-    if block_indices and block_indices != tuple(range(block_indices[-1] + 1)):
-        has_block_gap = True
-        warnings.append(
-            f"Non-contiguous transformer block indices detected (count={num_blocks}, max={block_indices[-1]})."
-        )
-
-    adaln_entry = norm_entries.get("adaln_t_table")
-    adaln_curve_grid: int | None = None
-    time_embed_dim: int | None = None
-    if adaln_entry is not None:
-        shp: tuple[int, ...] = ()
-        if torch.is_tensor(adaln_entry):
-            shp = tuple(int(x) for x in adaln_entry.shape)
-        elif isinstance(adaln_entry, Mapping) and "shape" in adaln_entry:
-            shp = tuple(int(x) for x in adaln_entry["shape"])
-        if len(shp) >= 2:
-            adaln_curve_grid = int(shp[0])
-            time_embed_dim = int(shp[1])
-    if adaln_curve_grid is None and "h3_adaln_grid_size" in meta:
-        try:
-            adaln_curve_grid = int(meta["h3_adaln_grid_size"])
-        except ValueError:
-            pass
-
-    cfg_raw = meta.get("config", "")
-    uses_adaln_curves = bool(
-        (adaln_entry is not None)
-        or ("h3_adaln_grid_size" in meta)
-        or ("adaln_curve_grid" in cfg_raw)
-    )
-
-    has_s3_corrector = any("corrector" in nk.lower() or "s3_corrector" in nk.lower() for nk in norm_entries)
-    has_pdd_heads = any("pdd" in nk.lower() for nk in norm_entries) or ("pdd" in cfg_raw.lower())
-    has_vsa_gates = any(
-        t in nk.lower()
-        for nk in norm_entries
-        for t in ("vsa_gate", "vsagate", ".vsa.", "to_gate_compress")
-    )
-
-    found_formats: list[str] = []
-    unrecognized: list[str] = []
-    qmeta_raw = metadata.get("_quantization_metadata") if metadata else None
-    if isinstance(qmeta_raw, str) and qmeta_raw.strip():
-        try:
-            qmeta_obj = json.loads(qmeta_raw)
-        except Exception:
-            qmeta_obj = None
-    elif isinstance(qmeta_raw, Mapping):
-        qmeta_obj = qmeta_raw
-    else:
-        qmeta_obj = None
-
-    if isinstance(qmeta_obj, Mapping):
-        layers = qmeta_obj.get("layers", {})
-        if isinstance(layers, Mapping):
-            for layer_name, spec in layers.items():
-                if not isinstance(spec, Mapping):
-                    continue
-                fmt = str(spec.get("format", "")).strip().lower()
-                if not fmt:
-                    continue
-                if fmt not in found_formats:
-                    found_formats.append(fmt)
-                if fmt not in _KNOWN_H3_QUANT_FORMATS:
-                    unrecognized.append(f"{layer_name}:{fmt}")
-
-    if unrecognized:
-        warnings.append(
-            f"Unrecognized quantization format(s) in {Path(ckpt_path).name if ckpt_path else 'checkpoint'}: "
-            f"{unrecognized[:5]}"
-        )
-
-    strict_ok = (len(unrecognized) == 0) and (not has_block_gap)
-    return StrictLoadAudit(
-        num_blocks=num_blocks,
-        block_indices=block_indices,
-        uses_adaln_curves=uses_adaln_curves,
-        adaln_curve_grid=adaln_curve_grid,
-        time_embed_dim=time_embed_dim,
-        has_s3_corrector=has_s3_corrector,
-        has_pdd_heads=has_pdd_heads,
-        has_vsa_gates=has_vsa_gates,
-        quant_formats=tuple(found_formats),
-        unrecognized_quant_keys=tuple(unrecognized),
-        strict_ok=strict_ok,
-        warnings=tuple(warnings),
-    )
+    """Audit block topology, AdaLN curve tables, community modules, and quant metadata across DiT checkpoints."""
+    return audit_checkpoint_header(header_or_keys, metadata, ckpt_path)
 
 
 @dataclass
@@ -1474,22 +1323,45 @@ def load_pruned_diffusion_model(
     temp_sd = comfy.utils.state_dict_prefix_replace(sd, {diffusion_model_prefix: ""}, filter_keys=True)
     if len(temp_sd) > 0:
         sd = temp_sd
-        if metadata and diffusion_model_prefix and "_quantization_metadata" in metadata:
-            try:
-                qm = json.loads(metadata["_quantization_metadata"])
-                layers = qm.get("layers")
-                if isinstance(layers, dict):
-                    qm["layers"] = {
-                        (k[len(diffusion_model_prefix) :] if k.startswith(diffusion_model_prefix) else k): v
-                        for k, v in layers.items()
+    else:
+        # Also normalize clean outer `diffusion_model.` / `model.diffusion_model.` / `transformer.` prefixes if Comfy missed
+        raw_keys_snapshot = list(sd.keys())
+        stripped_sd: dict[str, Any] = {}
+        detected_pref = ""
+        for rk, rv in sd.items():
+            sk, rem = strip_checkpoint_prefix(str(rk), all_keys=raw_keys_snapshot)
+            if rem and not detected_pref:
+                detected_pref = rem
+            stripped_sd[sk] = rv
+        if detected_pref and len(stripped_sd) == len(sd):
+            sd = stripped_sd
+            diffusion_model_prefix = detected_pref
+
+    pre_sig = inspect_state_dict_signature(sd, metadata)
+    pre_family, _ = detect_model_family(pre_sig)
+    pre_fam_id = str(getattr(pre_family, "family_id", "unknown") or "unknown")
+    remap_plan = KeyRemapPlan(family_id=pre_fam_id, prefix=str(diffusion_model_prefix or ""))
+    pre_rules = resolve_family_key_rules(pre_fam_id)
+
+    if metadata and "_quantization_metadata" in metadata:
+        try:
+            raw_qm = metadata["_quantization_metadata"]
+            qm_obj = json.loads(raw_qm) if isinstance(raw_qm, str) else raw_qm
+            if isinstance(qm_obj, Mapping):
+                canon_qm = remap_plan.canonicalize_quant_metadata_layers(qm_obj, rules=pre_rules)
+                if canon_qm is not None:
+                    metadata = {
+                        **metadata,
+                        "_quantization_metadata": json.dumps(canon_qm) if isinstance(raw_qm, str) else canon_qm,
                     }
-                    metadata = {**metadata, "_quantization_metadata": json.dumps(qm)}
-            except Exception:
-                pass
+        except Exception:
+            pass
+
     if custom_operations is None:
         sd, metadata = comfy.utils.convert_old_quants(sd, "", metadata=metadata)
 
     # Extract optional SVDQuant low-rank bypass weights (.lora_A / .lora_B or .lora_A.weight / .lora_B.weight)
+    # preserving raw identity until after ComfyUI's convert_diffusers_mmdit / process_unet_state_dict run.
     lora_pairs: dict[str, dict[str, torch.Tensor]] = {}
     for k in list(sd.keys()):
         if k.endswith(".lora_A.weight"):
@@ -1518,6 +1390,7 @@ def load_pruned_diffusion_model(
     load_device = model_options.get("load_device", comfy.model_management.get_torch_device())
     model_config = comfy.model_detection.model_config_from_unet(sd, "", metadata=metadata)
     if model_config is None:
+        id_before_mmdit = {id(v): k for k, v in sd.items() if torch.is_tensor(v)}
         try:
             sd_mmdit = comfy.model_detection.convert_diffusers_mmdit(sd, "")
         except Exception:
@@ -1525,6 +1398,11 @@ def load_pruned_diffusion_model(
         if isinstance(sd_mmdit, dict) and sd_mmdit:
             mc_mmdit = comfy.model_detection.model_config_from_unet(sd_mmdit, "", metadata=metadata)
             if mc_mmdit is not None:
+                mmdit_obs: dict[str, str] = {}
+                for ok, ov in sd_mmdit.items():
+                    if torch.is_tensor(ov) and id(ov) in id_before_mmdit:
+                        mmdit_obs[id_before_mmdit[id(ov)]] = str(ok)
+                remap_plan.record_observed_map(mmdit_obs, is_diffusers=True)
                 sd = sd_mmdit
                 model_config = mc_mmdit
     if model_config is None:
@@ -1570,6 +1448,10 @@ def load_pruned_diffusion_model(
 
     sig = inspect_state_dict_signature(sd, metadata)
     family_plugin, _ = detect_model_family(sig)
+    resolved_fam_id = str(getattr(family_plugin, "family_id", "unknown") or "unknown")
+    remap_plan.family_id = resolved_fam_id
+    active_rules = resolve_family_key_rules(resolved_fam_id)
+    header_audit = audit_checkpoint_header(sd, metadata, unet_path, family_id=resolved_fam_id)
 
     model = model_config.get_model(sd, "")
 
@@ -1614,9 +1496,66 @@ def load_pruned_diffusion_model(
     )
     if not comfy.model_management.is_device_cpu(offload_device):
         model.to(offload_device)
-    model.load_model_weights(sd, "", assign=model_patcher.is_dynamic())
+
+    # Single-pass weight load with instance-scoped observation of process_unet_state_dict & load_state_dict
+    observed_load_res: dict[str, Any] = {"verified": False, "missing": (), "unexpected": ()}
+    obs_cfg = getattr(model, "model_config", None)
+    has_cfg_process = (
+        obs_cfg is not None
+        and "process_unet_state_dict" in getattr(obs_cfg, "__dict__", {}) or hasattr(obs_cfg, "process_unet_state_dict")
+    )
+    orig_process_fn = getattr(obs_cfg, "process_unet_state_dict", None) if obs_cfg is not None else None
+    had_own_process = obs_cfg is not None and "process_unet_state_dict" in getattr(obs_cfg, "__dict__", {})
+    orig_load_sd_fn = getattr(dm, "load_state_dict", None) if dm is not None else None
+    had_own_load_sd = dm is not None and "load_state_dict" in getattr(dm, "__dict__", {})
+
+    if obs_cfg is not None and callable(orig_process_fn):
+        def _observed_process(in_sd: dict[str, Any]):
+            id_to_in = {id(v): str(k) for k, v in in_sd.items() if torch.is_tensor(v)}
+            out_sd = orig_process_fn(in_sd)
+            if isinstance(out_sd, dict):
+                obs_map: dict[str, str] = {}
+                for out_k, ov in out_sd.items():
+                    if torch.is_tensor(ov) and id(ov) in id_to_in:
+                        obs_map[id_to_in[id(ov)]] = str(out_k)
+                remap_plan.record_observed_map(obs_map)
+            return out_sd
+
+        obs_cfg.process_unet_state_dict = _observed_process
+
+    if dm is not None and callable(orig_load_sd_fn):
+        def _observed_load_sd(state_dict: Any, strict: bool = True, assign: bool = False):
+            res = orig_load_sd_fn(state_dict, strict=strict, assign=assign)
+            if isinstance(res, tuple) and len(res) >= 2:
+                observed_load_res["verified"] = True
+                observed_load_res["missing"] = tuple(str(x) for x in res[0])
+                observed_load_res["unexpected"] = tuple(str(x) for x in res[1])
+            return res
+
+        dm.load_state_dict = _observed_load_sd
+
+    try:
+        model.load_model_weights(sd, "", assign=model_patcher.is_dynamic())
+    finally:
+        if obs_cfg is not None and callable(orig_process_fn):
+            if had_own_process:
+                obs_cfg.process_unet_state_dict = orig_process_fn
+            else:
+                try:
+                    delattr(obs_cfg, "process_unet_state_dict")
+                except Exception:
+                    obs_cfg.process_unet_state_dict = orig_process_fn
+        if dm is not None and callable(orig_load_sd_fn):
+            if had_own_load_sd:
+                dm.load_state_dict = orig_load_sd_fn
+            else:
+                try:
+                    delattr(dm, "load_state_dict")
+                except Exception:
+                    dm.load_state_dict = orig_load_sd_fn
+
     if len(sd) > 0:
-        if rebuilt or family_plugin.family_id.startswith("minimax_h3"):
+        if rebuilt or str(getattr(family_plugin, "family_id", "")).startswith("minimax_h3"):
             raise RuntimeError(f"Left over unconsumed keys in {unet_path}: {list(sd.keys())[:10]}")
         logging.warning(
             "Left over unconsumed keys in %s (%d): %s",
@@ -1624,27 +1563,46 @@ def load_pruned_diffusion_model(
             len(sd),
             list(sd.keys())[:10],
         )
+
+    wrapped_n = 0
     if lora_pairs:
-        wrapped_n = 0
-        for mod_name, pair in lora_pairs.items():
-            if "A" not in pair or "B" not in pair:
-                raise RuntimeError(f"Incomplete SVDQuant LoRA pair for {mod_name}: {list(pair.keys())}")
-            parts = mod_name.split(".")
+        resolved_bypasses, bypass_issues = remap_plan.resolve_and_validate_bypasses(
+            dm=dm,
+            lora_pairs=lora_pairs,
+            svd_scale=svd_scale,
+            rules=active_rules,
+        )
+        if bypass_issues:
+            raise RuntimeError(
+                f"Cannot attach SVDQuant bypass module(s) to {type(dm).__name__}: {'; '.join(bypass_issues[:4])}"
+            )
+        for canon_path, orig_mod, pair in resolved_bypasses.values():
+            parts = canon_path.split(".")
             parent: Any = dm
-            try:
-                for p in parts[:-1]:
-                    parent = parent[int(p)] if p.isdigit() else getattr(parent, p)
-                attr = parts[-1]
-                orig = getattr(parent, attr)
-            except (AttributeError, IndexError, KeyError, TypeError, ValueError) as exc:
-                raise RuntimeError(
-                    f"Cannot attach SVDQuant bypass module {mod_name!r} to model {type(dm).__name__}: {exc}"
-                ) from exc
-            setattr(parent, attr, SVDQuantBypassLinear(orig, pair["A"], pair["B"], scale=svd_scale))
+            for p in parts[:-1]:
+                parent = parent[int(p)] if p.isdigit() else getattr(parent, p)
+            setattr(parent, parts[-1], SVDQuantBypassLinear(orig_mod, pair["A"], pair["B"], scale=svd_scale))
             wrapped_n += 1
         comfy.model_management.archive_model_dtypes(dm)
         model_patcher.size = comfy.model_management.module_size(model)
         logging.info(f"OrbitX2VLoadH3UNET attached {wrapped_n} SVDQuant bypasses (scale={svd_scale}) for {unet_path}")
+
+    full_audit = finalize_load_audit(
+        header_audit,
+        consumption=LoadConsumptionAudit(
+            load_verified=bool(observed_load_res["verified"]),
+            missing_keys=tuple(observed_load_res["missing"]),
+            unexpected_keys=tuple(observed_load_res["unexpected"]),
+            unmapped_metadata=tuple(remap_plan.unmapped_metadata_layers),
+            unresolved_bypasses=(),
+            attached_bypasses=wrapped_n,
+            remapped_keys_count=len(remap_plan.observed_key_map) + len(remap_plan.diffusers_key_map),
+        ),
+    )
+    if dm is not None:
+        dm._orbit_load_audit = full_audit
+        dm._orbit_key_remap_plan = remap_plan
+    model_patcher._orbit_load_audit = full_audit
     model_patcher.cached_patcher_init = (
         _reinit_pruned_diffusion_model,
         (unet_path, dict(model_options), int(parallel_workers), bool(disable_dynamic)),

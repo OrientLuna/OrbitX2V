@@ -12,23 +12,28 @@ from typing import Any, Literal
 
 import torch
 
-_COMMON_PREFIXES = ("model.diffusion_model.", "diffusion_model.", "transformer.")
-_DUAL_DOUBLE_RE = re.compile(r"(?:^|\.)double_blocks\.(\d+)\.")
-_DUAL_SINGLE_RE = re.compile(r"(?:^|\.)single_blocks\.(\d+)\.")
-_BLOCK_IDX_PATTERNS = (
-    re.compile(r"(?:^|\.)blocks\.(\d+)\."),
-    re.compile(r"(?:^|\.)transformer_blocks\.(\d+)\."),
-    re.compile(r"(?:^|\.)layers\.(\d+)\."),
+from ..dense.canonical_keys import (
+    HunyuanFluxKeyRules,
+    Ltx2KeyRules,
+    MiniMaxH3KeyRules,
+    Wan22KeyRules,
+    add_prefixed_aliases,
+    strip_checkpoint_prefix,
 )
+from ..dense.checkpoint_inspection import (
+    BlockLayout,
+    QuantizationSummary,
+    extract_block_layout,
+    extract_quantization_summary,
+)
+
 _FC1_KEY_RE = re.compile(r"^blocks\.(\d+)\.mlp\.fc1\.weight$")
 _QKV_KEY_RE = re.compile(r"^blocks\.(\d+)\.attn\.qkv_proj\.weight$")
 
 
-def _strip_common_prefix(key: str) -> str:
-    for prefix in _COMMON_PREFIXES:
-        if key.startswith(prefix):
-            return key[len(prefix) :]
-    return key
+def _strip_common_prefix(key: str, *, all_keys: Any = None) -> str:
+    stripped, _ = strip_checkpoint_prefix(key, all_keys=all_keys)
+    return stripped
 
 
 def _dtype_to_token(dt: torch.dtype) -> str:
@@ -103,123 +108,13 @@ def _extract_quant_formats(
     norm_keys: set[str],
     dtypes: Mapping[str, str],
     metadata: Mapping[str, str],
+    shapes: Mapping[str, tuple[int, ...]] | None = None,
 ) -> tuple[str, ...]:
-    formats: list[str] = []
-    seen: set[str] = set()
-
-    def _add(fmt: str) -> None:
-        tok = fmt.strip().lower()
-        if tok and tok not in seen:
-            seen.add(tok)
-            formats.append(tok)
-
-    def _add_normalized_format(raw_fmt: str) -> None:
-        tok = raw_fmt.strip().lower()
-        _add(tok)
-        if "int8_tensorwise" in tok or "int8_convrot" in tok or "convrot-int8" in tok or "convrot" in tok:
-            _add("int8_convrot")
-            _add("int8")
-        if "w4a8" in tok:
-            _add("w4a8")
-        if "nvfp4" in tok:
-            _add("nvfp4")
-        if "float8" in tok or "fp8" in tok:
-            _add("fp8")
-
-    qmeta_raw = metadata.get("_quantization_metadata")
-    if isinstance(qmeta_raw, str) and qmeta_raw.strip():
-        try:
-            qmeta = json.loads(qmeta_raw)
-        except Exception:
-            qmeta = None
-        if isinstance(qmeta, dict):
-            layers = qmeta.get("layers", {})
-            if isinstance(layers, dict):
-                for spec in layers.values():
-                    if isinstance(spec, dict) and spec.get("format"):
-                        _add_normalized_format(str(spec["format"]))
-    elif isinstance(qmeta_raw, dict):
-        layers = qmeta_raw.get("layers", {})
-        if isinstance(layers, dict):
-            for spec in layers.values():
-                if isinstance(spec, dict) and spec.get("format"):
-                    _add_normalized_format(str(spec["format"]))
-
-    quant_raw = metadata.get("quantization")
-    if isinstance(quant_raw, str) and quant_raw.strip():
-        for known in ("w3a8_int8", "asym_w4a8_int8", "nvfp4", "mxfp4", "w4a8", "fp8_e4m3fn", "int8_convrot", "int8"):
-            if known in quant_raw.lower():
-                _add(known)
-
-    h3_q = str(metadata.get("h3_quantization", "")).lower()
-    if "convrot-int8" in h3_q or "int8_convrot" in h3_q or "convrot" in h3_q:
-        _add("int8_convrot")
-
-    dtype_vals = set(dtypes.values())
-    if "F8_E4M3" in dtype_vals or "F8_E5M2" in dtype_vals:
-        _add("fp8")
-    if any(k.endswith((".weight_codebook", ".weight_s_rel")) for k in norm_keys):
-        _add("w4a8")
-    has_comfy_quant = any(k.endswith(".comfy_quant") for k in norm_keys)
-    has_i8_scaled = "I8" in dtype_vals and any(k.endswith((".scale_weight", ".weight_scale")) for k in norm_keys)
-    if has_i8_scaled:
-        has_other_quant = any(k in seen for k in ("w4a8", "w3a8_int8", "asym_w4a8_int8", "nvfp4", "fp8")) or any(
-            k.endswith((".weight_codebook", ".weight_s_rel", ".weight_scale_2")) for k in norm_keys
-        )
-        # ComfyUI int8_convrot checkpoints serialize `.comfy_quant` alongside `I8` weights + `.weight_scale`.
-        if not has_other_quant and (
-            has_comfy_quant
-            or ("U8" in dtype_vals and any(k.startswith("blocks.") and dtypes.get(k) == "U8" for k in norm_keys))
-        ):
-            _add("int8_convrot")
-        _add("int8")
-
-    try:
-        bf16_cnt = int(metadata.get("h3_bf16_linear_count", 0))
-        i8_cnt = int(metadata.get("h3_int8_linear_count", 0))
-    except (TypeError, ValueError):
-        bf16_cnt, i8_cnt = 0, 0
-    if (bf16_cnt > 0 and i8_cnt > 0) or _has_mixed_bf16_int8_blocks(norm_keys, dtypes):
-        _add("bf16_int8_convrot")
-
-    if "U8" in dtype_vals and any("nvfp4" in k or k.endswith(".weight_scale_2") for k in norm_keys):
-        _add("nvfp4")
-    if _has_adaln_curve_grid(norm_keys, metadata):
-        _add("adaln_curve_grid")
-    if not formats:
-        if "BF16" in dtype_vals:
-            _add("bf16")
-        elif "F16" in dtype_vals:
-            _add("fp16")
-    return tuple(formats)
+    return extract_quantization_summary(norm_keys, dtypes, metadata, shapes=shapes).legacy_quant_formats
 
 
 def _infer_num_blocks(norm_keys: set[str]) -> int:
-    max_double = -1
-    max_single = -1
-    max_idx = -1
-    for key in norm_keys:
-        md = _DUAL_DOUBLE_RE.search(key)
-        if md:
-            idx = int(md.group(1))
-            if idx > max_double:
-                max_double = idx
-            continue
-        ms = _DUAL_SINGLE_RE.search(key)
-        if ms:
-            idx = int(ms.group(1))
-            if idx > max_single:
-                max_single = idx
-            continue
-        for pat in _BLOCK_IDX_PATTERNS:
-            m = pat.search(key)
-            if m:
-                idx = int(m.group(1))
-                if idx > max_idx:
-                    max_idx = idx
-    if max_double >= 0:
-        return (max_double + 1) + (max_single + 1 if max_single >= 0 else 0)
-    return max_idx + 1 if max_idx >= 0 else 0
+    return extract_block_layout(norm_keys).total_observed_blocks
 
 
 def _detect_heterogeneity_and_svdquant(
@@ -242,6 +137,26 @@ def _detect_heterogeneity_and_svdquant(
 
 
 @dataclass(frozen=True)
+class ModelIdentity:
+    """Orthogonal architectural, task, expert, and layout identity of a checkpoint."""
+
+    family_id: str
+    generation: str = "unknown"
+    model_scale: str = "unknown"
+    task: str = "unknown"
+    resolution_profile: str = "unknown"
+    implementation: str = "standard"
+    expert_role: str = "unknown"
+    checkpoint_layout: str = "single_model"
+    evidence: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        d = asdict(self)
+        d["evidence"] = list(self.evidence)
+        return d
+
+
+@dataclass(frozen=True)
 class CheckpointSignature:
     """Structural checkpoint signature derived purely from tensor names, shapes, dtypes, and metadata."""
 
@@ -254,6 +169,8 @@ class CheckpointSignature:
     quant_formats: tuple[str, ...]
     has_svdquant_bypass: bool
     has_heterogeneous_blocks: bool
+    block_layout: BlockLayout | None = None
+    quantization: QuantizationSummary | None = None
 
     def to_summary_dict(self) -> dict[str, Any]:
         return {
@@ -265,6 +182,8 @@ class CheckpointSignature:
             "has_svdquant_bypass": bool(self.has_svdquant_bypass),
             "has_heterogeneous_blocks": bool(self.has_heterogeneous_blocks),
             "metadata_keys": sorted(self.metadata.keys()),
+            "block_layout": self.block_layout.to_dict() if self.block_layout is not None else None,
+            "quantization": self.quantization.to_dict() if self.quantization is not None else None,
         }
 
 
@@ -325,9 +244,7 @@ def inspect_safetensors_signature(path: str | Path) -> CheckpointSignature:
         else:
             shard_paths = [p]
 
-    norm_keys: set[str] = set()
-    shapes: dict[str, tuple[int, ...]] = {}
-    dtypes: dict[str, str] = {}
+    raw_headers: list[dict[str, Any]] = []
     metadata: dict[str, str] = {}
     total_bytes = 0
 
@@ -336,11 +253,18 @@ def inspect_safetensors_signature(path: str | Path) -> CheckpointSignature:
         raw_meta = header.pop("__metadata__", None) or {}
         for k, v in raw_meta.items():
             metadata.setdefault(str(k), v if isinstance(v, str) else json.dumps(v))
+        raw_headers.append(header)
 
+    raw_keys_all = [str(raw_k) for hdr in raw_headers for raw_k in hdr.keys()]
+    norm_keys: set[str] = set()
+    shapes: dict[str, tuple[int, ...]] = {}
+    dtypes: dict[str, str] = {}
+
+    for header in raw_headers:
         for raw_k, info in header.items():
             if not isinstance(info, dict):
                 continue
-            nk = _strip_common_prefix(str(raw_k))
+            nk = _strip_common_prefix(str(raw_k), all_keys=raw_keys_all)
             norm_keys.add(nk)
             shapes[nk] = tuple(int(x) for x in info.get("shape", ()))
             dtypes[nk] = str(info.get("dtype", ""))
@@ -348,6 +272,8 @@ def inspect_safetensors_signature(path: str | Path) -> CheckpointSignature:
             if len(offs) == 2:
                 total_bytes += max(0, int(offs[1]) - int(offs[0]))
 
+    block_layout = extract_block_layout(norm_keys)
+    qsummary = extract_quantization_summary(norm_keys, dtypes, metadata, shapes=shapes)
     has_svdq, has_het = _detect_heterogeneity_and_svdquant(norm_keys, shapes)
     return CheckpointSignature(
         keys=frozenset(norm_keys),
@@ -355,10 +281,12 @@ def inspect_safetensors_signature(path: str | Path) -> CheckpointSignature:
         dtypes=dtypes,
         metadata=metadata,
         total_bytes=total_bytes,
-        num_blocks=_infer_num_blocks(norm_keys),
-        quant_formats=_extract_quant_formats(norm_keys, dtypes, metadata),
+        num_blocks=block_layout.total_expected_blocks,
+        quant_formats=qsummary.legacy_quant_formats,
         has_svdquant_bypass=has_svdq,
         has_heterogeneous_blocks=has_het,
+        block_layout=block_layout,
+        quantization=qsummary,
     )
 
 
@@ -371,6 +299,7 @@ def inspect_state_dict_signature(
         str(k): (v if isinstance(v, str) else json.dumps(v))
         for k, v in (metadata or {}).items()
     }
+    raw_keys_all = [str(k) for k in sd.keys()]
     norm_keys: set[str] = set()
     shapes: dict[str, tuple[int, ...]] = {}
     dtypes: dict[str, str] = {}
@@ -379,12 +308,14 @@ def inspect_state_dict_signature(
     for raw_k, ten in sd.items():
         if not isinstance(ten, torch.Tensor):
             continue
-        nk = _strip_common_prefix(str(raw_k))
+        nk = _strip_common_prefix(str(raw_k), all_keys=raw_keys_all)
         norm_keys.add(nk)
         shapes[nk] = tuple(int(s) for s in ten.shape)
         dtypes[nk] = _dtype_to_token(ten.dtype)
         total_bytes += int(ten.numel()) * int(ten.element_size())
 
+    block_layout = extract_block_layout(norm_keys)
+    qsummary = extract_quantization_summary(norm_keys, dtypes, meta, shapes=shapes)
     has_svdq, has_het = _detect_heterogeneity_and_svdquant(norm_keys, shapes)
     return CheckpointSignature(
         keys=frozenset(norm_keys),
@@ -392,10 +323,12 @@ def inspect_state_dict_signature(
         dtypes=dtypes,
         metadata=meta,
         total_bytes=total_bytes,
-        num_blocks=_infer_num_blocks(norm_keys),
-        quant_formats=_extract_quant_formats(norm_keys, dtypes, meta),
+        num_blocks=block_layout.total_expected_blocks,
+        quant_formats=qsummary.legacy_quant_formats,
         has_svdquant_bypass=has_svdq,
         has_heterogeneous_blocks=has_het,
+        block_layout=block_layout,
+        quantization=qsummary,
     )
 
 
@@ -425,6 +358,13 @@ class ModelFamilyPlugin(ABC):
         num_frames: int = 124,
     ) -> ModelWorkloadSpec:
         """Produce a ModelWorkloadSpec from this checkpoint's structural signature."""
+
+    def detect_identity(self, sig: CheckpointSignature) -> ModelIdentity:
+        """Return structured orthogonal identity attributes for this checkpoint."""
+        return ModelIdentity(
+            family_id=self.family_id or "unknown",
+            task=self.detect_subvariant(sig),
+        )
 
     def rebuild_heterogeneous_blocks(
         self,
@@ -524,6 +464,19 @@ class MiniMaxH3FamilyPlugin(ModelFamilyPlugin):
             supports_sage_fp8=True,
             supports_step_cache=True,
             supports_stage_isolation=True,
+        )
+
+    def detect_identity(self, sig: CheckpointSignature) -> ModelIdentity:
+        """Return structured orthogonal identity attributes for MiniMax-H3 checkpoints."""
+        has_av = any(k.startswith(("audio_in", "audio_out", "audio_patch_proj")) for k in sig.keys)
+        return ModelIdentity(
+            family_id=self.family_id,
+            generation="h3",
+            model_scale="minimini_h3" if sig.has_heterogeneous_blocks else "h3",
+            task="av" if has_av else "video",
+            implementation=self.detect_subvariant(sig),
+            checkpoint_layout="single_model",
+            evidence=("token_refiner.blocks",) if any("token_refiner" in k for k in sig.keys) else (),
         )
 
     def rebuild_heterogeneous_blocks(
@@ -774,22 +727,77 @@ class HunyuanVideoFamilyPlugin(ModelFamilyPlugin):
         return 0.0
 
     def detect_subvariant(self, sig: CheckpointSignature) -> str:
-        size_gib = sig.total_bytes / (1024.0**3)
         q_suf = f"_{sig.quant_formats[0]}" if sig.quant_formats else "_bf16"
         img_in_shape = next(
             (tuple(shape) for k, shape in sig.shapes.items() if k.endswith("img_in.proj.weight")),
             (),
         )
         is_1080p_sr_channels = len(img_in_shape) >= 2 and int(img_in_shape[1]) == 98
-        if any("cond_type_embedding" in k or "byt5" in k for k in sig.keys) or (sig.num_blocks >= 50 and size_gib <= 16.5):
+        meta_low = json.dumps(sig.metadata or {}, sort_keys=True).lower()
+        has_hy15_markers = any(
+            "cond_type_embedding" in k or "byt5" in k or "vision_in." in k for k in sig.keys
+        ) or ("hunyuanvideo1.5" in meta_low or "hunyuan_15" in meta_low or "vision_in_dim" in meta_low)
+        if has_hy15_markers:
             if (
                 is_1080p_sr_channels
-                or "1080p" in str(sig.metadata).lower()
+                or "1080p" in meta_low
                 or any("sr_" in k or "upsampler" in k for k in sig.keys)
             ):
                 return f"hunyuan_15_1080p_sr{q_suf}"
             return f"hunyuan_15_8b{q_suf}"
         return f"hunyuan_13b{q_suf}"
+
+    def detect_identity(self, sig: CheckpointSignature) -> ModelIdentity:
+        evidence: list[str] = []
+        meta_low = json.dumps(sig.metadata or {}, sort_keys=True).lower()
+        model_type = str(sig.metadata.get("model_type", "")).strip().lower()
+        img_in_shape = next(
+            (tuple(shape) for k, shape in sig.shapes.items() if k.endswith("img_in.proj.weight")),
+            (),
+        )
+        is_1080p_sr_channels = len(img_in_shape) >= 2 and int(img_in_shape[1]) == 98
+        has_hy15_markers = any(
+            "cond_type_embedding" in k or "byt5" in k or "vision_in." in k for k in sig.keys
+        ) or ("1.5" in model_type or "hunyuanvideo1.5" in meta_low or "vision_in_dim" in meta_low)
+        if any("cond_type_embedding" in k for k in sig.keys):
+            evidence.append("cond_type_embedding")
+        if any("byt5" in k for k in sig.keys):
+            evidence.append("byt5")
+        if img_in_shape:
+            evidence.append(f"img_in.proj:{list(img_in_shape)}")
+        if model_type:
+            evidence.append(f"model_type:{model_type}")
+
+        generation = "hunyuan_1.5" if has_hy15_markers else "hunyuan_13b"
+        model_scale = "8.3b" if has_hy15_markers else "13b"
+        task = "unknown"
+        res_profile = "unknown"
+        if is_1080p_sr_channels or "1080p" in meta_low or "_sr" in model_type or any("sr_" in k or "upsampler" in k for k in sig.keys):
+            task = "sr"
+            res_profile = "1080p"
+        elif "i2v" in model_type:
+            task = "i2v"
+            if "720p" in model_type or "720p" in meta_low:
+                res_profile = "720p"
+        elif "t2v" in model_type:
+            task = "t2v"
+            if "480p" in model_type or "480p" in meta_low:
+                res_profile = "480p"
+            elif "720p" in model_type or "720p" in meta_low:
+                res_profile = "720p"
+        elif len(img_in_shape) >= 2 and int(img_in_shape[1]) == 33 and not has_hy15_markers:
+            task = "i2v"
+
+        return ModelIdentity(
+            family_id=self.family_id,
+            generation=generation,
+            model_scale=model_scale,
+            task=task,
+            resolution_profile=res_profile,
+            implementation=self.detect_subvariant(sig),
+            checkpoint_layout="single_model",
+            evidence=tuple(evidence),
+        )
 
     def build_workload_spec(
         self,
@@ -883,6 +891,81 @@ class Ltx2FamilyPlugin(ModelFamilyPlugin):
         )
 
 
+class FluxFamilyPlugin(ModelFamilyPlugin):
+    """Structural plugin for Black Forest Labs Flux.1 / Flux.2 dual+single-stream dense DiT checkpoints."""
+
+    family_id = "flux_dense"
+    display_name = "Flux Dense DiT"
+    arch_type = "dense_dit"
+    priority = 84
+
+    def match_signature(self, sig: CheckpointSignature) -> float:
+        has_hy_markers = any(
+            "txt_in.individual_token_refiner." in k
+            or "img_in.proj." in k
+            or "cond_type_embedding" in k
+            or "byt5" in k
+            for k in sig.keys
+        )
+        if has_hy_markers:
+            return 0.0
+        has_double = any("double_blocks." in k for k in sig.keys)
+        has_flux_markers = (
+            "img_in.weight" in sig.keys
+            or "txt_in.weight" in sig.keys
+            or any(k.startswith(("vector_in.", "guidance_in.")) for k in sig.keys)
+        )
+        if has_double and has_flux_markers:
+            return 0.93
+        return 0.0
+
+    def detect_subvariant(self, sig: CheckpointSignature) -> str:
+        q_suf = f"_{sig.quant_formats[0]}" if sig.quant_formats else "_bf16"
+        return f"flux{q_suf}"
+
+    def detect_identity(self, sig: CheckpointSignature) -> ModelIdentity:
+        has_guidance = any(k.startswith("guidance_in.") for k in sig.keys)
+        evidence = ["double_blocks"]
+        if has_guidance:
+            evidence.append("guidance_in")
+        return ModelIdentity(
+            family_id=self.family_id,
+            generation="flux",
+            model_scale="12b" if sig.num_blocks >= 50 else "unknown",
+            task="t2i",
+            implementation=self.detect_subvariant(sig),
+            checkpoint_layout="single_model",
+            evidence=tuple(evidence),
+        )
+
+    def build_workload_spec(
+        self,
+        sig: CheckpointSignature,
+        *,
+        width: int = 1024,
+        height: int = 1024,
+        num_frames: int = 1,
+    ) -> ModelWorkloadSpec:
+        size_gib = max(0.1, round(sig.total_bytes / (1024.0**3), 3))
+        return ModelWorkloadSpec(
+            family_id=self.family_id,
+            variant=self.detect_subvariant(sig),
+            arch_type="dense_dit",
+            unet_size_gib=size_gib,
+            num_blocks=sig.num_blocks or 57,
+            text_encoder_size_gib=9.5,
+            video_vae_size_gib=0.35,
+            audio_vae_size_gib=0.0,
+            width=int(width),
+            height=int(height),
+            num_frames=int(num_frames),
+            supports_block_streaming=True,
+            supports_sage_fp8=False,
+            supports_step_cache=False,
+            supports_stage_isolation=True,
+        )
+
+
 def _has_wan_vace_blocks(sig: CheckpointSignature) -> bool:
     return any(
         k.startswith(("vace_blocks.", "vace_patch_embedding."))
@@ -890,6 +973,11 @@ def _has_wan_vace_blocks(sig: CheckpointSignature) -> bool:
         or ".vace_patch_embedding." in k
         for k in sig.keys
     )
+
+
+def _has_routed_moe_experts(keys: Any) -> bool:
+    pat = re.compile(r"(?:^|\.)experts\.\d+\.")
+    return any((".router" in k or ".moe.gate" in k or bool(pat.search(k))) for k in keys)
 
 
 class Wan22FamilyPlugin(ModelFamilyPlugin):
@@ -901,8 +989,7 @@ class Wan22FamilyPlugin(ModelFamilyPlugin):
     priority = 75
 
     def match_signature(self, sig: CheckpointSignature) -> float:
-        has_experts = any(("experts." in k or ".router" in k) for k in sig.keys)
-        if has_experts:
+        if _has_routed_moe_experts(sig.keys):
             return 0.0
         has_self = any(".self_attn." in k for k in sig.keys)
         has_cross = any(".cross_attn." in k for k in sig.keys)
@@ -913,6 +1000,64 @@ class Wan22FamilyPlugin(ModelFamilyPlugin):
     def detect_subvariant(self, sig: CheckpointSignature) -> str:
         prefix = "wan_vace_" if _has_wan_vace_blocks(sig) else "wan_"
         return f"{prefix}{sig.quant_formats[0]}" if sig.quant_formats else f"{prefix}dense_bf16"
+
+    def detect_identity(self, sig: CheckpointSignature) -> ModelIdentity:
+        has_vace = _has_wan_vace_blocks(sig)
+        has_k_img = any(".cross_attn.k_img." in k or "img_emb." in k for k in sig.keys)
+        patch_shp = next(
+            (tuple(shp) for k, shp in sig.shapes.items() if k.endswith("patch_embedding.weight")),
+            (),
+        )
+        hidden = int(patch_shp[0]) if len(patch_shp) >= 1 else 0
+        in_ch = int(patch_shp[1]) if len(patch_shp) >= 2 else 0
+        if hidden >= 5000:
+            scale = "a14b"
+        elif hidden >= 3000:
+            scale = "5b"
+        elif hidden >= 1400:
+            scale = "1.3b"
+        else:
+            scale = "unknown"
+
+        meta_low = json.dumps(sig.metadata or {}, sort_keys=True).lower()
+        expert_role = "unknown"
+        has_hi_ns = any(k.startswith(("high_noise_model.", "high.")) or ".high_noise." in k for k in sig.keys)
+        has_lo_ns = any(k.startswith(("low_noise_model.", "low.")) or ".low_noise." in k for k in sig.keys)
+        ckpt_layout = "dual_expert" if (has_hi_ns and has_lo_ns) else "single_expert"
+        if "high_noise" in meta_low or str(sig.metadata.get("expert_role", "")).lower() == "high":
+            expert_role = "high"
+        elif "low_noise" in meta_low or str(sig.metadata.get("expert_role", "")).lower() == "low":
+            expert_role = "low"
+
+        evidence: list[str] = []
+        if has_vace:
+            task = "vace"
+            impl = "fun_vace" if (scale == "a14b" or "fun" in meta_low) else "vace"
+            evidence.append("vace_blocks")
+        elif has_k_img or in_ch == 36:
+            task = "i2v"
+            impl = "standard"
+            evidence.append("i2v_conditioning")
+        elif patch_shp:
+            task = "t2v"
+            impl = "standard"
+        else:
+            task = "unknown"
+            impl = "standard"
+        if patch_shp:
+            evidence.append(f"patch_embedding:{list(patch_shp)}")
+
+        generation = "wan2.2" if scale in ("a14b", "5b") or impl == "fun_vace" else "wan2.1_or_2.2"
+        return ModelIdentity(
+            family_id=self.family_id,
+            generation=generation,
+            model_scale=scale,
+            task=task,
+            implementation=impl,
+            expert_role=expert_role,
+            checkpoint_layout=ckpt_layout,
+            evidence=tuple(evidence),
+        )
 
     def build_workload_spec(
         self,
@@ -1244,22 +1389,7 @@ def _add_prefixed_aliases(
     base_name: str,
     spec: tuple[str, tuple[int, int] | None, bool],
 ) -> None:
-    """Register standard Diffusers/ComfyUI/PEFT/LyCORIS/OneTrainer prefix aliases for a module key."""
-    flat = base_name.replace(".", "_")
-    for alias in (
-        base_name,
-        f"diffusion_model.{base_name}",
-        f"model.diffusion_model.{base_name}",
-        f"transformer.{base_name}",
-        f"base_model.model.{base_name}",
-        f"unet.base_model.model.{base_name}",
-        f"model.{base_name}",
-        f"lora_unet_{flat}",
-        f"lora_unet__{flat}",
-        f"lycoris_{flat}",
-        f"lora_transformer_{flat}",
-    ):
-        key_map.setdefault(alias, spec)
+    add_prefixed_aliases(key_map, base_name, spec)
 
 
 class GenericNativeLoRAMapper(LoRAMapperPlugin):
@@ -1278,7 +1408,7 @@ class GenericNativeLoRAMapper(LoRAMapperPlugin):
             clean_path = mod_path[:-5] if mod_path.endswith(".base") else mod_path
             flat = clean_path.replace(".", "_")
             spec = (mod_path, None, False)
-            _add_prefixed_aliases(key_map, clean_path, spec)
+            add_prefixed_aliases(key_map, clean_path, spec)
             key_map[f"lora_unet_{flat}_base"] = spec
         return key_map
 
@@ -1294,41 +1424,11 @@ class Wan22LoRAMapper(LoRAMapperPlugin):
         dm: torch.nn.Module,
         targets: dict[str, torch.nn.Module],
     ) -> dict[str, tuple[str, tuple[int, int] | None, bool]]:
-        key_map: dict[str, tuple[str, tuple[int, int] | None, bool]] = {}
-        pat = re.compile(
-            r"^((?:vace_)?blocks\.\d+)\.(self_attn\.(?:q|k|v|o)|cross_attn\.(?:q|k|v|o|k_img|v_img)|ffn\.(?:0|2))$"
-        )
-        direct_to_diff = {
-            "self_attn.q": "attn1.to_q",
-            "self_attn.k": "attn1.to_k",
-            "self_attn.v": "attn1.to_v",
-            "self_attn.o": "attn1.to_out.0",
-            "cross_attn.q": "attn2.to_q",
-            "cross_attn.k": "attn2.to_k",
-            "cross_attn.v": "attn2.to_v",
-            "cross_attn.o": "attn2.to_out.0",
-            "cross_attn.k_img": "attn2.add_k_proj",
-            "cross_attn.v_img": "attn2.add_v_proj",
-            "ffn.0": "ffn.net.0.proj",
-            "ffn.2": "ffn.net.2",
-        }
-        for mod_path in targets:
-            clean_path = mod_path[:-5] if mod_path.endswith(".base") else mod_path
-            m = pat.fullmatch(clean_path)
-            if not m:
-                continue
-            blk_prefix, leaf = m.group(1), m.group(2)
-            diff_leaf = direct_to_diff[leaf]
-            spec = (mod_path, None, False)
-            _add_prefixed_aliases(key_map, f"{blk_prefix}.{diff_leaf}", spec)
-            # Also support WanVideoWrapper / DiffSynth `.net.0` without `.proj`
-            if leaf == "ffn.0":
-                _add_prefixed_aliases(key_map, f"{blk_prefix}.ffn.net.0", spec)
-        return key_map
+        return Wan22KeyRules().build_lora_aliases(dm, targets)
 
 
 class HunyuanVideoLoRAMapper(LoRAMapperPlugin):
-    """Maps diffusion-pipe/Musubi/Diffusers LoRA keys onto HunyuanVideo 13B / 1.5 double & single blocks."""
+    """Maps diffusion-pipe/Musubi/Diffusers LoRA keys onto HunyuanVideo 13B / 1.5 & Flux double/single blocks."""
 
     name = "hunyuan_video"
     priority = 84
@@ -1338,62 +1438,7 @@ class HunyuanVideoLoRAMapper(LoRAMapperPlugin):
         dm: torch.nn.Module,
         targets: dict[str, torch.nn.Module],
     ) -> dict[str, tuple[str, tuple[int, int] | None, bool]]:
-        key_map: dict[str, tuple[str, tuple[int, int] | None, bool]] = {}
-        pat_dbl = re.compile(r"^(double_blocks\.(\d+))\.(.+)$")
-        pat_sgl = re.compile(r"^(single_blocks\.(\d+))\.(.+)$")
-        for mod_path, mod in targets.items():
-            clean_path = mod_path[:-5] if mod_path.endswith(".base") else mod_path
-            spec = (mod_path, None, False)
-
-            # diffusion-pipe / Musubi-Tuner underscore/fc normalization matching comfy/lora.py:298-309
-            dp_alias = (
-                clean_path.replace("_mod.lin", "_mod.linear")
-                .replace("_attn.qkv", "_attn_qkv")
-                .replace("_attn.proj", "_attn_proj")
-                .replace("mlp.0", "mlp.fc1")
-                .replace("mlp.2", "mlp.fc2")
-                .replace(".modulation.lin", ".modulation.linear")
-            )
-            if dp_alias != clean_path:
-                _add_prefixed_aliases(key_map, dp_alias, spec)
-
-            m_d = pat_dbl.fullmatch(clean_path)
-            if m_d:
-                dbl_prefix, blk_idx, rest = m_d.group(1), m_d.group(2), m_d.group(3)
-                out_f = int(getattr(mod, "out_features", 0))
-                if rest in ("img_attn.qkv", "txt_attn.qkv") and out_f > 0 and out_f % 3 == 0:
-                    third = out_f // 3
-                    is_img = rest.startswith("img_attn")
-                    for sl_idx, qkv_ch in enumerate(("q", "k", "v")):
-                        sl_spec = (mod_path, (sl_idx * third, third), False)
-                        _add_prefixed_aliases(key_map, f"{dbl_prefix}.{rest[:-4]}.to_{qkv_ch}", sl_spec)
-                        if is_img:
-                            _add_prefixed_aliases(key_map, f"transformer_blocks.{blk_idx}.attn.to_{qkv_ch}", sl_spec)
-                        else:
-                            _add_prefixed_aliases(
-                                key_map, f"transformer_blocks.{blk_idx}.attn.add_{qkv_ch}_proj", sl_spec
-                            )
-                elif rest == "img_attn.proj":
-                    _add_prefixed_aliases(key_map, f"transformer_blocks.{blk_idx}.attn.to_out.0", spec)
-                elif rest == "txt_attn.proj":
-                    _add_prefixed_aliases(key_map, f"transformer_blocks.{blk_idx}.attn.to_add_out", spec)
-                continue
-
-            m_s = pat_sgl.fullmatch(clean_path)
-            if m_s and m_s.group(3) == "linear1":
-                sgl_prefix = m_s.group(1)
-                in_f = int(getattr(mod, "in_features", 0))
-                out_f = int(getattr(mod, "out_features", 0))
-                if in_f > 0 and out_f >= 3 * in_f:
-                    qkv_spec = (mod_path, (0, 3 * in_f), False)
-                    _add_prefixed_aliases(key_map, f"{sgl_prefix}.linear1_qkv", qkv_spec)
-                    for sl_idx, qkv_ch in enumerate(("q", "k", "v")):
-                        _add_prefixed_aliases(
-                            key_map,
-                            f"{sgl_prefix}.linear1_to_{qkv_ch}",
-                            (mod_path, (sl_idx * in_f, in_f), False),
-                        )
-        return key_map
+        return HunyuanFluxKeyRules().build_lora_aliases(dm, targets)
 
 
 class Ltx2LoRAMapper(LoRAMapperPlugin):
@@ -1407,20 +1452,7 @@ class Ltx2LoRAMapper(LoRAMapperPlugin):
         dm: torch.nn.Module,
         targets: dict[str, torch.nn.Module],
     ) -> dict[str, tuple[str, tuple[int, int] | None, bool]]:
-        key_map: dict[str, tuple[str, tuple[int, int] | None, bool]] = {}
-        pat = re.compile(r"^transformer_blocks\.(\d+)\.(.+)$")
-        for mod_path in targets:
-            clean_path = mod_path[:-5] if mod_path.endswith(".base") else mod_path
-            m = pat.fullmatch(clean_path)
-            if not m:
-                continue
-            blk_idx, rest = m.group(1), m.group(2)
-            spec = (mod_path, None, False)
-            rest_variants = {rest, rest.replace(".to_out.0", ".to_out"), rest.replace(".net.0.proj", ".net.0")}
-            for rv in rest_variants:
-                _add_prefixed_aliases(key_map, f"transformer_blocks.{blk_idx}.{rv}", spec)
-                _add_prefixed_aliases(key_map, f"blocks.{blk_idx}.{rv}", spec)
-        return key_map
+        return Ltx2KeyRules().build_lora_aliases(dm, targets)
 
 
 class MiniMaxH3DiffusersLoRAMapper(LoRAMapperPlugin):
@@ -1434,39 +1466,7 @@ class MiniMaxH3DiffusersLoRAMapper(LoRAMapperPlugin):
         dm: torch.nn.Module,
         targets: dict[str, torch.nn.Module],
     ) -> dict[str, tuple[str, tuple[int, int] | None, bool]]:
-        key_map: dict[str, tuple[str, tuple[int, int] | None, bool]] = {}
-        for mod_path, mod in targets.items():
-            clean_path = mod_path[:-5] if mod_path.endswith(".base") else mod_path
-            m_blk = re.fullmatch(r"blocks\.(\d+)\.(attn\.(?:qkv_proj|out_proj)|mlp\.(?:fc1|fc2))", clean_path)
-            m_ref = re.fullmatch(
-                r"token_refiner\.blocks\.(\d+)\.(attn\.(?:qkv_proj|out_proj)|mlp\.(?:fc1|fc2))",
-                clean_path,
-            )
-            if not (m_blk or m_ref):
-                continue
-            idx = (m_blk or m_ref).group(1)
-            leaf = (m_blk or m_ref).group(2)
-            diff_base = (
-                f"transformer.transformer_blocks.{idx}"
-                if m_blk
-                else f"transformer.token_refiner.refiner_blocks.{idx}"
-            )
-            short_base = diff_base[len("transformer.") :]
-            if leaf == "attn.qkv_proj":
-                third = int(mod.out_features) // 3
-                for sl_idx, qkv_name in enumerate(("to_q", "to_k", "to_v")):
-                    spec = (mod_path, (sl_idx * third, third), False)
-                    _add_prefixed_aliases(key_map, f"{short_base}.attn.{qkv_name}", spec)
-            elif leaf == "attn.out_proj":
-                spec = (mod_path, None, False)
-                _add_prefixed_aliases(key_map, f"{short_base}.attn.to_out.0", spec)
-            elif leaf == "mlp.fc1":
-                spec = (mod_path, None, True)
-                _add_prefixed_aliases(key_map, f"{short_base}.ff.net.0.proj", spec)
-            elif leaf == "mlp.fc2":
-                spec = (mod_path, None, False)
-                _add_prefixed_aliases(key_map, f"{short_base}.ff.net.2", spec)
-        return key_map
+        return MiniMaxH3KeyRules().build_lora_aliases(dm, targets)
 
 
 class GenericFusedQKVLoRAMapper(LoRAMapperPlugin):
@@ -1530,7 +1530,7 @@ def list_lora_mappers() -> list[str]:
 def build_lora_key_map_from_plugins(
     model_or_dm: Any,
 ) -> dict[str, tuple[str, tuple[int, int] | None, bool]]:
-    """Aggregate LoRA key mappings across all registered LoRAMapperPlugin instances."""
+    """Aggregate LoRA key mappings across all registered LoRAMapperPlugin instances with ambiguity disambiguation."""
     from ..dense.loader import _iter_linear_targets
     from .discovery import ensure_plugins_discovered
 
@@ -1541,11 +1541,54 @@ def build_lora_key_map_from_plugins(
         dm = dm.diffusion_model
 
     targets = _iter_linear_targets(dm)
-    merged: dict[str, tuple[str, tuple[int, int] | None, bool]] = {}
+    candidates: dict[str, list[tuple[int, str, tuple[str, tuple[int, int] | None, bool]]]] = {}
     ordered = sorted(_LORA_MAPPERS.values(), key=lambda p: (-int(p.priority), p.name))
     for mapper in ordered:
         for alias, spec in mapper.build_key_map(dm, targets).items():
-            merged.setdefault(alias, spec)
+            candidates.setdefault(alias, []).append((int(mapper.priority), mapper.name, spec))
+
+    # Disambiguate when multiple mappers propose distinct targets for an alias
+    is_h3_dm = any(k.startswith("token_refiner.blocks.") for k in targets)
+    is_hy_dm = any(k.startswith("double_blocks.") for k in targets)
+    is_wan_dm = any(k.startswith("vace_blocks.") or ".self_attn." in k for k in targets)
+    is_ltx_dm = any(k.startswith("transformer_blocks.") and "audio" in k for k in targets)
+
+    merged: dict[str, tuple[str, tuple[int, int] | None, bool]] = {}
+    ambiguities: dict[str, list[tuple[str, tuple[str, tuple[int, int] | None, bool]]]] = {}
+    for alias, cands in candidates.items():
+        if len(cands) == 1:
+            merged[alias] = cands[0][2]
+            continue
+        uniq_specs = {c[2] for c in cands}
+        if len(uniq_specs) == 1:
+            merged[alias] = cands[0][2]
+            continue
+
+        # Score candidate mappers by family match + mapper priority + exact native preference
+        def _score(cand: tuple[int, str, tuple[str, tuple[int, int] | None, bool]]) -> tuple[int, int, str]:
+            prio, mname, spec = cand
+            fam_boost = 0
+            if is_h3_dm and mname == "minimax_h3_diffusers":
+                fam_boost = 100
+            elif is_hy_dm and mname == "hunyuan_video":
+                fam_boost = 100
+            elif is_wan_dm and mname == "wan22":
+                fam_boost = 100
+            elif is_ltx_dm and mname == "ltx2":
+                fam_boost = 100
+            elif mname == "generic_native":
+                fam_boost = 110
+            return (fam_boost, prio, spec[0])
+
+        best = max(cands, key=_score)
+        merged[alias] = best[2]
+        ambiguities[alias] = [(mname, spec) for _, mname, spec in cands]
+
+    if dm is not None:
+        try:
+            dm._orbit_lora_alias_ambiguities = ambiguities
+        except Exception:
+            pass
     return merged
 
 
@@ -1555,6 +1598,7 @@ for _builtin_family in (
     LingBotMoEFamilyPlugin(),
     Magi2MoEFamilyPlugin(),
     HunyuanVideoFamilyPlugin(),
+    FluxFamilyPlugin(),
     Ltx2FamilyPlugin(),
     Wan22FamilyPlugin(),
     GenericDiTFamilyPlugin(),
