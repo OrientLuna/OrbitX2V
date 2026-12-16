@@ -162,3 +162,32 @@ def test_pkgC_pinned_hint_pool_and_adaptive_three_tier_policy(monkeypatch) -> No
     assert st["hits"] == 0
     assert len(c_byp._entries) == 0
     VaceHintStepCache.restore_vace_forward(toy)
+
+
+def test_pkgB_measure_module_device_bytes_does_not_recycle_temporary_param_data_ids() -> None:
+    """Ensure 64 distinct Linears do not suffer p.data wrapper address recycling inside seen_storages."""
+    big = nn.Sequential(*[nn.Linear(64, 64, bias=True) for _ in range(64)])
+    expected_cpu = 64 * (64 * 64 + 64) * 4
+    measured = measure_module_device_bytes(big)
+    assert measured.get("cpu", 0) == expected_cpu
+
+
+def test_pkgC_skips_store_during_cooldown_steps() -> None:
+    class _ToyVaceOnly(nn.Module):
+        def forward_vace(self, vace_context: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+            return x * 3.0 + vace_context * 0.0
+
+    toy = _ToyVaceOnly()
+    c = VaceHintStepCache(threshold=0.10, warmup_steps=1, cooldown_steps=2, total_steps=4, storage_mode="gpu")
+    c.wrap_vace_forward(toy, expert_name="high")
+    vctx = torch.ones(2, 4)
+    x = torch.ones(2, 4)
+    _ = toy.forward_vace(vctx, x=x)          # step 0 (warmup): misses=1, stores
+    _ = toy.forward_vace(vctx, x=x * 1.01)   # step 1 (hit): hits=1
+    _ = toy.forward_vace(vctx, x=x * 1.02)   # step 2 (cooldown): misses=2, must NOT overwrite stored entry
+    _ = toy.forward_vace(vctx, x=x * 1.03)   # step 3 (cooldown): misses=3, must NOT store
+    assert c.hits == 1
+    assert c.misses == 3
+    # Cached tensor should remain step 0's output (3.0 * 1.0), not overwritten by step 2/3
+    assert float(c._cached_hints[0, 0].item()) == pytest.approx(3.0)
+    VaceHintStepCache.restore_vace_forward(toy)

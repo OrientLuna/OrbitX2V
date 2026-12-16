@@ -570,7 +570,8 @@ def _move_module_to_device(mod: torch.nn.Module, device: torch.device) -> None:
 def measure_module_device_bytes(mod: torch.nn.Module) -> dict[str, int]:
     """Sum unique tensor bytes owned by ``mod`` grouped by device type (``cuda``, ``cpu``, ``meta``, etc.)."""
     totals: dict[str, int] = {}
-    seen_ids: set[int] = set()
+    seen_objs: set[int] = set()
+    seen_storages: set[tuple[str, int, int, int]] = set()
 
     def _add_tensor(t: Any) -> None:
         if _is_quantized_tensor(t):
@@ -581,28 +582,45 @@ def measure_module_device_bytes(mod: torch.nn.Module) -> dict[str, int]:
             return
         if not torch.is_tensor(t):
             return
-        tid = id(t)
-        if tid in seen_ids:
-            return
-        seen_ids.add(tid)
         dev_type = str(t.device.type)
-        nb = int(t.numel()) * int(t.element_size())
-        totals[dev_type] = totals.get(dev_type, 0) + nb
+        nel = int(t.numel())
+        esz = int(t.element_size())
+        if nel <= 0:
+            return
+        if dev_type != "meta":
+            try:
+                ptr = int(t.data_ptr())
+            except Exception:
+                ptr = 0
+            if ptr != 0:
+                skey = (str(t.device), ptr, nel, esz)
+                if skey in seen_storages:
+                    return
+                seen_storages.add(skey)
+        totals[dev_type] = totals.get(dev_type, 0) + (nel * esz)
 
     for sub in mod.modules():
         for p in sub._parameters.values():
-            if p is not None:
-                _add_tensor(p.data)
+            if p is not None and id(p) not in seen_objs:
+                seen_objs.add(id(p))
+                _add_tensor(getattr(p, "data", p))
         for b in sub._buffers.values():
-            if b is not None:
+            if b is not None and id(b) not in seen_objs:
+                seen_objs.add(id(b))
                 _add_tensor(b)
         for attr in ("_lora_adapters", "_delta_adapters"):
             adapters = getattr(sub, attr, None)
             if isinstance(adapters, list):
-                for t0, t1, _eff, _slc in adapters:
-                    _add_tensor(t0)
-                    _add_tensor(t1)
-        _add_tensor(getattr(sub, "_weight_override", None))
+                for item in adapters:
+                    if isinstance(item, tuple) and len(item) >= 2:
+                        for ten in item[:2]:
+                            if ten is not None and id(ten) not in seen_objs:
+                                seen_objs.add(id(ten))
+                                _add_tensor(ten)
+        w_ov = getattr(sub, "_weight_override", None)
+        if w_ov is not None and id(w_ov) not in seen_objs:
+            seen_objs.add(id(w_ov))
+            _add_tensor(w_ov)
     return totals
 
 

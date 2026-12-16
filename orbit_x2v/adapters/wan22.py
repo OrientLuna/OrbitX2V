@@ -380,13 +380,20 @@ class VaceHintStepCache:
         rel_drift = float((sig_cpu - ref_cpu).abs().sum().item()) / denom
         return rel_drift < self.threshold
 
+    def _in_cooldown_window(self, step_idx: int) -> bool:
+        return bool(
+            self.total_steps is not None
+            and self.cooldown_steps > 0
+            and int(step_idx) >= (int(self.total_steps) - int(self.cooldown_steps))
+        )
+
     def _window_allows_reuse(self, *, expert_name: str | None = None, step_idx: int | None = None) -> bool:
         idx = self.step_index if step_idx is None else int(step_idx)
         if self.threshold <= 0.0:
             return False
         if idx < self.warmup_steps:
             return False
-        if self.total_steps is not None and self.cooldown_steps > 0 and idx >= (self.total_steps - self.cooldown_steps):
+        if self._in_cooldown_window(idx):
             return False
         if self.last_expert_name is not None and expert_name != self.last_expert_name:
             return False
@@ -464,6 +471,7 @@ class VaceHintStepCache:
                 ckey = (expert_name, bkey)
                 with cache._lock:
                     cur_step = cache.step_index
+                    in_cooldown = cache._in_cooldown_window(cur_step)
                     hit, hints_cached, cached_dev = cache._lookup_entry(ckey, sig, expert_name=expert_name, step_idx=cur_step)
                     if hit:
                         t_res0 = time.perf_counter()
@@ -481,6 +489,12 @@ class VaceHintStepCache:
                         return restored
 
                 out = orig(*args, **kwargs)
+                if in_cooldown:
+                    with cache._lock:
+                        cache.misses += 1
+                        cache.step_index += 1
+                        cache.last_expert_name = expert_name
+                    return out
                 restore_dev = _infer_tree_device(out) or _infer_tree_device(args) or _infer_tree_device(kwargs)
                 eff_mode, eff_cap, reason = cache._resolve_effective_mode(
                     _tree_tensor_bytes(out), total_blocks=1, device=restore_dev
@@ -561,6 +575,7 @@ class VaceHintStepCache:
                             else:
                                 ctx["hit"] = False
                                 ctx["bypass"] = False
+                                ctx["in_cooldown"] = cache._in_cooldown_window(cur_step)
                                 ctx["mode"] = None
                                 ctx["max_cap"] = cache.max_entries
                                 ctx["sig"] = sig
@@ -586,9 +601,20 @@ class VaceHintStepCache:
                             ctx["blocks"] = {}
                             ctx["ckey"] = None
                             ctx["bypass"] = False
+                            ctx["in_cooldown"] = False
                         raise
 
                     if not ctx["hit"]:
+                        if ctx.get("in_cooldown"):
+                            if idx == (n_vace_blocks - 1):
+                                with cache._lock:
+                                    cache.misses += 1
+                                    cache.step_index += 1
+                                    cache.last_expert_name = expert_name
+                                ctx["blocks"] = {}
+                                ctx["ckey"] = None
+                                ctx["in_cooldown"] = False
+                            return out
                         out_dev = _infer_tree_device(out)
                         if out_dev is not None:
                             ctx["restore_dev"] = out_dev
