@@ -83,6 +83,28 @@ def _looks_like_outer_transformer_prefix(keys: Iterable[str]) -> bool:
     return False
 
 
+def detect_outer_transformer_prefix(keys: Iterable[str]) -> bool:
+    """Return True if keys use an outer Diffusers ``transformer.`` wrapper prefix."""
+    return _looks_like_outer_transformer_prefix(keys)
+
+
+def register_mapping(
+    mapping: dict[str, Any],
+    key: str,
+    value: Any,
+    *,
+    source: str = "",
+    allow_identical: bool = True,
+) -> None:
+    """Register ``key -> value`` and raise `KeyConflictError` if an incompatible target exists."""
+    if key in mapping:
+        if allow_identical and mapping[key] == value:
+            return
+        ctx = f" in {source}" if source else ""
+        raise KeyConflictError(f"Mapping conflict{ctx}: {key!r} -> {mapping[key]!r} vs {value!r}")
+    mapping[key] = value
+
+
 def strip_checkpoint_prefix(
     key: str,
     *,
@@ -144,10 +166,19 @@ def add_prefixed_aliases(
     key_map: dict[str, tuple[str, tuple[int, int] | None, bool]],
     base_name: str,
     spec: tuple[str, tuple[int, int] | None, bool],
+    *,
+    collisions: dict[str, list[tuple[str, tuple[int, int] | None, bool]]] | None = None,
 ) -> None:
-    """Register standard prefix aliases into a LoRA key map."""
+    """Register standard prefix aliases into a LoRA key map, optionally recording distinct collisions."""
     for alias in canonical_alias_variants(base_name):
-        key_map.setdefault(alias, spec)
+        if alias in key_map:
+            prev = key_map[alias]
+            if collisions is not None and prev != spec:
+                bucket = collisions.setdefault(alias, [prev])
+                if spec not in bucket:
+                    bucket.append(spec)
+            continue
+        key_map[alias] = spec
 
 
 def resolve_module_path(dm: torch.nn.Module, mod_path: str) -> torch.nn.Module:
@@ -188,45 +219,44 @@ class FamilyKeyRules(ABC):
         return {}
 
 
-class HunyuanFluxKeyRules(FamilyKeyRules):
-    """Canonical module rules matching ComfyUI `HunyuanVideo.process_unet_state_dict` & Flux dual/single blocks."""
+class _DualSingleStreamKeyRules(FamilyKeyRules):
+    """Shared canonical module rules for dual/single-block DiTs (HunyuanVideo & Flux)."""
 
-    family_id = "hunyuan_video_dense"
+    # Ordered (pattern, replacement) tuples with strict dot/string boundaries (ComfyUI supported_models.py:1053-1061)
+    _CANON_SEGMENT_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
+        (re.compile(r"(?:(?<=^)|(?<=\.))txt_in\.t_embedder\.mlp\.0(?=\.|$)"), "txt_in.t_embedder.in_layer"),
+        (re.compile(r"(?:(?<=^)|(?<=\.))txt_in\.t_embedder\.mlp\.2(?=\.|$)"), "txt_in.t_embedder.out_layer"),
+        (re.compile(r"(?:(?<=^)|(?<=\.))txt_in\.c_embedder\.linear_1(?=\.|$)"), "txt_in.c_embedder.in_layer"),
+        (re.compile(r"(?:(?<=^)|(?<=\.))txt_in\.c_embedder\.linear_2(?=\.|$)"), "txt_in.c_embedder.out_layer"),
+        (re.compile(r"(?:(?<=^)|(?<=\.))(img|txt)_mod\.linear(?=\.|$)"), r"\1_mod.lin"),
+        (re.compile(r"(?:(?<=^)|(?<=\.))(img|txt)_attn_qkv(?=\.|$)"), r"\1_attn.qkv"),
+        (re.compile(r"(?:(?<=^)|(?<=\.))(img|txt)_attn_proj(?=\.|$)"), r"\1_attn.proj"),
+        (re.compile(r"(?:(?<=^)|(?<=\.))((?:img_|txt_)?)mlp\.fc1(?=\.|$)"), r"\1mlp.0"),
+        (re.compile(r"(?:(?<=^)|(?<=\.))((?:img_|txt_)?)mlp\.fc2(?=\.|$)"), r"\1mlp.2"),
+        (re.compile(r"(?:(?<=^)|(?<=\.))modulation\.linear(?=\.|$)"), "modulation.lin"),
+        (re.compile(r"(?:(?<=^)|(?<=\.))([a-z0-9_]+_in)\.mlp\.0(?=\.|$)"), r"\1.in_layer"),
+        (re.compile(r"(?:(?<=^)|(?<=\.))([a-z0-9_]+_in)\.mlp\.2(?=\.|$)"), r"\1.out_layer"),
+    )
 
-    # Ordered tuples of (upstream_fragment, comfy_canonical_fragment) matching ComfyUI supported_models.py:1053-1061
-    _MODULE_FRAGMENT_RULES: tuple[tuple[str, str], ...] = (
-        ("txt_in.t_embedder.mlp.0", "txt_in.t_embedder.in_layer"),
-        ("txt_in.t_embedder.mlp.2", "txt_in.t_embedder.out_layer"),
-        ("txt_in.c_embedder.linear_1", "txt_in.c_embedder.in_layer"),
-        ("txt_in.c_embedder.linear_2", "txt_in.c_embedder.out_layer"),
-        ("_mod.linear", "_mod.lin"),
-        ("_attn_qkv", "_attn.qkv"),
-        ("_attn_proj", "_attn.proj"),
-        ("mlp.fc1", "mlp.0"),
-        ("mlp.fc2", "mlp.2"),
-        (".modulation.linear", ".modulation.lin"),
-        ("_in.mlp.0", "_in.in_layer"),
-        ("_in.mlp.2", "_in.out_layer"),
+    _UPSTREAM_SEGMENT_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
+        (re.compile(r"(?:(?<=^)|(?<=\.))(img|txt)_mod\.lin(?=\.|$)"), r"\1_mod.linear"),
+        (re.compile(r"(?:(?<=^)|(?<=\.))(img|txt)_attn\.qkv(?=\.|$)"), r"\1_attn_qkv"),
+        (re.compile(r"(?:(?<=^)|(?<=\.))(img|txt)_attn\.proj(?=\.|$)"), r"\1_attn_proj"),
+        (re.compile(r"(?:(?<=^)|(?<=\.))((?:img_|txt_)?)mlp\.0(?=\.|$)"), r"\1mlp.fc1"),
+        (re.compile(r"(?:(?<=^)|(?<=\.))((?:img_|txt_)?)mlp\.2(?=\.|$)"), r"\1mlp.fc2"),
+        (re.compile(r"(?:(?<=^)|(?<=\.))modulation\.lin(?=\.|$)"), "modulation.linear"),
     )
 
     def canonicalize_module(self, mod_name: str) -> str:
         out = str(mod_name)
-        for src_frag, dst_frag in self._MODULE_FRAGMENT_RULES:
-            out = out.replace(src_frag, dst_frag)
+        for pat, repl in self._CANON_SEGMENT_RULES:
+            out = pat.sub(repl, out)
         return out
 
     def upstream_alias(self, canon_mod_name: str) -> str:
         out = str(canon_mod_name)
-        # Apply canonical -> upstream fragments carefully
-        for src_frag, dst_frag in (
-            ("_mod.lin", "_mod.linear"),
-            ("_attn.qkv", "_attn_qkv"),
-            ("_attn.proj", "_attn_proj"),
-            ("mlp.0", "mlp.fc1"),
-            ("mlp.2", "mlp.fc2"),
-            (".modulation.lin", ".modulation.linear"),
-        ):
-            out = out.replace(src_frag, dst_frag)
+        for pat, repl in self._UPSTREAM_SEGMENT_RULES:
+            out = pat.sub(repl, out)
         return out
 
     def build_lora_aliases(
@@ -282,6 +312,22 @@ class HunyuanFluxKeyRules(FamilyKeyRules):
                             (mod_path, (sl_idx * in_f, in_f), False),
                         )
         return key_map
+
+
+class HunyuanVideoKeyRules(_DualSingleStreamKeyRules):
+    """Canonical module rules for HunyuanVideo 13B / 1.5."""
+
+    family_id = "hunyuan_video_dense"
+
+
+class FluxKeyRules(_DualSingleStreamKeyRules):
+    """Canonical module rules for Flux dual/single-block DiTs."""
+
+    family_id = "flux_dense"
+
+
+# Backwards-compatible alias for earlier callers
+HunyuanFluxKeyRules = HunyuanVideoKeyRules
 
 
 class Wan22KeyRules(FamilyKeyRules):
@@ -395,8 +441,9 @@ class MiniMaxH3KeyRules(FamilyKeyRules):
                 else f"token_refiner.refiner_blocks.{idx}"
             )
             if leaf == "attn.qkv_proj":
-                third = int(getattr(mod, "out_features", 0)) // 3
-                if third > 0:
+                out_f = int(getattr(mod, "out_features", 0))
+                if out_f > 0 and out_f % 3 == 0:
+                    third = out_f // 3
                     for sl_idx, qkv_name in enumerate(("to_q", "to_k", "to_v")):
                         add_prefixed_aliases(key_map, f"{short_base}.attn.{qkv_name}", (mod_path, (sl_idx * third, third), False))
             elif leaf == "attn.out_proj":
@@ -409,8 +456,8 @@ class MiniMaxH3KeyRules(FamilyKeyRules):
 
 
 _FAMILY_KEY_RULES: dict[str, FamilyKeyRules] = {
-    "hunyuan_video_dense": HunyuanFluxKeyRules(),
-    "flux_dense": HunyuanFluxKeyRules(),
+    "hunyuan_video_dense": HunyuanVideoKeyRules(),
+    "flux_dense": FluxKeyRules(),
     "wan22_dense": Wan22KeyRules(),
     "ltx2_av_dit": Ltx2KeyRules(),
     "minimax_h3_dense": MiniMaxH3KeyRules(),
@@ -436,6 +483,15 @@ def _infer_linear_dims(mod: torch.nn.Module) -> tuple[int | None, int | None]:
     return None, None
 
 
+@dataclass(frozen=True)
+class MetadataReconciliation:
+    """Reconciliation report comparing declared `_quantization_metadata` layers to loaded module tree."""
+
+    mapped_layers: tuple[str, ...]
+    converted_sidecars: tuple[str, ...]
+    unmapped_layers: tuple[str, ...]
+
+
 @dataclass
 class KeyRemapPlan:
     """Tracks checkpoint/metadata/bypass remappings and validates atomic attachment."""
@@ -450,8 +506,9 @@ class KeyRemapPlan:
 
     def record_observed_map(self, mapping: Mapping[str, str], *, is_diffusers: bool = False) -> None:
         target = self.diffusers_key_map if is_diffusers else self.observed_key_map
+        src_label = "diffusers_key_map" if is_diffusers else "observed_key_map"
         for src, dst in mapping.items():
-            target[str(src)] = str(dst)
+            register_mapping(target, str(src), str(dst), source=src_label, allow_identical=True)
 
     def canonicalize_quant_metadata_layers(
         self,
@@ -488,6 +545,60 @@ class KeyRemapPlan:
         out["layers"] = new_layers
         return out
 
+    def _module_candidates_for_raw(
+        self,
+        raw_mod_name: str,
+        *,
+        rules: FamilyKeyRules | None = None,
+    ) -> list[list[str]]:
+        """Return prioritized candidate tiers: observed, diffusers->observed chained, family rules, raw."""
+        raw_clean = str(raw_mod_name)
+        if self.prefix and raw_clean.startswith(self.prefix):
+            no_pref = raw_clean[len(self.prefix) :]
+        else:
+            no_pref, _ = strip_checkpoint_prefix(raw_clean, allow_transformer_prefix=True)
+
+        tier_observed: list[str] = []
+        tier_diffusers_chained: list[str] = []
+        tier_rules: list[str] = []
+        tier_raw: list[str] = []
+
+        def _append_unique(lst: list[str], val: str) -> None:
+            if val and val not in lst:
+                lst.append(val)
+
+        suffixes = (".weight", ".bias", ".comfy_quant")
+        base_probes = [no_pref]
+        if raw_clean != no_pref:
+            base_probes.append(raw_clean)
+
+        for base_probe in base_probes:
+            for suf in suffixes:
+                probe = f"{base_probe}{suf}"
+                if probe in self.observed_key_map:
+                    mapped = self.observed_key_map[probe]
+                    if mapped.endswith(suf):
+                        _append_unique(tier_observed, mapped[: -len(suf)])
+                if probe in self.diffusers_key_map:
+                    d_mapped = self.diffusers_key_map[probe]
+                    o_chained = self.observed_key_map.get(d_mapped, d_mapped)
+                    for cand_key in (o_chained, d_mapped):
+                        if cand_key.endswith(suf):
+                            _append_unique(tier_diffusers_chained, cand_key[: -len(suf)])
+
+        active_rules = rules if rules is not None else resolve_family_key_rules(self.family_id)
+        if active_rules is not None:
+            for seed in (*tier_observed, *tier_diffusers_chained, no_pref):
+                canon_seed = active_rules.canonicalize_module(seed)
+                if canon_seed != seed:
+                    _append_unique(tier_rules, canon_seed)
+
+        _append_unique(tier_raw, no_pref)
+        if raw_clean != no_pref:
+            _append_unique(tier_raw, raw_clean)
+
+        return [t for t in (tier_observed, tier_diffusers_chained, tier_rules, tier_raw) if t]
+
     def resolve_bypass_target(
         self,
         raw_mod_name: str,
@@ -496,37 +607,24 @@ class KeyRemapPlan:
         rules: FamilyKeyRules | None = None,
     ) -> tuple[str, torch.nn.Module] | None:
         """Resolve an extracted `.lora_A/.lora_B` module name to `(canonical_path, target_module)`."""
-        candidates: list[str] = []
-        raw_clean = str(raw_mod_name)
-        no_pref, _ = strip_checkpoint_prefix(raw_clean, allow_transformer_prefix=True)
-        candidates.append(no_pref)
-
-        # 1. Check diffusers remap then process_unet_state_dict observed remap for `.weight`
-        for suffix in (".weight", ".bias"):
-            probe = f"{no_pref}{suffix}"
-            if probe in self.diffusers_key_map:
-                mapped = self.diffusers_key_map[probe]
-                if mapped.endswith(suffix):
-                    candidates.append(mapped[: -len(suffix)])
-            if probe in self.observed_key_map:
-                mapped = self.observed_key_map[probe]
-                if mapped.endswith(suffix):
-                    candidates.append(mapped[: -len(suffix)])
-
-        # 2. Check FamilyKeyRules canonicalization
-        active_rules = rules if rules is not None else resolve_family_key_rules(self.family_id)
-        if active_rules is not None:
-            for cand in list(candidates):
-                canon_cand = active_rules.canonicalize_module(cand)
-                if canon_cand not in candidates:
-                    candidates.append(canon_cand)
-
-        for cand in candidates:
-            try:
-                mod = resolve_module_path(dm, cand)
-                return cand, mod
-            except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+        tiers = self._module_candidates_for_raw(raw_mod_name, rules=rules)
+        for tier in tiers:
+            hits: list[tuple[str, torch.nn.Module]] = []
+            for cand in tier:
+                try:
+                    mod = resolve_module_path(dm, cand)
+                    hits.append((cand, mod))
+                except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+                    continue
+            if not hits:
                 continue
+            unique_mod_ids = {id(m) for _, m in hits}
+            if len(unique_mod_ids) > 1:
+                cands_desc = [c for c, _ in hits]
+                raise KeyConflictError(
+                    f"Ambiguous SVDQuant bypass target for {raw_mod_name!r}: candidates {cands_desc!r} resolve to distinct modules"
+                )
+            return hits[0]
         return None
 
     def resolve_and_validate_bypasses(
@@ -548,6 +646,7 @@ class KeyRemapPlan:
 
         resolved: dict[str, tuple[str, torch.nn.Module, dict[str, torch.Tensor]]] = {}
         target_sources: dict[str, str] = {}
+        target_mod_ids: dict[int, str] = {}
 
         for raw_mod, pair in lora_pairs.items():
             raw_s = str(raw_mod)
@@ -559,15 +658,25 @@ class KeyRemapPlan:
             if not (torch.is_tensor(t_a) and torch.is_tensor(t_b) and t_a.ndim == 2 and t_b.ndim == 2):
                 issues.append(f"Invalid SVDQuant tensor rank/ndim for {raw_s!r}")
                 continue
+            if not (t_a.is_floating_point() and t_b.is_floating_point()):
+                issues.append(
+                    f"Non-floating SVDQuant tensor dtype for {raw_s!r}: A={t_a.dtype}, B={t_b.dtype}"
+                )
+                continue
             rank_a = int(t_a.shape[0])
             rank_b = int(t_b.shape[1])
-            if rank_a <= 0 or rank_a != rank_b:
+            if rank_a <= 0 or rank_a != rank_b or int(t_a.shape[1]) <= 0 or int(t_b.shape[0]) <= 0:
                 issues.append(
-                    f"Mismatched SVDQuant rank for {raw_s!r}: A={tuple(t_a.shape)}, B={tuple(t_b.shape)}"
+                    f"Mismatched or empty SVDQuant shape for {raw_s!r}: A={tuple(t_a.shape)}, B={tuple(t_b.shape)}"
                 )
                 continue
 
-            found = self.resolve_bypass_target(raw_s, dm=dm, rules=rules)
+            try:
+                found = self.resolve_bypass_target(raw_s, dm=dm, rules=rules)
+            except KeyConflictError as exc:
+                issues.append(str(exc))
+                continue
+
             if found is None:
                 active_rules = rules if rules is not None else resolve_family_key_rules(self.family_id)
                 canon_hint = active_rules.canonicalize_module(raw_s) if active_rules is not None else raw_s
@@ -584,14 +693,25 @@ class KeyRemapPlan:
                     f"Conflicting SVDQuant bypass sources {prev_raw!r} and {raw_s!r} -> {canon_path!r}"
                 )
                 continue
+            prev_id_raw = target_mod_ids.get(id(target_mod))
+            if prev_id_raw is not None and prev_id_raw != raw_s:
+                issues.append(
+                    f"Conflicting SVDQuant bypass sources {prev_id_raw!r} and {raw_s!r} share target module {canon_path!r}"
+                )
+                continue
 
             in_f, out_f = _infer_linear_dims(target_mod)
-            if in_f is not None and int(t_a.shape[1]) != in_f:
+            if in_f is None or out_f is None:
+                issues.append(
+                    f"SVDQuant target module {canon_path!r} ({type(target_mod).__name__}) lacks provable 2D linear dimensions"
+                )
+                continue
+            if int(t_a.shape[1]) != in_f:
                 issues.append(
                     f"SVDQuant A shape mismatch on {canon_path!r}: A={tuple(t_a.shape)}, expected in_features={in_f}"
                 )
                 continue
-            if out_f is not None and int(t_b.shape[0]) != out_f:
+            if int(t_b.shape[0]) != out_f:
                 issues.append(
                     f"SVDQuant B shape mismatch on {canon_path!r}: B={tuple(t_b.shape)}, expected out_features={out_f}"
                 )
@@ -602,7 +722,62 @@ class KeyRemapPlan:
                 continue
 
             target_sources[canon_path] = raw_s
+            target_mod_ids[id(target_mod)] = raw_s
             self.bypass_map[raw_s] = canon_path
             resolved[canon_path] = (canon_path, target_mod, {"A": t_a, "B": t_b})
 
         return resolved, issues
+
+    def reconcile_quant_metadata(
+        self,
+        *,
+        dm: torch.nn.Module | None,
+        raw_quant_metadata: Mapping[str, Any] | None,
+        converted_sidecar_layers: Iterable[str] = (),
+        unexpected_keys: Iterable[str] = (),
+        rules: FamilyKeyRules | None = None,
+    ) -> MetadataReconciliation:
+        """Verify declared `_quantization_metadata['layers']` mapped onto the instantiated module tree."""
+        conv_tuple = tuple(sorted({str(x) for x in converted_sidecar_layers if str(x)}))
+        conv_set = set(conv_tuple)
+        unexp_set = {str(x) for x in unexpected_keys}
+        if not isinstance(raw_quant_metadata, Mapping):
+            self.unmapped_metadata_layers = []
+            return MetadataReconciliation(mapped_layers=(), converted_sidecars=conv_tuple, unmapped_layers=())
+
+        layers = raw_quant_metadata.get("layers")
+        if not isinstance(layers, Mapping):
+            self.unmapped_metadata_layers = []
+            return MetadataReconciliation(mapped_layers=(), converted_sidecars=conv_tuple, unmapped_layers=())
+
+        mapped: list[str] = []
+        unmapped: list[str] = []
+        for raw_layer in layers.keys():
+            raw_s = str(raw_layer)
+            tiers = self._module_candidates_for_raw(raw_s, rules=rules)
+            flat_cands = [cand for tier in tiers for cand in tier]
+            is_mapped = False
+            for cand in flat_cands:
+                if f"{cand}.comfy_quant" in unexp_set:
+                    continue
+                if dm is not None:
+                    try:
+                        resolve_module_path(dm, cand)
+                        is_mapped = True
+                        break
+                    except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+                        continue
+                elif cand in conv_set:
+                    is_mapped = True
+                    break
+            if is_mapped:
+                mapped.append(raw_s)
+            else:
+                unmapped.append(raw_s)
+
+        self.unmapped_metadata_layers = list(unmapped)
+        return MetadataReconciliation(
+            mapped_layers=tuple(mapped),
+            converted_sidecars=conv_tuple,
+            unmapped_layers=tuple(unmapped),
+        )

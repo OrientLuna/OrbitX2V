@@ -13,11 +13,13 @@ from typing import Any, Literal
 import torch
 
 from ..dense.canonical_keys import (
-    HunyuanFluxKeyRules,
+    FluxKeyRules,
+    HunyuanVideoKeyRules,
     Ltx2KeyRules,
     MiniMaxH3KeyRules,
     Wan22KeyRules,
     add_prefixed_aliases,
+    detect_outer_transformer_prefix,
     strip_checkpoint_prefix,
 )
 from ..dense.checkpoint_inspection import (
@@ -31,15 +33,26 @@ _FC1_KEY_RE = re.compile(r"^blocks\.(\d+)\.mlp\.fc1\.weight$")
 _QKV_KEY_RE = re.compile(r"^blocks\.(\d+)\.attn\.qkv_proj\.weight$")
 
 
-def _strip_common_prefix(key: str, *, all_keys: Any = None) -> str:
-    stripped, _ = strip_checkpoint_prefix(key, all_keys=all_keys)
+def _strip_common_prefix(
+    key: str,
+    *,
+    all_keys: Any = None,
+    allow_transformer_prefix: bool | None = None,
+) -> str:
+    stripped, _ = strip_checkpoint_prefix(
+        key,
+        allow_transformer_prefix=allow_transformer_prefix,
+        all_keys=all_keys,
+    )
     return stripped
 
 
 def _dtype_to_token(dt: torch.dtype) -> str:
-    if dt == torch.float8_e4m3fn:
+    f8_e4m3 = getattr(torch, "float8_e4m3fn", None)
+    f8_e5m2 = getattr(torch, "float8_e5m2", None)
+    if f8_e4m3 is not None and dt == f8_e4m3:
         return "F8_E4M3"
-    if dt == torch.float8_e5m2:
+    if f8_e5m2 is not None and dt == f8_e5m2:
         return "F8_E5M2"
     if dt == torch.bfloat16:
         return "BF16"
@@ -256,6 +269,7 @@ def inspect_safetensors_signature(path: str | Path) -> CheckpointSignature:
         raw_headers.append(header)
 
     raw_keys_all = [str(raw_k) for hdr in raw_headers for raw_k in hdr.keys()]
+    allow_tr = detect_outer_transformer_prefix(raw_keys_all)
     norm_keys: set[str] = set()
     shapes: dict[str, tuple[int, ...]] = {}
     dtypes: dict[str, str] = {}
@@ -264,7 +278,7 @@ def inspect_safetensors_signature(path: str | Path) -> CheckpointSignature:
         for raw_k, info in header.items():
             if not isinstance(info, dict):
                 continue
-            nk = _strip_common_prefix(str(raw_k), all_keys=raw_keys_all)
+            nk = _strip_common_prefix(str(raw_k), allow_transformer_prefix=allow_tr)
             norm_keys.add(nk)
             shapes[nk] = tuple(int(x) for x in info.get("shape", ()))
             dtypes[nk] = str(info.get("dtype", ""))
@@ -272,7 +286,7 @@ def inspect_safetensors_signature(path: str | Path) -> CheckpointSignature:
             if len(offs) == 2:
                 total_bytes += max(0, int(offs[1]) - int(offs[0]))
 
-    block_layout = extract_block_layout(norm_keys)
+    block_layout = extract_block_layout(norm_keys, normalized=True)
     qsummary = extract_quantization_summary(norm_keys, dtypes, metadata, shapes=shapes)
     has_svdq, has_het = _detect_heterogeneity_and_svdquant(norm_keys, shapes)
     return CheckpointSignature(
@@ -300,6 +314,7 @@ def inspect_state_dict_signature(
         for k, v in (metadata or {}).items()
     }
     raw_keys_all = [str(k) for k in sd.keys()]
+    allow_tr = detect_outer_transformer_prefix(raw_keys_all)
     norm_keys: set[str] = set()
     shapes: dict[str, tuple[int, ...]] = {}
     dtypes: dict[str, str] = {}
@@ -308,13 +323,13 @@ def inspect_state_dict_signature(
     for raw_k, ten in sd.items():
         if not isinstance(ten, torch.Tensor):
             continue
-        nk = _strip_common_prefix(str(raw_k), all_keys=raw_keys_all)
+        nk = _strip_common_prefix(str(raw_k), allow_transformer_prefix=allow_tr)
         norm_keys.add(nk)
         shapes[nk] = tuple(int(s) for s in ten.shape)
         dtypes[nk] = _dtype_to_token(ten.dtype)
         total_bytes += int(ten.numel()) * int(ten.element_size())
 
-    block_layout = extract_block_layout(norm_keys)
+    block_layout = extract_block_layout(norm_keys, normalized=True)
     qsummary = extract_quantization_summary(norm_keys, dtypes, meta, shapes=shapes)
     has_svdq, has_het = _detect_heterogeneity_and_svdquant(norm_keys, shapes)
     return CheckpointSignature(
@@ -917,6 +932,14 @@ class FluxFamilyPlugin(ModelFamilyPlugin):
         )
         if has_double and has_flux_markers:
             return 0.93
+        # Diffusers Flux layout (`transformer_blocks.` + `single_transformer_blocks.` + `x_embedder.` / `context_embedder.`)
+        has_diff_flux = (
+            any(k.startswith("transformer_blocks.") for k in sig.keys)
+            and any(k.startswith("single_transformer_blocks.") for k in sig.keys)
+            and any(k.startswith(("x_embedder.", "context_embedder.")) for k in sig.keys)
+        )
+        if has_diff_flux:
+            return 0.91
         return 0.0
 
     def detect_subvariant(self, sig: CheckpointSignature) -> str:
@@ -1398,18 +1421,33 @@ class GenericNativeLoRAMapper(LoRAMapperPlugin):
     name = "generic_native"
     priority = 100
 
+    def build_key_map_with_conflicts(
+        self,
+        dm: torch.nn.Module,
+        targets: dict[str, torch.nn.Module],
+    ) -> tuple[dict[str, tuple[str, tuple[int, int] | None, bool]], dict[str, list[tuple[str, tuple[int, int] | None, bool]]]]:
+        key_map: dict[str, tuple[str, tuple[int, int] | None, bool]] = {}
+        collisions: dict[str, list[tuple[str, tuple[int, int] | None, bool]]] = {}
+        for mod_path in targets:
+            clean_path = mod_path[:-5] if mod_path.endswith(".base") else mod_path
+            flat = clean_path.replace(".", "_")
+            spec = (mod_path, None, False)
+            add_prefixed_aliases(key_map, clean_path, spec, collisions=collisions)
+            base_alias = f"lora_unet_{flat}_base"
+            if base_alias in key_map and key_map[base_alias] != spec:
+                bucket = collisions.setdefault(base_alias, [key_map[base_alias]])
+                if spec not in bucket:
+                    bucket.append(spec)
+            else:
+                key_map[base_alias] = spec
+        return key_map, collisions
+
     def build_key_map(
         self,
         dm: torch.nn.Module,
         targets: dict[str, torch.nn.Module],
     ) -> dict[str, tuple[str, tuple[int, int] | None, bool]]:
-        key_map: dict[str, tuple[str, tuple[int, int] | None, bool]] = {}
-        for mod_path in targets:
-            clean_path = mod_path[:-5] if mod_path.endswith(".base") else mod_path
-            flat = clean_path.replace(".", "_")
-            spec = (mod_path, None, False)
-            add_prefixed_aliases(key_map, clean_path, spec)
-            key_map[f"lora_unet_{flat}_base"] = spec
+        key_map, _ = self.build_key_map_with_conflicts(dm, targets)
         return key_map
 
 
@@ -1438,7 +1476,9 @@ class HunyuanVideoLoRAMapper(LoRAMapperPlugin):
         dm: torch.nn.Module,
         targets: dict[str, torch.nn.Module],
     ) -> dict[str, tuple[str, tuple[int, int] | None, bool]]:
-        return HunyuanFluxKeyRules().build_lora_aliases(dm, targets)
+        is_flux = any(k.startswith(("vector_in.", "guidance_in.", "single_transformer_blocks.")) for k in targets)
+        rules = FluxKeyRules() if is_flux else HunyuanVideoKeyRules()
+        return rules.build_lora_aliases(dm, targets)
 
 
 class Ltx2LoRAMapper(LoRAMapperPlugin):
@@ -1542,9 +1582,18 @@ def build_lora_key_map_from_plugins(
 
     targets = _iter_linear_targets(dm)
     candidates: dict[str, list[tuple[int, str, tuple[str, tuple[int, int] | None, bool]]]] = {}
+    intra_collisions: dict[str, list[tuple[str, tuple[str, tuple[int, int] | None, bool]]]] = {}
     ordered = sorted(_LORA_MAPPERS.values(), key=lambda p: (-int(p.priority), p.name))
     for mapper in ordered:
-        for alias, spec in mapper.build_key_map(dm, targets).items():
+        conflict_fn = getattr(mapper, "build_key_map_with_conflicts", None)
+        if callable(conflict_fn):
+            m_map, m_cols = conflict_fn(dm, targets)
+            for alias, specs in m_cols.items():
+                for sp in specs:
+                    intra_collisions.setdefault(alias, []).append((mapper.name, sp))
+        else:
+            m_map = mapper.build_key_map(dm, targets)
+        for alias, spec in m_map.items():
             candidates.setdefault(alias, []).append((int(mapper.priority), mapper.name, spec))
 
     # Disambiguate when multiple mappers propose distinct targets for an alias
@@ -1583,6 +1632,12 @@ def build_lora_key_map_from_plugins(
         best = max(cands, key=_score)
         merged[alias] = best[2]
         ambiguities[alias] = [(mname, spec) for _, mname, spec in cands]
+
+    for alias, cols in intra_collisions.items():
+        bucket = ambiguities.setdefault(alias, [])
+        for entry in cols:
+            if entry not in bucket:
+                bucket.append(entry)
 
     if dm is not None:
         try:

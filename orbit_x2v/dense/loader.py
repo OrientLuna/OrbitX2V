@@ -303,7 +303,14 @@ def validate_h3_checkpoint_runtime(
                 pass
 
 
-from .canonical_keys import KeyRemapPlan, resolve_family_key_rules, resolve_module_path, strip_checkpoint_prefix
+from .canonical_keys import (
+    KeyConflictError,
+    KeyRemapPlan,
+    detect_outer_transformer_prefix,
+    resolve_family_key_rules,
+    resolve_module_path,
+    strip_checkpoint_prefix,
+)
 from .checkpoint_audit import (
     LoadConsumptionAudit,
     StrictLoadAudit,
@@ -1326,10 +1333,11 @@ def load_pruned_diffusion_model(
     else:
         # Also normalize clean outer `diffusion_model.` / `model.diffusion_model.` / `transformer.` prefixes if Comfy missed
         raw_keys_snapshot = list(sd.keys())
+        allow_outer_tr = detect_outer_transformer_prefix(raw_keys_snapshot)
         stripped_sd: dict[str, Any] = {}
         detected_pref = ""
         for rk, rv in sd.items():
-            sk, rem = strip_checkpoint_prefix(str(rk), all_keys=raw_keys_snapshot)
+            sk, rem = strip_checkpoint_prefix(str(rk), allow_transformer_prefix=allow_outer_tr)
             if rem and not detected_pref:
                 detected_pref = rem
             stripped_sd[sk] = rv
@@ -1343,22 +1351,56 @@ def load_pruned_diffusion_model(
     remap_plan = KeyRemapPlan(family_id=pre_fam_id, prefix=str(diffusion_model_prefix or ""))
     pre_rules = resolve_family_key_rules(pre_fam_id)
 
+    raw_quant_metadata_for_audit: dict[str, Any] | None = None
     if metadata and "_quantization_metadata" in metadata:
+        raw_qm = metadata["_quantization_metadata"]
         try:
-            raw_qm = metadata["_quantization_metadata"]
             qm_obj = json.loads(raw_qm) if isinstance(raw_qm, str) else raw_qm
-            if isinstance(qm_obj, Mapping):
-                canon_qm = remap_plan.canonicalize_quant_metadata_layers(qm_obj, rules=pre_rules)
-                if canon_qm is not None:
-                    metadata = {
-                        **metadata,
-                        "_quantization_metadata": json.dumps(canon_qm) if isinstance(raw_qm, str) else canon_qm,
-                    }
-        except Exception:
-            pass
+        except (TypeError, ValueError) as exc:
+            logging.warning("Ignoring malformed _quantization_metadata JSON before load: %s", exc)
+            qm_obj = None
+        if isinstance(qm_obj, Mapping):
+            raw_quant_metadata_for_audit = {
+                **dict(qm_obj),
+                "layers": dict(qm_obj["layers"]) if isinstance(qm_obj.get("layers"), Mapping) else qm_obj.get("layers"),
+            }
+            if isinstance(qm_obj.get("layers"), Mapping):
+                aligned_layers: dict[str, Any] = {}
+                seen_aligned: dict[str, str] = {}
+                allow_qm_tr = detect_outer_transformer_prefix(qm_obj["layers"].keys())
+                for raw_layer, spec in qm_obj["layers"].items():
+                    raw_s = str(raw_layer)
+                    if remap_plan.prefix and raw_s.startswith(remap_plan.prefix):
+                        no_pref = raw_s[len(remap_plan.prefix) :]
+                    else:
+                        no_pref, _ = strip_checkpoint_prefix(raw_s, allow_transformer_prefix=allow_qm_tr)
+                    canon = pre_rules.canonicalize_module(no_pref) if pre_rules is not None else no_pref
+                    if f"{no_pref}.weight" in sd or f"{no_pref}.scale_weight" in sd:
+                        aligned_k = no_pref
+                    elif f"{canon}.weight" in sd or f"{canon}.scale_weight" in sd:
+                        aligned_k = canon
+                    else:
+                        aligned_k = no_pref
+                    prev_s = seen_aligned.get(aligned_k)
+                    if prev_s is not None and prev_s != raw_s:
+                        raise KeyConflictError(
+                            f"Quantization metadata layer collision: {prev_s!r} and {raw_s!r} both map to {aligned_k!r}"
+                        )
+                    seen_aligned[aligned_k] = raw_s
+                    remap_plan.quant_layer_map[raw_s] = aligned_k
+                    aligned_layers[aligned_k] = spec
+                aligned_qm = {**dict(qm_obj), "layers": aligned_layers}
+            else:
+                aligned_qm = remap_plan.canonicalize_quant_metadata_layers(qm_obj, rules=pre_rules)
+            if aligned_qm is not None:
+                metadata = {
+                    **metadata,
+                    "_quantization_metadata": json.dumps(aligned_qm) if isinstance(raw_qm, str) else aligned_qm,
+                }
 
     if custom_operations is None:
         sd, metadata = comfy.utils.convert_old_quants(sd, "", metadata=metadata)
+    converted_sidecar_layers = tuple(str(k)[: -len(".comfy_quant")] for k in sd if str(k).endswith(".comfy_quant"))
 
     # Extract optional SVDQuant low-rank bypass weights (.lora_A / .lora_B or .lora_A.weight / .lora_B.weight)
     # preserving raw identity until after ComfyUI's convert_diffusers_mmdit / process_unet_state_dict run.
@@ -1500,10 +1542,6 @@ def load_pruned_diffusion_model(
     # Single-pass weight load with instance-scoped observation of process_unet_state_dict & load_state_dict
     observed_load_res: dict[str, Any] = {"verified": False, "missing": (), "unexpected": ()}
     obs_cfg = getattr(model, "model_config", None)
-    has_cfg_process = (
-        obs_cfg is not None
-        and "process_unet_state_dict" in getattr(obs_cfg, "__dict__", {}) or hasattr(obs_cfg, "process_unet_state_dict")
-    )
     orig_process_fn = getattr(obs_cfg, "process_unet_state_dict", None) if obs_cfg is not None else None
     had_own_process = obs_cfg is not None and "process_unet_state_dict" in getattr(obs_cfg, "__dict__", {})
     orig_load_sd_fn = getattr(dm, "load_state_dict", None) if dm is not None else None
@@ -1587,6 +1625,13 @@ def load_pruned_diffusion_model(
         model_patcher.size = comfy.model_management.module_size(model)
         logging.info(f"OrbitX2VLoadH3UNET attached {wrapped_n} SVDQuant bypasses (scale={svd_scale}) for {unet_path}")
 
+    remap_plan.reconcile_quant_metadata(
+        dm=dm,
+        raw_quant_metadata=raw_quant_metadata_for_audit,
+        converted_sidecar_layers=converted_sidecar_layers,
+        unexpected_keys=observed_load_res["unexpected"],
+        rules=active_rules,
+    )
     full_audit = finalize_load_audit(
         header_audit,
         consumption=LoadConsumptionAudit(

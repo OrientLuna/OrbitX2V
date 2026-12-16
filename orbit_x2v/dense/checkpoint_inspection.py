@@ -9,16 +9,18 @@ from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass
 from typing import Any
 
-from .canonical_keys import strip_checkpoint_prefix
+from .canonical_keys import detect_outer_transformer_prefix, strip_checkpoint_prefix
 
-_TRUNK_BLOCK_RE = re.compile(r"^(blocks|transformer_blocks|layers|double_blocks|single_blocks)\.(\d+)\.")
+_TRUNK_BLOCK_RE = re.compile(
+    r"^(blocks|transformer_blocks|single_transformer_blocks|layers|double_blocks|single_blocks)\.(\d+)\."
+)
 _AUX_GROUP_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("token_refiner.blocks", re.compile(r"(?:^|\.)token_refiner\.(?:refiner_)?blocks\.(\d+)\.")),
     ("vace_blocks", re.compile(r"^(?:.+\.)?(vace_blocks)\.(\d+)\.")),
     ("control_blocks", re.compile(r"^(?:.+\.)?(control_blocks)\.(\d+)\.")),
-    ("single_transformer_blocks", re.compile(r"^(single_transformer_blocks)\.(\d+)\.")),
     ("audio_blocks", re.compile(r"^(audio_blocks)\.(\d+)\.")),
 )
+MAX_GAP_SPAN = 4096
 
 
 @dataclass(frozen=True)
@@ -156,29 +158,42 @@ def _make_block_group(name: str, idx_set: set[int]) -> BlockGroup:
     if not indices:
         return BlockGroup(name=name, indices=(), missing_indices=(), observed_count=0, expected_count=0)
     expected_n = indices[-1] + 1
-    missing = tuple(i for i in range(expected_n) if i not in idx_set)
+    missing_list: list[int] = []
+    if len(indices) < expected_n:
+        scan_limit = min(expected_n, MAX_GAP_SPAN * 4)
+        for i in range(scan_limit):
+            if i not in idx_set:
+                missing_list.append(i)
+                if len(missing_list) >= MAX_GAP_SPAN:
+                    break
+        if not missing_list:
+            for pos, idx_val in enumerate(indices):
+                if idx_val != pos:
+                    missing_list.append(pos)
+                    break
     return BlockGroup(
         name=name,
         indices=indices,
-        missing_indices=missing,
+        missing_indices=tuple(missing_list),
         observed_count=len(indices),
         expected_count=expected_n,
     )
 
 
-def extract_block_layout(keys: Iterable[str]) -> BlockLayout:
+def extract_block_layout(keys: Iterable[str], *, normalized: bool = False) -> BlockLayout:
     """Extract trunk and auxiliary block topology using strict prefix & top-level boundaries."""
     raw_list = [str(k) for k in keys if str(k) != "__metadata__"]
+    allow_tr = False if normalized else detect_outer_transformer_prefix(raw_list)
     trunk_sets: dict[str, set[int]] = {}
     aux_sets: dict[str, set[int]] = {}
 
     for raw_k in raw_list:
-        nk, _ = strip_checkpoint_prefix(raw_k, all_keys=raw_list)
+        nk = raw_k if normalized else strip_checkpoint_prefix(raw_k, allow_transformer_prefix=allow_tr)[0]
         matched_aux = False
         for aux_name, aux_pat in _AUX_GROUP_PATTERNS:
             ma = aux_pat.search(nk)
             if ma:
-                # group 1 is index for token_refiner/single_transformer_blocks/audio_blocks, group 2 for named pairs
+                # group 1 is index for token_refiner/audio_blocks, group 2 for named pairs
                 idx_str = ma.group(2) if aux_pat.groups >= 2 else ma.group(1)
                 aux_sets.setdefault(aux_name, set()).add(int(idx_str))
                 matched_aux = True
@@ -309,24 +324,33 @@ def extract_quantization_summary(
                 if isinstance(spec, Mapping) and spec.get("format"):
                     _record_raw_format(str(spec["format"]), layer_name=str(lname))
 
-    # 2. Inspect top-level quantization & h3_quantization strings
+    # 2. Inspect top-level quantization & h3_quantization strings using non-overlapping longest tokens
     quant_raw = meta.get("quantization")
     if isinstance(quant_raw, str) and quant_raw.strip():
-        for known in (
-            "w3a8_int8",
-            "asym_w4a8_int8",
-            "w6a8_int8",
-            "nvfp4",
-            "mxfp4",
-            "w4a8",
-            "fp8_e4m3fn",
-            "fp8_e5m2",
-            "int8_convrot",
-            "int8_tensorwise",
-            "int8",
-        ):
-            if known in quant_raw.lower():
+        rem_q = quant_raw.lower()
+        known_tokens = sorted(
+            (
+                "asym_w4a8_int8",
+                "int8_tensorwise",
+                "convrot-int8",
+                "int8_convrot",
+                "fp8_e4m3fn",
+                "fp8_e5m2",
+                "w3a8_int8",
+                "w6a8_int8",
+                "nvfp4",
+                "mxfp4",
+                "w4a8",
+                "int8",
+            ),
+            key=len,
+            reverse=True,
+        )
+        for known in known_tokens:
+            tok_pat = re.compile(rf"(?<![a-z0-9]){re.escape(known)}(?![a-z0-9])")
+            if tok_pat.search(rem_q):
                 _record_raw_format(known)
+                rem_q = tok_pat.sub(" ", rem_q)
 
     h3_q = str(meta.get("h3_quantization", "")).lower()
     if "convrot-int8" in h3_q or "int8_convrot" in h3_q or "convrot" in h3_q:
@@ -344,22 +368,24 @@ def extract_quantization_summary(
         _add_canon("fp8_e5m2")
         _add_legacy("fp8")
 
-    # Codebook / s_rel inference: distinguish W3 (shape[-1]==8) vs W4 (shape[-1]==16),
-    # and NEVER inject w4a8 when w3a8_int8/w6a8_int8 is already explicitly known!
+    # Codebook / s_rel inference: handle pure W3 ({8}), pure W4 ({16}), and mixed {8, 16} codebooks cleanly,
+    # and never fabricate w4a8 solely from `.weight_s_rel` when no codebook is present.
     codebook_keys = [k for k in norm_keys if k.endswith(".weight_codebook")]
-    if codebook_keys or any(k.endswith(".weight_s_rel") for k in norm_keys):
+    has_s_rel = any(k.endswith(".weight_s_rel") for k in norm_keys)
+    cb_dims = {int(shapes[k][-1]) for k in codebook_keys if k in shapes and len(shapes[k]) >= 1}
+    if 8 in cb_dims:
+        _add_canon("w3a8_int8")
+        _add_legacy("w3a8_int8")
+    if 16 in cb_dims and "asym_w4a8_int8" not in seen_canon:
+        _add_canon("w4a8")
+        _add_legacy("w4a8")
+    if codebook_keys and not cb_dims:
         explicit_bit_known = any(f in seen_canon for f in ("w3a8_int8", "asym_w4a8_int8", "w6a8_int8", "w4a8"))
         if not explicit_bit_known:
-            cb_dims = {int(shapes[k][-1]) for k in codebook_keys if k in shapes and len(shapes[k]) >= 1}
-            if cb_dims == {8}:
-                _add_canon("w3a8_int8")
-                _add_legacy("w3a8_int8")
-            elif 16 in cb_dims:
-                _add_canon("w4a8")
-                _add_legacy("w4a8")
-            else:
-                _add_canon("w4a8")
-                _add_legacy("w4a8")
+            _add_canon("w4a8")
+            _add_legacy("w4a8")
+    elif has_s_rel and not codebook_keys:
+        _add_feat("s_rel_quant")
 
     has_comfy_quant = any(k.endswith(".comfy_quant") for k in norm_keys)
     has_i8_scaled = "I8" in dtype_vals and any(k.endswith((".scale_weight", ".weight_scale")) for k in norm_keys)

@@ -3,21 +3,61 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path
 from typing import Any
 
 import torch
 
-from .canonical_keys import strip_checkpoint_prefix
+from .canonical_keys import detect_outer_transformer_prefix, strip_checkpoint_prefix
 from .checkpoint_inspection import BlockLayout, QuantizationSummary, extract_block_layout, extract_quantization_summary
 
 
+class AuditStatus(str, Enum):
+    """Lifecycle status of two-stage strict checkpoint audit."""
+
+    HEADER_ONLY = "header_only"
+    VERIFIED = "verified"
+    UNVERIFIED = "unverified"
+    FAILED = "failed"
+
+
+_HARMLESS_UNEXPECTED_SUFFIXES: tuple[str, ...] = (
+    ".scaled_fp8",
+    ".comfy_quant",
+    ".weight_scale",
+    ".input_scale",
+    ".scale_weight",
+    ".scale_input",
+    ".weight_scale_2",
+)
+_HARMLESS_MISSING_SUFFIXES: tuple[str, ...] = (
+    ".comfy_quant",
+    ".weight_scale",
+    ".input_scale",
+)
+
+
+def _is_allowlisted_unexpected_key(key: str, family_id: str) -> bool:
+    del family_id
+    ks = str(key)
+    return ks == "scaled_fp8" or ks.endswith(_HARMLESS_UNEXPECTED_SUFFIXES)
+
+
+def _is_allowlisted_missing_key(key: str, family_id: str) -> bool:
+    del family_id
+    return str(key).endswith(_HARMLESS_MISSING_SUFFIXES)
+
+
 def _torch_dtype_to_token(dt: torch.dtype) -> str:
-    if dt == torch.float8_e4m3fn:
+    f8_e4m3 = getattr(torch, "float8_e4m3fn", None)
+    f8_e5m2 = getattr(torch, "float8_e5m2", None)
+    if f8_e4m3 is not None and dt == f8_e4m3:
         return "F8_E4M3"
-    if dt == torch.float8_e5m2:
+    if f8_e5m2 is not None and dt == f8_e5m2:
         return "F8_E5M2"
     if dt == torch.bfloat16:
         return "BF16"
@@ -89,6 +129,7 @@ class StrictLoadAudit:
     unresolved_bypasses: tuple[str, ...] = ()
     errors: tuple[str, ...] = ()
     family_features: dict[str, Any] = field(default_factory=dict)
+    audit_status: str = AuditStatus.HEADER_ONLY.value
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -103,6 +144,7 @@ class StrictLoadAudit:
             "quant_formats": list(self.quant_formats),
             "unrecognized_quant_keys": list(self.unrecognized_quant_keys),
             "strict_ok": self.strict_ok,
+            "audit_status": self.audit_status,
             "warnings": list(self.warnings),
             "family_id": self.family_id,
             "block_layout": self.block_layout.to_dict() if self.block_layout is not None else None,
@@ -131,12 +173,13 @@ def audit_checkpoint_header(
     meta_str = {str(k): (v if isinstance(v, str) else json.dumps(v)) for k, v in meta_raw.items()}
 
     raw_tensor_keys = [str(k) for k in raw_map if str(k) != "__metadata__"]
+    allow_tr = detect_outer_transformer_prefix(raw_tensor_keys)
     norm_entries: dict[str, Any] = {}
     dtypes: dict[str, str] = {}
     shapes: dict[str, tuple[int, ...]] = {}
     for ks in raw_tensor_keys:
         v = raw_map[ks]
-        nk, _ = strip_checkpoint_prefix(ks, all_keys=raw_tensor_keys)
+        nk, _ = strip_checkpoint_prefix(ks, allow_transformer_prefix=allow_tr)
         norm_entries[nk] = v
         if torch.is_tensor(v):
             dtypes[nk] = _torch_dtype_to_token(v.dtype)
@@ -148,8 +191,11 @@ def audit_checkpoint_header(
                 shapes[nk] = tuple(int(x) for x in v.get("shape", ()))
 
     norm_key_set = set(norm_entries.keys())
-    block_layout = extract_block_layout(norm_key_set)
+    block_layout = extract_block_layout(norm_key_set, normalized=True)
     quant_summary = extract_quantization_summary(norm_key_set, dtypes, meta_raw, shapes=shapes)
+
+    warnings: list[str] = []
+    errors: list[str] = []
 
     if family_id is None:
         try:
@@ -170,13 +216,12 @@ def audit_checkpoint_header(
             )
             fam_plugin, _ = detect_model_family(sig)
             resolved_family = fam_plugin.family_id
-        except Exception:
+        except Exception as exc:
             resolved_family = "unknown"
+            logging.warning("Family detection failed during header audit: %s: %s", type(exc).__name__, exc)
+            warnings.append(f"Family detection fallback during header audit ({type(exc).__name__}: {exc})")
     else:
         resolved_family = str(family_id)
-
-    warnings: list[str] = []
-    errors: list[str] = []
 
     if block_layout.has_block_gap:
         gap_desc = [
@@ -263,6 +308,7 @@ def audit_checkpoint_header(
         "auxiliary_groups": {g.name: g.observed_count for g in block_layout.auxiliary_groups},
     }
 
+    header_status = AuditStatus.HEADER_ONLY.value if header_ok else AuditStatus.FAILED.value
     return StrictLoadAudit(
         num_blocks=block_layout.total_observed_blocks,
         block_indices=block_layout.flat_trunk_indices,
@@ -284,6 +330,7 @@ def audit_checkpoint_header(
         unresolved_bypasses=orphan_bypasses,
         errors=tuple(errors),
         family_features=family_features,
+        audit_status=header_status,
     )
 
 
@@ -295,17 +342,51 @@ def finalize_load_audit(
     """Combine Stage-1 `header_audit` with Stage-2 actual `load_state_dict` consumption findings."""
     warnings = list(header_audit.warnings)
     errors = list(header_audit.errors)
+    fam = header_audit.family_id
 
-    if consumption.missing_keys:
-        warnings.append(f"Model state_dict missing {len(consumption.missing_keys)} key(s): {list(consumption.missing_keys)[:5]}")
-    if consumption.unexpected_keys:
-        warnings.append(f"Model state_dict received {len(consumption.unexpected_keys)} unexpected key(s): {list(consumption.unexpected_keys)[:5]}")
+    fatal_missing = tuple(k for k in consumption.missing_keys if not _is_allowlisted_missing_key(k, fam))
+    harmless_missing = tuple(k for k in consumption.missing_keys if _is_allowlisted_missing_key(k, fam))
+    fatal_unexpected = tuple(k for k in consumption.unexpected_keys if not _is_allowlisted_unexpected_key(k, fam))
+    harmless_unexpected = tuple(k for k in consumption.unexpected_keys if _is_allowlisted_unexpected_key(k, fam))
+
+    if fatal_missing:
+        msg = f"Model state_dict missing {len(fatal_missing)} required key(s): {list(fatal_missing)[:5]}"
+        warnings.append(msg)
+        errors.append(msg)
+    elif harmless_missing:
+        warnings.append(f"Model state_dict missing {len(harmless_missing)} optional sidecar key(s): {list(harmless_missing)[:5]}")
+
+    if fatal_unexpected:
+        msg = f"Model state_dict received {len(fatal_unexpected)} fatal unexpected key(s): {list(fatal_unexpected)[:5]}"
+        warnings.append(msg)
+        errors.append(msg)
+    elif harmless_unexpected:
+        warnings.append(
+            f"Model state_dict left {len(harmless_unexpected)} allowlisted sidecar key(s) unconsumed: {list(harmless_unexpected)[:5]}"
+        )
+
+    if consumption.unmapped_metadata:
+        msg = f"Quantization metadata layer(s) could not be reconciled onto loaded model: {list(consumption.unmapped_metadata)[:5]}"
+        warnings.append(msg)
+        errors.append(msg)
+
     if consumption.unresolved_bypasses:
         msg = f"Unresolved SVDQuant bypass target(s): {list(consumption.unresolved_bypasses)[:5]}"
         warnings.append(msg)
         errors.append(msg)
 
-    strict_ok = bool(header_audit.header_ok and len(errors) == 0 and len(consumption.unresolved_bypasses) == 0)
+    if not consumption.load_verified:
+        warnings.append("Model weight consumption could not be verified (`load_verified=False`).")
+
+    has_hard_errors = (not header_audit.header_ok) or bool(errors)
+    strict_ok = bool((not has_hard_errors) and consumption.load_verified)
+    if has_hard_errors:
+        audit_status = AuditStatus.FAILED.value
+    elif not consumption.load_verified:
+        audit_status = AuditStatus.UNVERIFIED.value
+    else:
+        audit_status = AuditStatus.VERIFIED.value
+
     return StrictLoadAudit(
         num_blocks=header_audit.num_blocks,
         block_indices=header_audit.block_indices,
@@ -334,4 +415,5 @@ def finalize_load_audit(
             "attached_bypasses": consumption.attached_bypasses,
             "remapped_keys_count": consumption.remapped_keys_count,
         },
+        audit_status=audit_status,
     )

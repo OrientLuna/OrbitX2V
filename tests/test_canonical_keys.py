@@ -317,3 +317,190 @@ def test_load_pruned_diffusion_model_single_pass_upstream_hy_svdquant(monkeypatc
     assert audit.load_verified is True
     assert audit.family_id == "hunyuan_video_dense"
     assert audit.family_features.get("attached_bypasses") == 1
+    assert audit.unmapped_metadata == ()
+
+
+def test_pkg_a1_segment_boundaries_minimax_gqa_and_conflict_guards() -> None:
+    from orbit_x2v.dense.canonical_keys import FluxKeyRules, HunyuanVideoKeyRules
+
+    hy = HunyuanVideoKeyRules()
+    flux = FluxKeyRules()
+    assert hy.family_id == "hunyuan_video_dense"
+    assert flux.family_id == "flux_dense"
+
+    # Strict path-segment boundaries must NOT corrupt mlp.fc10 or img_mod.linear2 (and inverse must not corrupt mlp.00 / lin2)
+    assert hy.canonicalize_module("double_blocks.0.img_mlp.fc10") == "double_blocks.0.img_mlp.fc10"
+    assert hy.canonicalize_module("double_blocks.0.img_mod.linear2") == "double_blocks.0.img_mod.linear2"
+    assert hy.upstream_alias("double_blocks.0.img_mlp.00") == "double_blocks.0.img_mlp.00"
+    assert hy.upstream_alias("double_blocks.0.img_mod.lin2") == "double_blocks.0.img_mod.lin2"
+    assert flux.canonicalize_module("single_blocks.0.modulation.linear") == "single_blocks.0.modulation.lin"
+
+    # MiniMaxH3 non-divisible qkv_proj out_features (e.g. GQA layout) must be skipped safely
+    h3_rules = MiniMaxH3KeyRules()
+    gqa_qkv = nn.Linear(8, 10)
+    h3_dm = nn.Module()
+    aliases = h3_rules.build_lora_aliases(h3_dm, {"blocks.0.attn.qkv_proj": gqa_qkv})
+    assert not any("to_q" in k or "to_k" in k or "to_v" in k for k in aliases)
+
+    # record_observed_map rejects conflicting target for same source key
+    plan = KeyRemapPlan(family_id="hunyuan_video_dense")
+    plan.record_observed_map({"a.weight": "b.weight"})
+    plan.record_observed_map({"a.weight": "b.weight"})  # identical allowed
+    with pytest.raises(KeyConflictError):
+        plan.record_observed_map({"a.weight": "c.weight"})
+
+
+def test_pkg_a1_bypass_priority_ambiguity_linear_contract_and_metadata_reconcile() -> None:
+    dm = _TinyHYDM(8)
+    dm.nonlin = nn.Identity()
+    dm.alt_proj = nn.Linear(8, 8)
+    dm.alias_ref = dm.double_blocks[0].img_attn.proj
+
+    # 1. Observed + diffusers->observed chained priority beats raw
+    plan = KeyRemapPlan(family_id="hunyuan_video_dense")
+    plan.record_observed_map({"upstream.block0.weight": "diff.block0.weight"}, is_diffusers=True)
+    plan.record_observed_map({"diff.block0.weight": "double_blocks.0.img_attn.proj.weight"}, is_diffusers=False)
+    resolved = plan.resolve_bypass_target("upstream.block0", dm=dm)
+    assert resolved is not None and resolved[0] == "double_blocks.0.img_attn.proj"
+
+    # 2. Ambiguous observed candidates resolving to distinct modules in same tier -> KeyConflictError
+    ambig_plan = KeyRemapPlan(family_id="hunyuan_video_dense")
+    ambig_plan.record_observed_map({"ambig.weight": "double_blocks.0.img_attn.proj.weight"})
+    ambig_plan.record_observed_map({"ambig.bias": "alt_proj.bias"})
+    with pytest.raises(KeyConflictError):
+        ambig_plan.resolve_bypass_target("ambig", dm=dm)
+
+    # 3. Non-linear module, non-floating A/B, and aliased duplicate module id(target_mod) rejected atomically
+    _, issues_nonlin = plan.resolve_and_validate_bypasses(
+        dm=dm,
+        lora_pairs={"nonlin": {"A": torch.zeros(2, 8), "B": torch.zeros(8, 2)}},
+    )
+    assert any("2D linear" in i for i in issues_nonlin)
+
+    _, issues_dtype = plan.resolve_and_validate_bypasses(
+        dm=dm,
+        lora_pairs={"alt_proj": {"A": torch.zeros(2, 8, dtype=torch.int8), "B": torch.zeros(8, 2, dtype=torch.int8)}},
+    )
+    assert any("Non-floating" in i for i in issues_dtype)
+
+    _, issues_alias = plan.resolve_and_validate_bypasses(
+        dm=dm,
+        lora_pairs={
+            "double_blocks.0.img_attn.proj": {"A": torch.zeros(2, 8), "B": torch.zeros(8, 2)},
+            "alias_ref": {"A": torch.zeros(2, 8), "B": torch.zeros(8, 2)},
+        },
+    )
+    assert any("share target module" in i for i in issues_alias)
+
+    # 4. reconcile_quant_metadata flags phantom layers while accepting resolvable canonical layers
+    rec = plan.reconcile_quant_metadata(
+        dm=dm,
+        raw_quant_metadata={
+            "layers": {
+                "diffusion_model.double_blocks.0.img_attn_proj": {"format": "asym_w4a8_int8"},
+                "diffusion_model.blocks.999.nonexistent": {"format": "asym_w4a8_int8"},
+            }
+        },
+    )
+    assert rec.mapped_layers == ("diffusion_model.double_blocks.0.img_attn_proj",)
+    assert rec.unmapped_layers == ("diffusion_model.blocks.999.nonexistent",)
+    assert plan.unmapped_metadata_layers == ["diffusion_model.blocks.999.nonexistent"]
+
+
+def test_pkg_a1_loader_reconciles_phantom_metadata_without_hiding_errors(monkeypatch, tmp_path: Path) -> None:
+    ckpt = tmp_path / "phantom_meta.safetensors"
+    ckpt.write_bytes(b"mock")
+    dm = _TinyHYDM(8)
+    raw_sd = {
+        "double_blocks.0.img_attn_proj.weight": torch.randn(8, 8),
+    }
+    raw_meta = {
+        "_quantization_metadata": json.dumps(
+            {
+                "layers": {
+                    "double_blocks.0.img_attn_proj": {"format": "fp8_e4m3fn"},
+                    "blocks.404.missing_layer": {"format": "fp8_e4m3fn"},
+                }
+            }
+        )
+    }
+
+    class _Cfg:
+        supported_inference_dtypes = [torch.float32]
+        quant_config = None
+        unet_config = {}
+        optimizations = {}
+        custom_operations = None
+
+        def set_inference_dtype(self, *_a, **_kw):
+            pass
+
+        def process_unet_state_dict(self, state_dict):
+            return {k.replace("_attn_proj.", "_attn.proj."): v for k, v in state_dict.items()}
+
+        def get_model(self, _sd, _p):
+            cfg_self = self
+
+            class _M:
+                model_config = cfg_self
+                diffusion_model = dm
+                manual_cast_dtype = None
+
+                def to(self, *_a, **_kw):
+                    return self
+
+                def load_model_weights(self, sd, unet_prefix="", assign=False):
+                    to_load = {k[len(unet_prefix):]: sd.pop(k) for k in list(sd.keys())}
+                    processed = self.model_config.process_unet_state_dict(to_load)
+                    return self.diffusion_model.load_state_dict(processed, strict=False, assign=assign)
+
+            return _M()
+
+    cfg = _Cfg()
+    comfy_pkg = types.ModuleType("comfy")
+    comfy_pkg.utils = types.SimpleNamespace(
+        load_torch_file=lambda _p, return_metadata=True: (dict(raw_sd), dict(raw_meta)),
+        convert_old_quants=lambda sd, _p, metadata=None: (sd, metadata),
+        state_dict_prefix_replace=lambda sd, _m, filter_keys=True: sd,
+        calculate_parameters=lambda _sd: 64,
+        weight_dtype=lambda _sd: torch.float32,
+    )
+    comfy_pkg.model_detection = types.SimpleNamespace(
+        unet_prefix_from_state_dict=lambda _sd: "",
+        model_config_from_unet=lambda _sd, _p, metadata=None: cfg,
+    )
+    comfy_pkg.model_management = types.SimpleNamespace(
+        get_torch_device=lambda: torch.device("cpu"),
+        unet_offload_device=lambda: torch.device("cpu"),
+        unet_dtype=lambda **_kw: torch.float32,
+        unet_manual_cast=lambda *_a, **_kw: None,
+        is_device_cpu=lambda _d: True,
+        archive_model_dtypes=lambda _m: None,
+        module_size=lambda _m: 64,
+    )
+    comfy_pkg.model_patcher = types.SimpleNamespace(
+        CoreModelPatcher=lambda m, **_kw: types.SimpleNamespace(model=m, is_dynamic=lambda: False),
+        ModelPatcher=lambda m, **_kw: types.SimpleNamespace(model=m, is_dynamic=lambda: False),
+    )
+    comfy_pkg.ops = types.SimpleNamespace(pick_operations=lambda *_a, **_kw: None)
+    comfy_pkg.storage = types.SimpleNamespace(state_dict_fast_disk=lambda _sd: False)
+
+    for name, mod in {
+        "comfy": comfy_pkg,
+        "comfy.utils": comfy_pkg.utils,
+        "comfy.model_detection": comfy_pkg.model_detection,
+        "comfy.model_management": comfy_pkg.model_management,
+        "comfy.model_patcher": comfy_pkg.model_patcher,
+        "comfy.ops": comfy_pkg.ops,
+        "comfy.storage": comfy_pkg.storage,
+    }.items():
+        monkeypatch.setitem(sys.modules, name, mod)
+    monkeypatch.setattr(loader_mod, "_should_use_parallel_loader", lambda _p, _w: False)
+    monkeypatch.setattr(loader_mod, "validate_h3_checkpoint_runtime", lambda *_a: None)
+
+    patcher = load_pruned_diffusion_model(ckpt, parallel_workers=1)
+    audit = getattr(patcher, "_orbit_load_audit", None)
+    assert audit is not None
+    assert "blocks.404.missing_layer" in audit.unmapped_metadata
+    assert audit.strict_ok is False
+    assert audit.audit_status == "failed"

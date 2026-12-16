@@ -215,4 +215,93 @@ def test_two_stage_finalize_load_audit() -> None:
     )
     assert final.load_verified is True
     assert final.strict_ok is True
+    assert final.audit_status == "verified"
     assert final.family_features["attached_bypasses"] == 4
+
+
+def test_pkg_a1_audit_status_honesty_flux_trunk_and_quant_boundary_fixes() -> None:
+    from orbit_x2v.dense.checkpoint_audit import AuditStatus
+
+    hdr_audit = audit_checkpoint_header({"blocks.0.attn.qkv_proj.weight": torch.zeros(4, 4)}, {})
+    assert hdr_audit.audit_status == AuditStatus.HEADER_ONLY.value
+
+    # 1. load_verified=False -> audit_status="unverified", strict_ok=False (no false green!)
+    unverified = finalize_load_audit(hdr_audit, consumption=LoadConsumptionAudit(load_verified=False))
+    assert unverified.audit_status == AuditStatus.UNVERIFIED.value
+    assert unverified.strict_ok is False
+
+    # 2. Fatal unexpected / missing / unmapped_metadata -> failed, strict_ok=False
+    bad_missing = finalize_load_audit(
+        hdr_audit,
+        consumption=LoadConsumptionAudit(load_verified=True, missing_keys=("blocks.0.attn.qkv_proj.weight",)),
+    )
+    assert bad_missing.audit_status == AuditStatus.FAILED.value
+    assert bad_missing.strict_ok is False
+
+    bad_unexp = finalize_load_audit(
+        hdr_audit,
+        consumption=LoadConsumptionAudit(load_verified=True, unexpected_keys=("blocks.0.bogus.weight",)),
+    )
+    assert bad_unexp.audit_status == AuditStatus.FAILED.value
+    assert bad_unexp.strict_ok is False
+
+    bad_meta = finalize_load_audit(
+        hdr_audit,
+        consumption=LoadConsumptionAudit(load_verified=True, unmapped_metadata=("blocks.99.missing",)),
+    )
+    assert bad_meta.audit_status == AuditStatus.FAILED.value
+    assert bad_meta.strict_ok is False
+
+    # 3. Allowlisted sidecar keys (`scaled_fp8`, `.comfy_quant`) must NOT fail strict_ok
+    allow_ok = finalize_load_audit(
+        hdr_audit,
+        consumption=LoadConsumptionAudit(
+            load_verified=True,
+            unexpected_keys=("scaled_fp8", "blocks.0.attn.qkv_proj.comfy_quant"),
+        ),
+    )
+    assert allow_ok.audit_status == AuditStatus.VERIFIED.value
+    assert allow_ok.strict_ok is True
+
+    # 4. Diffusers Flux single_transformer_blocks must be counted in trunk groups & gap-checked
+    diff_flux_hdr = {
+        "x_embedder.weight": {"dtype": "BF16", "shape": [64, 64]},
+        "context_embedder.weight": {"dtype": "BF16", "shape": [64, 64]},
+        "transformer_blocks.0.attn.to_q.weight": {"dtype": "BF16", "shape": [64, 64]},
+        "single_transformer_blocks.0.attn.to_q.weight": {"dtype": "BF16", "shape": [64, 64]},
+        "single_transformer_blocks.2.attn.to_q.weight": {"dtype": "BF16", "shape": [64, 64]},
+    }
+    diff_flux_audit = audit_checkpoint_header(diff_flux_hdr, {})
+    assert diff_flux_audit.family_id == "flux_dense"
+    assert diff_flux_audit.num_blocks == 3
+    assert diff_flux_audit.strict_ok is False  # gap in single_transformer_blocks index 1!
+    assert diff_flux_audit.block_layout is not None
+    assert any(g.name == "single_transformer_blocks" and g.missing_indices == (1,) for g in diff_flux_audit.block_layout.groups)
+
+    # 5. Top-level quantization="w3a8_int8" must NOT double-match "int8" -> int8_tensorwise / mixed=True
+    sig_w3_str = inspect_state_dict_signature(
+        {"blocks.0.mlp.fc1.weight": torch.zeros(4, 4, dtype=torch.int8)},
+        {"quantization": "w3a8_int8"},
+    )
+    assert sig_w3_str.quantization is not None
+    assert sig_w3_str.quantization.formats == ("w3a8_int8",)
+    assert sig_w3_str.quantization.mixed is False
+
+    # 6. Mixed codebook {8, 16} records BOTH w3a8_int8 and w4a8
+    sig_mixed_cb = inspect_state_dict_signature(
+        {
+            "blocks.0.mlp.fc1.weight": torch.zeros(4, 4, dtype=torch.int8),
+            "blocks.0.mlp.fc1.weight_codebook": torch.zeros(8),
+            "blocks.1.mlp.fc1.weight": torch.zeros(4, 4, dtype=torch.int8),
+            "blocks.1.mlp.fc1.weight_codebook": torch.zeros(16),
+        },
+        {},
+    )
+    assert sig_mixed_cb.quantization is not None
+    assert set(sig_mixed_cb.quantization.formats) >= {"w3a8_int8", "w4a8"}
+    assert sig_mixed_cb.quantization.mixed is True
+
+    # 7. Huge corrupted block index does not hang/OOM gap finder
+    huge_audit = audit_checkpoint_header({"blocks.0.attn.weight": torch.zeros(2, 2), "blocks.9999999.attn.weight": torch.zeros(2, 2)}, {})
+    assert huge_audit.strict_ok is False
+    assert huge_audit.block_layout is not None and huge_audit.block_layout.has_block_gap is True
