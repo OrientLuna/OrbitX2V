@@ -158,6 +158,7 @@ class _PinnedHintPool:
     def __init__(self, *, use_pin: bool = True) -> None:
         self.use_pin = bool(use_pin)
         self._slots: dict[tuple[Any, int], Any] = {}
+        self._slot_events: dict[tuple[Any, int], list[tuple[int, Any]]] = {}
 
     def _alloc_cpu_buf(self, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
         if self.use_pin and torch.cuda.is_available():
@@ -167,11 +168,38 @@ class _PinnedHintPool:
                 pass
         return torch.empty(shape, dtype=dtype, device="cpu")
 
+    def _wait_events_for_slot(self, slot_key: tuple[Any, int], *, cuda_device: torch.device | None = None) -> None:
+        events = self._slot_events.get(slot_key)
+        if not events:
+            return
+        if cuda_device is not None and cuda_device.type == "cuda" and torch.cuda.is_available():
+            tgt_stream = torch.cuda.current_stream(cuda_device)
+            for _, ev in events:
+                tgt_stream.wait_event(ev)
+        elif torch.cuda.is_available():
+            # GPU-side stream wait per event device avoids stalling the host thread on prior D2H/H2D ops
+            streams_waited: set[int] = set()
+            for dev_idx, ev in events:
+                if dev_idx not in streams_waited:
+                    torch.cuda.current_stream(dev_idx).wait_event(ev)
+                    streams_waited.add(dev_idx)
+
+    def _sync_and_pop_events(self, slot_key: tuple[Any, int]) -> None:
+        events = self._slot_events.pop(slot_key, None)
+        if not events:
+            return
+        for _, ev in events:
+            try:
+                ev.synchronize()
+            except Exception:
+                pass
+
     def _store_tree(self, src: Any, existing: Any, cuda_devs: set[int]) -> Any:
         if torch.is_tensor(src):
             s_det = src.detach()
-            if s_det.device.type == "cuda" and s_det.device.index is not None:
-                cuda_devs.add(int(s_det.device.index))
+            if s_det.device.type == "cuda":
+                dev_idx = s_det.device.index if s_det.device.index is not None else torch.cuda.current_device()
+                cuda_devs.add(int(dev_idx))
             if (
                 torch.is_tensor(existing)
                 and existing.device.type == "cpu"
@@ -196,11 +224,19 @@ class _PinnedHintPool:
 
     def store(self, cache_key: Any, block_idx: int, tree: Any) -> Any:
         slot_key = (cache_key, int(block_idx))
+        # Ensure any previous H2D read or D2H write on this slot completes before overwriting
+        self._wait_events_for_slot(slot_key)
         cuda_devs: set[int] = set()
         buf_tree = self._store_tree(tree, self._slots.get(slot_key), cuda_devs)
-        if cuda_devs:
-            for dev_idx in cuda_devs:
-                torch.cuda.synchronize(dev_idx)
+        if cuda_devs and torch.cuda.is_available():
+            evs: list[tuple[int, Any]] = []
+            for dev_idx in sorted(cuda_devs):
+                ev = torch.cuda.Event()
+                ev.record(torch.cuda.current_stream(dev_idx))
+                evs.append((dev_idx, ev))
+            self._slot_events[slot_key] = evs
+        else:
+            self._slot_events.pop(slot_key, None)
         self._slots[slot_key] = buf_tree
         return buf_tree
 
@@ -224,15 +260,39 @@ class _PinnedHintPool:
         buf_tree = self._slots.get(slot_key)
         if buf_tree is None:
             return None
-        return self._restore_tree(buf_tree, target_device)
+        events = self._slot_events.get(slot_key)
+        if events:
+            if target_device is not None and target_device.type == "cuda" and torch.cuda.is_available():
+                self._wait_events_for_slot(slot_key, cuda_device=target_device)
+            else:
+                for _, ev in events:
+                    try:
+                        ev.synchronize()
+                    except Exception:
+                        pass
+        restored = self._restore_tree(buf_tree, target_device)
+        if target_device is not None and target_device.type == "cuda" and torch.cuda.is_available():
+            dev_idx = target_device.index if target_device.index is not None else torch.cuda.current_device()
+            ev_after = torch.cuda.Event()
+            ev_after.record(torch.cuda.current_stream(dev_idx))
+            self._slot_events[slot_key] = [(int(dev_idx), ev_after)]
+        return restored
 
     def evict(self, cache_key: Any) -> None:
         dead = [k for k in self._slots if k[0] == cache_key]
         for k in dead:
+            self._sync_and_pop_events(k)
             self._slots.pop(k, None)
 
     def clear(self) -> None:
+        for k in list(self._slot_events.keys()):
+            self._sync_and_pop_events(k)
         self._slots.clear()
+
+
+def _is_vace_skip_tuple(val: Any) -> bool:
+    """Return True when ``val`` matches ComfyUI/VACE ``(c_skip, c_out)`` 2-tensor block output."""
+    return isinstance(val, tuple) and len(val) == 2 and torch.is_tensor(val[0]) and torch.is_tensor(val[1])
 
 
 _VALID_VACE_STORAGE_MODES = ("auto", "gpu", "cpu_pinned", "bypass")
@@ -280,6 +340,7 @@ class VaceHintStepCache:
         self._cached_sig: torch.Tensor | None = None
         self._cached_device: torch.device | None = None
         self._entries: OrderedDict[tuple[str | None, tuple[Any, ...]], tuple[torch.Tensor | None, Any, torch.device | None]] = OrderedDict()
+        self._skip_only_indices: dict[tuple[str | None, tuple[Any, ...]], set[int]] = {}
         self._pinned_pool = _PinnedHintPool(use_pin=self.pin_cpu_cache)
         self.active_storage_mode: str | None = None
         self.observed_hint_bytes: int = 0
@@ -298,6 +359,7 @@ class VaceHintStepCache:
             self._cached_sig = None
             self._cached_device = None
             self._entries.clear()
+            self._skip_only_indices.clear()
             self._pinned_pool.clear()
             self.active_storage_mode = None
             self.observed_hint_bytes = 0
@@ -311,6 +373,7 @@ class VaceHintStepCache:
             self._cached_sig = None
             self._cached_device = None
             self._entries.clear()
+            self._skip_only_indices.clear()
             self._pinned_pool.clear()
 
     def stats_dict(self) -> dict[str, Any]:
@@ -387,6 +450,11 @@ class VaceHintStepCache:
             and int(step_idx) >= (int(self.total_steps) - int(self.cooldown_steps))
         )
 
+    def _should_skip_store(self, step_idx: int) -> bool:
+        return self._in_cooldown_window(step_idx) or (
+            self.warmup_steps > 1 and int(step_idx) < (self.warmup_steps - 1)
+        )
+
     def _window_allows_reuse(self, *, expert_name: str | None = None, step_idx: int | None = None) -> bool:
         idx = self.step_index if step_idx is None else int(step_idx)
         if self.threshold <= 0.0:
@@ -422,13 +490,19 @@ class VaceHintStepCache:
         expert_name: str | None,
         *,
         max_entries_override: int | None = None,
+        skip_only_indices: set[int] | None = None,
     ) -> None:
         sig_cpu = sig.detach().to(device="cpu", dtype=torch.float32).clone() if sig is not None else None
         self._entries[cache_key] = (sig_cpu, hints, restore_dev)
+        if skip_only_indices:
+            self._skip_only_indices[cache_key] = set(skip_only_indices)
+        else:
+            self._skip_only_indices.pop(cache_key, None)
         self._entries.move_to_end(cache_key)
         cap = max(1, int(max_entries_override)) if max_entries_override is not None else self.max_entries
         while len(self._entries) > cap:
             evicted_key, _ = self._entries.popitem(last=False)
+            self._skip_only_indices.pop(evicted_key, None)
             self._pinned_pool.evict(evicted_key)
         self._cached_sig = sig_cpu
         self._cached_hints = hints
@@ -471,7 +545,7 @@ class VaceHintStepCache:
                 ckey = (expert_name, bkey)
                 with cache._lock:
                     cur_step = cache.step_index
-                    in_cooldown = cache._in_cooldown_window(cur_step)
+                    skip_store = cache._should_skip_store(cur_step)
                     hit, hints_cached, cached_dev = cache._lookup_entry(ckey, sig, expert_name=expert_name, step_idx=cur_step)
                     if hit:
                         t_res0 = time.perf_counter()
@@ -489,7 +563,7 @@ class VaceHintStepCache:
                         return restored
 
                 out = orig(*args, **kwargs)
-                if in_cooldown:
+                if skip_store:
                     with cache._lock:
                         cache.misses += 1
                         cache.step_index += 1
@@ -537,7 +611,7 @@ class VaceHintStepCache:
         def _get_step_ctx() -> dict[str, Any]:
             ctx = getattr(tls, "step_ctx", None)
             if ctx is None:
-                ctx = {"hit": False, "sig": None, "ckey": None, "blocks": {}, "restore_dev": None}
+                ctx = {"hit": False, "sig": None, "ckey": None, "blocks": {}, "skip_only": set(), "restore_dev": None}
                 tls.step_ctx = ctx
             return ctx
 
@@ -571,27 +645,33 @@ class VaceHintStepCache:
                                 ctx["sig"] = sig
                                 ctx["ckey"] = ckey
                                 ctx["blocks"] = hints_cached
+                                ctx["skip_only"] = set(cache._skip_only_indices.get(ckey, ()))
                                 ctx["restore_dev"] = in_dev or cached_dev
                             else:
                                 ctx["hit"] = False
                                 ctx["bypass"] = False
-                                ctx["in_cooldown"] = cache._in_cooldown_window(cur_step)
+                                ctx["skip_store"] = cache._should_skip_store(cur_step)
                                 ctx["mode"] = None
                                 ctx["max_cap"] = cache.max_entries
                                 ctx["sig"] = sig
                                 ctx["ckey"] = ckey
                                 ctx["blocks"] = {}
+                                ctx["skip_only"] = set()
                                 ctx["restore_dev"] = in_dev
 
                     if ctx["hit"] and idx in ctx["blocks"]:
                         t_res0 = time.perf_counter()
+                        is_skip_only = idx in ctx.get("skip_only", ())
+                        raw_entry = ctx["blocks"][idx]
                         if cache.active_storage_mode == "cpu_pinned" and ctx.get("ckey") is not None:
                             restored = cache._pinned_pool.restore(ctx["ckey"], idx, ctx["restore_dev"])
                             if restored is None:
-                                restored = _clone_hint_tree(ctx["blocks"][idx], target_device=ctx["restore_dev"])
+                                restored = _clone_hint_tree(raw_entry, target_device=ctx["restore_dev"])
                         else:
-                            restored = _clone_hint_tree(ctx["blocks"][idx], target_device=ctx["restore_dev"])
+                            restored = _clone_hint_tree(raw_entry, target_device=ctx["restore_dev"])
                         cache.total_restore_ms += (time.perf_counter() - t_res0) * 1000.0
+                        if is_skip_only:
+                            return (restored, args[0] if args else None)
                         return restored
 
                     try:
@@ -599,28 +679,32 @@ class VaceHintStepCache:
                     except BaseException:
                         if not ctx["hit"]:
                             ctx["blocks"] = {}
+                            ctx["skip_only"] = set()
                             ctx["ckey"] = None
                             ctx["bypass"] = False
-                            ctx["in_cooldown"] = False
+                            ctx["skip_store"] = False
                         raise
 
                     if not ctx["hit"]:
-                        if ctx.get("in_cooldown"):
+                        if ctx.get("skip_store"):
                             if idx == (n_vace_blocks - 1):
                                 with cache._lock:
                                     cache.misses += 1
                                     cache.step_index += 1
                                     cache.last_expert_name = expert_name
                                 ctx["blocks"] = {}
+                                ctx["skip_only"] = set()
                                 ctx["ckey"] = None
-                                ctx["in_cooldown"] = False
+                                ctx["skip_store"] = False
                             return out
                         out_dev = _infer_tree_device(out)
                         if out_dev is not None:
                             ctx["restore_dev"] = out_dev
+                        skip_only = _is_vace_skip_tuple(out)
+                        payload = out[0] if skip_only else out
                         if idx == 0 or ctx.get("mode") is None:
                             eff_mode, eff_cap, reason = cache._resolve_effective_mode(
-                                _tree_tensor_bytes(out),
+                                _tree_tensor_bytes(payload),
                                 total_blocks=n_vace_blocks,
                                 device=ctx["restore_dev"],
                             )
@@ -637,19 +721,24 @@ class VaceHintStepCache:
                                     cache.step_index += 1
                                     cache.last_expert_name = expert_name
                                 ctx["blocks"] = {}
+                                ctx["skip_only"] = set()
                                 ctx["ckey"] = None
                                 ctx["bypass"] = False
                             return out
 
                         t_st0 = time.perf_counter()
                         if ctx.get("mode") == "cpu_pinned" and ctx.get("ckey") is not None:
-                            ctx["blocks"][idx] = cache._pinned_pool.store(ctx["ckey"], idx, out)
+                            stored_val = cache._pinned_pool.store(ctx["ckey"], idx, payload)
                         else:
-                            ctx["blocks"][idx] = _clone_hint_tree(out, target_device=None, pin_memory=False)
+                            stored_val = _clone_hint_tree(payload, target_device=None, pin_memory=False)
+                        if skip_only:
+                            ctx["skip_only"].add(idx)
+                        ctx["blocks"][idx] = stored_val
                         cache.total_store_ms += (time.perf_counter() - t_st0) * 1000.0
 
                         if idx == (n_vace_blocks - 1) and len(ctx["blocks"]) == n_vace_blocks and ctx["ckey"] is not None:
                             committed_blocks = dict(ctx["blocks"])
+                            committed_skip_only = set(ctx["skip_only"])
                             with cache._lock:
                                 cache.misses += 1
                                 cache.step_index += 1
@@ -660,8 +749,10 @@ class VaceHintStepCache:
                                     ctx["restore_dev"],
                                     expert_name,
                                     max_entries_override=int(ctx.get("max_cap") or cache.max_entries),
+                                    skip_only_indices=committed_skip_only,
                                 )
                             ctx["blocks"] = {}
+                            ctx["skip_only"] = set()
                             ctx["ckey"] = None
                     return out
 
@@ -842,6 +933,7 @@ class Wan22DualExpertAdapter:
             "vace_stepcache_cpu_offload": bool(self._vace_cache.cpu_offload),
             "vace_cache_hits": int(self._vace_cache.hits),
             "vace_cache_misses": int(self._vace_cache.misses),
+            "vace_cache_stats": self._vace_cache.stats_dict(),
         }
 
     def _resolve_vace_stepcache_cpu_offload(self) -> bool:

@@ -15,6 +15,8 @@ if str(REPO_ROOT) not in sys.path:
 
 from orbit_x2v.adapters.wan22 import (  # noqa: E402
     VaceHintStepCache,
+    Wan22DualExpertAdapter,
+    Wan22DualExpertConfig,
     _PinnedHintPool,
     _tree_tensor_bytes,
 )
@@ -191,3 +193,94 @@ def test_pkgC_skips_store_during_cooldown_steps() -> None:
     # Cached tensor should remain step 0's output (3.0 * 1.0), not overwritten by step 2/3
     assert float(c._cached_hints[0, 0].item()) == pytest.approx(3.0)
     VaceHintStepCache.restore_vace_forward(toy)
+
+
+def test_pkgC_vace_blocks_caches_c_skip_only_halving_observed_bytes() -> None:
+    class _VaceTupleBlock(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls = 0
+
+        def forward(self, c: torch.Tensor, *, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            self.calls += 1
+            return (c * 2.0 + x, c + 1.0)
+
+    class _VaceTupleModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.vace_blocks = nn.ModuleList([_VaceTupleBlock(), _VaceTupleBlock()])
+
+        def run(self, c: torch.Tensor, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            c_cur = c
+            skip_sum = torch.zeros_like(x)
+            for vb in self.vace_blocks:
+                c_skip, c_cur = vb(c_cur, x=x)
+                skip_sum = skip_sum + c_skip
+            return skip_sum, c_cur
+
+    m = _VaceTupleModel()
+    c = VaceHintStepCache(threshold=0.10, warmup_steps=1, cooldown_steps=0, storage_mode="gpu")
+    assert c.wrap_vace_forward(m, expert_name="high") is True
+
+    c_in = torch.ones(2, 4, dtype=torch.float32)
+    x0 = torch.full((2, 4), 3.0, dtype=torch.float32)
+    ref_sum0, _ = m.run(c_in, x0)
+    got_sum1, c_out1 = m.run(c_in, x0 * 1.01)
+
+    assert c.misses == 1
+    assert c.hits == 1
+    assert m.vace_blocks[0].calls == 1
+    assert m.vace_blocks[1].calls == 1
+    # Must count c_skip only (2 blocks * 2*4*4B = 64B), not (c_skip, c_out) 128B
+    expected_bytes = c_in.numel() * c_in.element_size() * len(m.vace_blocks)
+    assert c.observed_hint_bytes == expected_bytes
+    assert torch.allclose(got_sum1, ref_sum0, atol=0.0, rtol=0.0)
+    assert torch.allclose(c_out1, c_in, atol=0.0, rtol=0.0)
+    VaceHintStepCache.restore_vace_forward(m)
+
+
+def test_pkgC_skips_early_warmup_stores() -> None:
+    class _ToyVaceOnly(nn.Module):
+        def forward_vace(self, vace_context: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+            return x * 5.0 + vace_context * 0.0
+
+    toy = _ToyVaceOnly()
+    c = VaceHintStepCache(threshold=0.10, warmup_steps=3, cooldown_steps=0, total_steps=5, storage_mode="gpu")
+    c.wrap_vace_forward(toy, expert_name="high")
+    vctx = torch.ones(2, 4)
+    x = torch.ones(2, 4)
+
+    _ = toy.forward_vace(vctx, x=x)          # step 0 (warmup < warmup_steps-1): skip store
+    assert len(c._entries) == 0
+    assert c.total_store_ms == 0.0
+    _ = toy.forward_vace(vctx, x=x * 1.01)   # step 1 (warmup < warmup_steps-1): skip store
+    assert len(c._entries) == 0
+    assert c.total_store_ms == 0.0
+    _ = toy.forward_vace(vctx, x=x * 1.02)   # step 2 (warmup_steps - 1): stores!
+    assert len(c._entries) == 1
+    got_hit = toy.forward_vace(vctx, x=x * 1.03)  # step 3: hits step 2!
+    assert c.misses == 3
+    assert c.hits == 1
+    assert float(got_hit[0, 0].item()) == pytest.approx(5.10)
+    VaceHintStepCache.restore_vace_forward(toy)
+
+
+def test_wan22_adapter_stats_exposes_vace_cache_stats() -> None:
+    class _MiniExpert(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.blocks = nn.ModuleList([nn.Linear(4, 4)])
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.blocks[0](x)
+
+    hi = _MiniExpert()
+    lo = _MiniExpert()
+    cfg = Wan22DualExpertConfig(vram_budget_gb=16.0, mlp_chunk_size=0, vace_stepcache_enabled=True)
+    with Wan22DualExpertAdapter(hi, lo, cfg, device="cpu", pin_host=False) as adp:
+        st = adp.stats
+        assert "vace_cache_stats" in st
+        assert st["vace_cache_stats"]["requested_storage_mode"] == "auto"
+        assert "active_storage_mode" in st["vace_cache_stats"]
+        assert "observed_hint_bytes" in st["vace_cache_stats"]
+        assert "bypasses" in st["vace_cache_stats"]
