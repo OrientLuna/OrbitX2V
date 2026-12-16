@@ -155,7 +155,68 @@ def _measure_module_tree_bytes(mod: torch.nn.Module) -> int:
                             if t is not None and id(t) not in seen:
                                 seen.add(id(t))
                                 total += _measure_tensor_obj_bytes(t)
+        w_ov = getattr(sub, "_weight_override", None)
+        if torch.is_tensor(w_ov) and id(w_ov) not in seen:
+            seen.add(id(w_ov))
+            total += _measure_tensor_obj_bytes(w_ov)
     return total
+
+
+def measure_multilora_overhead_bytes(dm: Any) -> dict[str, int]:
+    """Measure stacked LoRA / delta / override adapter bytes attached across ``dm``."""
+    if dm is None:
+        return {
+            "lora_bytes": 0,
+            "delta_bytes": 0,
+            "override_bytes": 0,
+            "total_adapter_bytes": 0,
+            "adapter_layers": 0,
+            "total_lora_branches": 0,
+        }
+    lora_bytes = 0
+    delta_bytes = 0
+    override_bytes = 0
+    adapter_layers = 0
+    total_lora_branches = 0
+    seen: set[int] = set()
+    mods_fn = getattr(dm, "modules", None)
+    iterable = mods_fn() if callable(mods_fn) else (dm,)
+    for sub in iterable:
+        has_any = False
+        la = getattr(sub, "_lora_adapters", None)
+        if isinstance(la, list) and la:
+            has_any = True
+            total_lora_branches += len(la)
+            for item in la:
+                if isinstance(item, tuple) and len(item) >= 2:
+                    for t in item[:2]:
+                        if t is not None and id(t) not in seen:
+                            seen.add(id(t))
+                            lora_bytes += _measure_tensor_obj_bytes(t)
+        da = getattr(sub, "_delta_adapters", None)
+        if isinstance(da, list) and da:
+            has_any = True
+            for item in da:
+                if isinstance(item, tuple) and len(item) >= 2:
+                    for t in item[:2]:
+                        if t is not None and id(t) not in seen:
+                            seen.add(id(t))
+                            delta_bytes += _measure_tensor_obj_bytes(t)
+        w_ov = getattr(sub, "_weight_override", None)
+        if torch.is_tensor(w_ov) and id(w_ov) not in seen:
+            has_any = True
+            seen.add(id(w_ov))
+            override_bytes += _measure_tensor_obj_bytes(w_ov)
+        if has_any:
+            adapter_layers += 1
+    return {
+        "lora_bytes": int(lora_bytes),
+        "delta_bytes": int(delta_bytes),
+        "override_bytes": int(override_bytes),
+        "total_adapter_bytes": int(lora_bytes + delta_bytes + override_bytes),
+        "adapter_layers": int(adapter_layers),
+        "total_lora_branches": int(total_lora_branches),
+    }
 
 
 def measure_model_block_bytes(dm: Any) -> tuple[int, list[int]]:
@@ -1108,7 +1169,7 @@ class FixedSlotBlockStreamer:
                 self._fill_group_slot(gid, slot)
             if self.has_streams and compute_stream is not None:
                 compute_stream.wait_event(self.ev_h2d_done[slot])
-            self._apply_bindings(self.group_slot_bindings[gid][slot])
+            self._apply_bindings(self.group_slot_bindings[gid][slot], slot_bound=True)
             self._active_group_id = gid
             if gid + 1 < total_groups:
                 nxt = gid + 1
@@ -1638,7 +1699,11 @@ class FixedSlotBlockStreamer:
         return bindings
 
     @staticmethod
-    def _apply_bindings(bindings: list[tuple[torch.nn.Module, str, str, Any]]) -> None:
+    def _apply_bindings(
+        bindings: list[tuple[torch.nn.Module, str, str, Any]],
+        *,
+        slot_bound: bool = False,
+    ) -> None:
         wrappers = {}
         for sub, kind_slot, name, obj in bindings:
             if kind_slot == "param":
@@ -1655,6 +1720,7 @@ class FixedSlotBlockStreamer:
         # batch. Publish only after all components point to the new arena.
         for sub in wrappers.values():
             sub._sync_base_tensors()
+            sub._orbit_streamed_slot_bound = bool(slot_bound)
             if hasattr(sub, "_invalidate_bypass_caches"):
                 sub._invalidate_bypass_caches()
 
@@ -1766,7 +1832,7 @@ class FixedSlotBlockStreamer:
             dst.copy_(src)
 
     def _bind_slot(self, blk_idx: int, slot: int) -> None:
-        self._apply_bindings(self.slot_bindings[blk_idx][slot])
+        self._apply_bindings(self.slot_bindings[blk_idx][slot], slot_bound=True)
 
     @_serialized
     def restore_host_refs(self) -> None:

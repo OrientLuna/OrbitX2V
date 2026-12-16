@@ -9,6 +9,7 @@ import importlib.metadata
 import inspect
 import json
 import logging
+import math
 import os
 import re
 import sys
@@ -450,6 +451,8 @@ def get_active_lora_request_context() -> LoRARequestContext | None:
 
 
 _SVDQ_LOW_WORKSPACE_MAX_BYTES = 16 * 1024 * 1024
+_MULTILORA_TOKEN_CHUNK = 4096
+_MULTILORA_MAX_WORK_BYTES = 16 * 1024 * 1024
 _SVDQ_LOW_WORKSPACE: dict[tuple[str, int | None, torch.dtype, int], torch.Tensor] = {}
 _SVDQ_LOW_WORKSPACE_LOCK = threading.Lock()
 
@@ -562,10 +565,12 @@ class SVDQuantBypassLinear(torch.nn.Module):
         self._weight_override_source: str | None = None
         self._bypass_cache: tuple[tuple[torch.device, torch.dtype, int, int], torch.Tensor, torch.Tensor] | None = None
         self._lora_cache: dict[tuple[int, int, torch.device, torch.dtype], tuple[torch.Tensor, torch.Tensor]] = {}
+        self._compiled_lora_cache: dict[tuple[Any, ...], tuple[torch.Tensor, torch.Tensor]] = {}
 
     def _invalidate_bypass_caches(self) -> None:
         self._bypass_cache = None
         self._lora_cache.clear()
+        self._compiled_lora_cache.clear()
 
     def _sync_base_tensors_if_needed(self) -> None:
         base_mod = object.__getattribute__(self, "_base_mod")
@@ -972,6 +977,189 @@ class SVDQuantBypassLinear(torch.nn.Module):
             self._delta_sources = [s for _, s in keep_d]
         return removed
 
+    def _get_compiled_lora_cat(
+        self,
+        slc: tuple[int, int] | None,
+        items: list[tuple[torch.Tensor, torch.Tensor, float]],
+        device: torch.device,
+        dtype: torch.dtype,
+        *,
+        use_cache: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        all_on_dev = all(d.device == device and u.device == device for d, u, _ in items)
+        can_cache = bool(
+            use_cache
+            and all_on_dev
+            and not getattr(self, "_orbit_streamed_slot_bound", False)
+        )
+        ckey: tuple[Any, ...] | None = None
+        if can_cache:
+            ckey = (
+                slc,
+                device,
+                dtype,
+                tuple((int(d.data_ptr()), int(u.data_ptr()), float(s)) for d, u, s in items),
+            )
+            cached = self._compiled_lora_cache.get(ckey)
+            if cached is not None:
+                return cached
+
+        a_parts: list[torch.Tensor] = []
+        b_parts: list[torch.Tensor] = []
+        for down_raw, up_raw, eff_scale in items:
+            d = down_raw if (down_raw.device == device and down_raw.dtype == dtype) else down_raw.to(device=device, dtype=dtype)
+            u = up_raw if (up_raw.device == device and up_raw.dtype == dtype) else up_raw.to(device=device, dtype=dtype)
+            a_parts.append(d.t())
+            b_parts.append((u if eff_scale == 1.0 else (u * float(eff_scale))).t())
+        a_cat_t = torch.cat(a_parts, dim=1)
+        b_cat_t = torch.cat(b_parts, dim=0)
+        if can_cache and ckey is not None:
+            if len(self._compiled_lora_cache) >= 16:
+                self._compiled_lora_cache.clear()
+            self._compiled_lora_cache[ckey] = (a_cat_t, b_cat_t)
+        return a_cat_t, b_cat_t
+
+    def compile_lora_adapters(
+        self,
+        *,
+        mode: Literal["exact_concat", "qr_svd_compress"] = "exact_concat",
+        max_rel_error: float = 1e-2,
+        max_rank: int | None = None,
+        source: str | None = None,
+    ) -> dict[str, Any]:
+        """Compile stacked LoRA branches on this layer via exact concatenation and optional guarded QR-SVD compression."""
+        if mode not in ("exact_concat", "qr_svd_compress"):
+            raise ValueError(f"Unsupported multi-LoRA compile mode={mode!r}")
+        if not self._lora_adapters:
+            return {
+                "compiled": False,
+                "compressed": False,
+                "skipped_guard": 0,
+                "adapters_before": 0,
+                "adapters_after": 0,
+                "rank_before": 0,
+                "rank_after": 0,
+                "bytes_before": 0,
+                "bytes_after": 0,
+                "max_rel_error": 0.0,
+            }
+
+        srcs = (
+            list(self._lora_sources)
+            if len(self._lora_sources) == len(self._lora_adapters)
+            else ["orbit"] * len(self._lora_adapters)
+        )
+        matched: list[tuple[tuple[torch.Tensor, torch.Tensor, float, tuple[int, int] | None], str]] = []
+        preserved: list[tuple[tuple[torch.Tensor, torch.Tensor, float, tuple[int, int] | None], str]] = []
+        for entry, src in zip(self._lora_adapters, srcs):
+            if source is None or src == str(source):
+                matched.append((entry, src))
+            else:
+                preserved.append((entry, src))
+
+        if not matched:
+            return {
+                "compiled": False,
+                "compressed": False,
+                "skipped_guard": 0,
+                "adapters_before": len(self._lora_adapters),
+                "adapters_after": len(self._lora_adapters),
+                "rank_before": sum(int(e[0].shape[0]) for e in self._lora_adapters),
+                "rank_after": sum(int(e[0].shape[0]) for e in self._lora_adapters),
+                "bytes_before": sum(int(e[0].numel() * e[0].element_size() + e[1].numel() * e[1].element_size()) for e in self._lora_adapters),
+                "bytes_after": sum(int(e[0].numel() * e[0].element_size() + e[1].numel() * e[1].element_size()) for e in self._lora_adapters),
+                "max_rel_error": 0.0,
+            }
+
+        adapters_before = len(self._lora_adapters)
+        rank_before = sum(int(e[0].shape[0]) for e in self._lora_adapters)
+        bytes_before = sum(int(e[0].numel() * e[0].element_size() + e[1].numel() * e[1].element_size()) for e in self._lora_adapters)
+
+        grouped: dict[tuple[int, int] | None, list[tuple[tuple[torch.Tensor, torch.Tensor, float, tuple[int, int] | None], str]]] = {}
+        for entry, src in matched:
+            if float(entry[2]) == 0.0:
+                continue
+            grouped.setdefault(entry[3], []).append((entry, src))
+
+        compiled_list: list[tuple[tuple[torch.Tensor, torch.Tensor, float, tuple[int, int] | None], str]] = list(preserved)
+        did_compile = False
+        did_compress = False
+        skipped_guard = 0
+        layer_max_rel_err = 0.0
+
+        for slc, items in grouped.items():
+            if len(items) == 1 and mode == "exact_concat":
+                compiled_list.append(items[0])
+                continue
+            ref_d, ref_u, _, _ = items[0][0]
+            t_dev = ref_d.device
+            t_dtype = ref_d.dtype
+            unique_srcs = {s for _, s in items}
+            merged_src = next(iter(unique_srcs)) if len(unique_srcs) == 1 else "compiled"
+            scales = [float(e[2]) for e, _ in items]
+            uniform_scale = scales[0] if all(s == scales[0] for s in scales) else None
+            down_cat = torch.cat(
+                [e[0].detach().to(device=t_dev, dtype=t_dtype) for e, _ in items], dim=0
+            ).contiguous()
+            if mode == "exact_concat" and uniform_scale is not None:
+                eff_out_scale = uniform_scale
+                up_cat = torch.cat(
+                    [e[1].detach().to(device=t_dev, dtype=t_dtype) for e, _ in items], dim=1
+                ).contiguous()
+            else:
+                eff_out_scale = 1.0
+                up_cat = torch.cat(
+                    [
+                        (e[1].detach().to(device=t_dev, dtype=t_dtype) * s)
+                        if s != 1.0
+                        else e[1].detach().to(device=t_dev, dtype=t_dtype)
+                        for (e, _), s in zip(items, scales)
+                    ],
+                    dim=1,
+                ).contiguous()
+            d_final, u_final = down_cat, up_cat
+
+            if mode == "qr_svd_compress":
+                d_comp, u_comp, rel_err, ok_comp = compress_lowrank_pair_qr_svd(
+                    down_cat, up_cat, max_rel_error=float(max_rel_error), max_rank=max_rank
+                )
+                if ok_comp:
+                    d_final, u_final = d_comp, u_comp
+                    did_compress = True
+                    did_compile = True
+                    layer_max_rel_err = max(layer_max_rel_err, float(rel_err))
+                else:
+                    if int(down_cat.shape[0]) > 1:
+                        skipped_guard += 1
+                    if len(items) == 1:
+                        compiled_list.append(items[0])
+                        continue
+                    did_compile = True
+            else:
+                did_compile = True
+
+            compiled_list.append(((d_final, u_final, eff_out_scale, slc), merged_src))
+
+        self._lora_adapters = [e for e, _ in compiled_list]
+        self._lora_sources = [s for _, s in compiled_list]
+        self._invalidate_bypass_caches()
+
+        adapters_after = len(self._lora_adapters)
+        rank_after = sum(int(e[0].shape[0]) for e in self._lora_adapters)
+        bytes_after = sum(int(e[0].numel() * e[0].element_size() + e[1].numel() * e[1].element_size()) for e in self._lora_adapters)
+        return {
+            "compiled": bool(did_compile or adapters_after != adapters_before),
+            "compressed": bool(did_compress),
+            "skipped_guard": int(skipped_guard),
+            "adapters_before": int(adapters_before),
+            "adapters_after": int(adapters_after),
+            "rank_before": int(rank_before),
+            "rank_after": int(rank_after),
+            "bytes_before": int(bytes_before),
+            "bytes_after": int(bytes_after),
+            "max_rel_error": float(layer_max_rel_err),
+        }
+
     def _apply_lora_and_delta_bypass(
         self,
         x: torch.Tensor,
@@ -988,26 +1176,54 @@ class SVDQuantBypassLinear(torch.nn.Module):
             for down_raw, up_raw, eff_scale, slc in lora_adapters:
                 if eff_scale == 0.0:
                     continue
-                if use_cache:
-                    a_t, b_t = self._get_cached_lora_pair(down_raw, up_raw, x.device, x.dtype)
-                else:
-                    a_t = down_raw.to(device=x.device, dtype=x.dtype).t()
-                    b_t = up_raw.to(device=x.device, dtype=x.dtype).t()
-                if not grad_on and len(lora_adapters) == 1:
-                    low_buf = _get_svdq_low_workspace(x.device, x.dtype, x_2d.shape[0], a_t.shape[1])
-                    h = torch.mm(x_2d, a_t, out=low_buf) if low_buf is not None else torch.mm(x_2d, a_t)
-                else:
-                    h = torch.mm(x_2d, a_t)
-                grouped.setdefault(slc, []).append((h, b_t, float(eff_scale)))
+                grouped.setdefault(slc, []).append((down_raw, up_raw, float(eff_scale)))
+            elem_bytes = int(x_2d.element_size())
+            n_tokens = int(x_2d.shape[0])
             for slc, items in grouped.items():
                 target_out = out_2d if slc is None else out_2d[:, slc[0] : slc[0] + slc[1]]
                 if len(items) == 1:
-                    h0, b0_t, s0 = items[0]
-                    target_out.addmm_(h0, b0_t, alpha=s0)
+                    d0, u0, s0 = items[0]
+                    if use_cache:
+                        a_t, b_t = self._get_cached_lora_pair(d0, u0, x.device, x.dtype)
+                    else:
+                        a_t = d0.to(device=x.device, dtype=x.dtype).t()
+                        b_t = u0.to(device=x.device, dtype=x.dtype).t()
+                    rank = int(a_t.shape[1])
+                    if (
+                        not grad_on
+                        and n_tokens > _MULTILORA_TOKEN_CHUNK
+                        and n_tokens * rank * elem_bytes > _MULTILORA_MAX_WORK_BYTES
+                    ):
+                        for start in range(0, n_tokens, _MULTILORA_TOKEN_CHUNK):
+                            end = min(start + _MULTILORA_TOKEN_CHUNK, n_tokens)
+                            h_blk = torch.mm(x_2d[start:end], a_t)
+                            target_out[start:end].addmm_(h_blk, b_t, alpha=s0)
+                    else:
+                        low_buf = (
+                            _get_svdq_low_workspace(x.device, x.dtype, n_tokens, rank)
+                            if (not grad_on and len(lora_adapters) == 1)
+                            else None
+                        )
+                        h = torch.mm(x_2d, a_t, out=low_buf) if low_buf is not None else torch.mm(x_2d, a_t)
+                        target_out.addmm_(h, b_t, alpha=s0)
                 else:
-                    h_cat = torch.cat([h * s for h, _, s in items], dim=-1)
-                    up_cat_t = torch.cat([b_t for _, b_t, _ in items], dim=0)
-                    target_out.addmm_(h_cat, up_cat_t)
+                    a_cat_t, b_cat_t = self._get_compiled_lora_cat(
+                        slc, items, x.device, x.dtype, use_cache=use_cache
+                    )
+                    sum_r = int(a_cat_t.shape[1])
+                    if (
+                        not grad_on
+                        and n_tokens > _MULTILORA_TOKEN_CHUNK
+                        and n_tokens * sum_r * elem_bytes > _MULTILORA_MAX_WORK_BYTES
+                    ):
+                        for start in range(0, n_tokens, _MULTILORA_TOKEN_CHUNK):
+                            end = min(start + _MULTILORA_TOKEN_CHUNK, n_tokens)
+                            h_blk = torch.mm(x_2d[start:end], a_cat_t)
+                            target_out[start:end].addmm_(h_blk, b_cat_t)
+                    else:
+                        low_buf = _get_svdq_low_workspace(x.device, x.dtype, n_tokens, sum_r) if not grad_on else None
+                        h_cat = torch.mm(x_2d, a_cat_t, out=low_buf) if low_buf is not None else torch.mm(x_2d, a_cat_t)
+                        target_out.addmm_(h_cat, b_cat_t)
         for dw_raw, db_raw, eff_scale, slc in delta_adapters:
             if eff_scale == 0.0:
                 continue
@@ -2305,4 +2521,171 @@ def fuse_svdquant_bypass_lora(
         min_cos=round(min_cos, 6),
         mean_rel_l2=round(mean_rel_l2, 6),
         cleared_adapters=cleared_adapters,
+    )
+
+
+@dataclass(frozen=True)
+class MultiLoRACompileReport:
+    mode: str
+    layers_visited: int
+    layers_compiled: int
+    layers_compressed: int
+    layers_skipped_error_guard: int
+    total_adapters_before: int
+    total_adapters_after: int
+    total_rank_before: int
+    total_rank_after: int
+    total_bytes_before: int
+    total_bytes_after: int
+    max_rel_error: float
+
+
+def compress_lowrank_pair_qr_svd(
+    down_cat: torch.Tensor,
+    up_cat: torch.Tensor,
+    *,
+    max_rel_error: float = 1e-2,
+    max_rank: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, float, bool]:
+    """Narrow QR + small ``r x r`` SVD low-rank re-compression with strict Frobenius tail error guard."""
+    if down_cat.ndim != 2 or up_cat.ndim != 2:
+        raise ValueError(f"Expected 2D factors, got down={tuple(down_cat.shape)}, up={tuple(up_cat.shape)}")
+    r_in = int(down_cat.shape[0])
+    if r_in <= 1 or int(up_cat.shape[1]) != r_in:
+        return down_cat, up_cat, 0.0, False
+    if float(max_rel_error) < 0.0:
+        raise ValueError(f"max_rel_error must be >= 0, got {max_rel_error}")
+    if max_rank is not None and int(max_rank) <= 0:
+        raise ValueError(f"max_rank must be positive, got {max_rank}")
+
+    with torch.no_grad():
+        b_f = up_cat.detach().to(dtype=torch.float32)
+        a_tf = down_cat.detach().to(dtype=torch.float32).t()
+        q_b, r_b = torch.linalg.qr(b_f, mode="reduced")
+        q_a, r_a = torch.linalg.qr(a_tf, mode="reduced")
+        core = r_b @ r_a.t()
+        total_sq = float((core * core).sum().item())
+        if total_sq <= 1e-24:
+            z_d = torch.zeros((1, int(down_cat.shape[1])), device=down_cat.device, dtype=down_cat.dtype)
+            z_u = torch.zeros((int(up_cat.shape[0]), 1), device=up_cat.device, dtype=up_cat.dtype)
+            return z_d, z_u, 0.0, True
+
+        u_mat, s_vals, vh_mat = torch.linalg.svd(core, full_matrices=False)
+        r_eff = int(s_vals.shape[0])
+        cap_k = min(r_eff, r_in - 1)
+        if max_rank is not None:
+            cap_k = min(cap_k, int(max_rank))
+        if cap_k < 1:
+            return down_cat, up_cat, 0.0, False
+
+        s_sq = s_vals * s_vals
+        chosen_k: int | None = None
+        chosen_err = 0.0
+        for k in range(1, cap_k + 1):
+            tail_sq = float(s_sq[k:].sum().item()) if k < r_eff else 0.0
+            rel_err = math.sqrt(max(0.0, tail_sq) / total_sq)
+            if rel_err <= float(max_rel_error):
+                chosen_k = k
+                chosen_err = rel_err
+                break
+        if chosen_k is None:
+            return down_cat, up_cat, 0.0, False
+
+        s_sqrt = torch.sqrt(s_vals[:chosen_k].clamp_min(0.0))
+        up_new = (
+            ((q_b @ u_mat[:, :chosen_k]) * s_sqrt.unsqueeze(0))
+            .to(device=up_cat.device, dtype=up_cat.dtype)
+            .contiguous()
+        )
+        down_new = (
+            ((vh_mat[:chosen_k, :] @ q_a.t()) * s_sqrt.unsqueeze(1))
+            .to(device=down_cat.device, dtype=down_cat.dtype)
+            .contiguous()
+        )
+        return down_new, up_new, float(chosen_err), True
+
+
+def _compile_model_multilora_unlocked(
+    model_patcher_or_dm: Any,
+    *,
+    mode: Literal["exact_concat", "qr_svd_compress"] = "exact_concat",
+    max_rel_error: float = 1e-2,
+    max_rank: int | None = None,
+    source: str | None = None,
+) -> MultiLoRACompileReport:
+    dm = getattr(getattr(model_patcher_or_dm, "model", model_patcher_or_dm), "diffusion_model", model_patcher_or_dm)
+    if hasattr(dm, "diffusion_model"):
+        dm = dm.diffusion_model
+
+    visited = 0
+    compiled = 0
+    compressed = 0
+    skipped_guard = 0
+    ab_sum = 0
+    aa_sum = 0
+    rb_sum = 0
+    ra_sum = 0
+    bb_sum = 0
+    ba_sum = 0
+    max_err = 0.0
+
+    with torch.no_grad():
+        for mod in dm.modules():
+            if not isinstance(mod, SVDQuantBypassLinear) or not mod._lora_adapters:
+                continue
+            visited += 1
+            res = mod.compile_lora_adapters(
+                mode=mode,
+                max_rel_error=float(max_rel_error),
+                max_rank=max_rank,
+                source=source,
+            )
+            if res["compiled"]:
+                compiled += 1
+            if res["compressed"]:
+                compressed += 1
+            skipped_guard += int(res["skipped_guard"])
+            ab_sum += int(res["adapters_before"])
+            aa_sum += int(res["adapters_after"])
+            rb_sum += int(res["rank_before"])
+            ra_sum += int(res["rank_after"])
+            bb_sum += int(res["bytes_before"])
+            ba_sum += int(res["bytes_after"])
+            max_err = max(max_err, float(res["max_rel_error"]))
+
+    if compiled > 0:
+        dm._orbit_weight_epoch = int(getattr(dm, "_orbit_weight_epoch", 0)) + 1
+
+    return MultiLoRACompileReport(
+        mode=str(mode),
+        layers_visited=visited,
+        layers_compiled=compiled,
+        layers_compressed=compressed,
+        layers_skipped_error_guard=skipped_guard,
+        total_adapters_before=ab_sum,
+        total_adapters_after=aa_sum,
+        total_rank_before=rb_sum,
+        total_rank_after=ra_sum,
+        total_bytes_before=bb_sum,
+        total_bytes_after=ba_sum,
+        max_rel_error=float(max_err),
+    )
+
+
+@_adapter_edit
+def compile_model_multilora(
+    model_patcher_or_dm: Any,
+    *,
+    mode: Literal["exact_concat", "qr_svd_compress"] = "exact_concat",
+    max_rel_error: float = 1e-2,
+    max_rank: int | None = None,
+    source: str | None = None,
+) -> MultiLoRACompileReport:
+    """Compile stacked LoRA adapters across all ``SVDQuantBypassLinear`` layers."""
+    return _compile_model_multilora_unlocked(
+        model_patcher_or_dm,
+        mode=mode,
+        max_rel_error=max_rel_error,
+        max_rank=max_rank,
+        source=source,
     )
