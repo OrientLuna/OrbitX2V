@@ -2,6 +2,16 @@
 
 All notable changes to **OrbitX2V (`orbit-x2v`)** are documented in this file.
 
+## [0.5.7] - 2026-12-16
+
+### Added & Improved
+- Unified canonical key resolution, checkpoint inspection, and two-stage strict load auditing (`audit_status`, `strict_ok`, `missing_keys`, `unexpected_keys`).
+- Added tight host-RAM unload eviction helpers (`should_evict_weights_on_unload`, `evict_module_weights_to_meta`), persistent tensor/storage deduplication, idempotent `FixedSlotBlockStreamer.close()`, and Wan2.2 dual-expert host-eviction guard.
+- Upgraded `VaceHintStepCache` to `c_skip`-only 3-tier preallocated storage (`gpu` / `cpu_pinned` / `bypass`) with async CUDA events and skipped warmup/cooldown stores (`2.27×` measured E2E speedup on `21f` Wan2.2 Fun-VACE SVDQ).
+- Added multi-LoRA `exact_concat` compilation, token-chunking, QR-SVD rank compression, and adapter VRAM overhead accounting.
+
+[Release notes](docs/RELEASE_NOTES_v0.5.7.md) · [中文说明](docs/RELEASE_NOTES_v0.5.7_zh.md)
+
 ## [0.5.5] - 2026-12-15
 
 Aligned the PyPI version with ComfyUI-OrbitX2V 0.5.5. Runtime behavior and dependencies are unchanged from 0.5.4.1.
