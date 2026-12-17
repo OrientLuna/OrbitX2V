@@ -7,7 +7,7 @@
 ### 核心架构变更
 - **显式驻留所有权与路由（`dense/residency.py`、`dense/stage_admission.py`）**：新增 `ownership_mode`（`"auto"` / `"native"` / `"streamed"`）、`resolve_residency_ownership()` 及真实的 `residency_owner` 上报（`comfy_model_patcher`、`comfy_aimdo` 或 `orbit_streamer`）。显存充裕时直接委托 ComfyUI 原生托管；显存受限时再启用 OrbitX2V 2-slot 异步块流式引擎（`disable_dynamic=True`）。
 - **显存 / 宿主内存独立预算（`dense/residency.py`）**：新增宿主内存预算与紧凑 RAM 准入工具（`plan_host_ram_budget()`、`measure_host_memory()`、`estimate_streamed_host_peak_bytes()`、`estimate_full_model_bytes()`），输出 `estimated_vram_peak_mib`、`estimated_host_peak_mib` 与 `orbit_streamer_host_peak_mib`（原生 ComfyUI 托管路径下 `estimated_host_peak_mib` 为 `null`，避免混淆）。
-- **单次磁盘加载旁路（`dense/residency.py`）**：`inspect_checkpoint_residency_header()` 在实例化权重前通过文件头预判需求，使 `auto` 路由在单次读取内完成决策（`load_calls == 1`）。
+- **单次完整权重加载旁路（`dense/residency.py`）**：`inspect_checkpoint_residency_header()` 在实例化权重前通过文件头预判需求，使 `auto` 路由仅加载一次完整权重即可完成决策（`load_calls == 1`）。
 - **原生 Patcher 与异常清理探针（`dense/residency.py`）**：`probe_native_patcher_layout()` 实测覆盖 `bfloat16`、`TensorCoreFP8Layout`、`AsymW4A8Int8Layout`（`max_diff = 0.0`）以及 forward 抛出异常后的零残留清理（`post_unload_alloc_delta_bytes = 0`）。
 
 ### 多显卡真机实测结果

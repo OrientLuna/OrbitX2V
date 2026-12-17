@@ -747,8 +747,21 @@ def probe_native_patcher_layout(
             "peak_alloc_bytes": peak_alloc,
             "post_unload_alloc_delta_bytes": post_delta,
         }
-    max_diff = float((ref_out - out2).abs().max().item()) if ref_out.numel() > 0 else 0.0
-    ok = bool(torch.allclose(ref_out, out2, rtol=float(rtol), atol=float(atol)))
+    try:
+        max_diff = float((ref_out - out2).abs().max().item()) if ref_out.numel() > 0 else 0.0
+        ok = bool(torch.allclose(ref_out, out2, rtol=float(rtol), atol=float(atol)))
+    except Exception as exc:
+        err_msg = f"{type(exc).__name__}: {exc}"
+        exc.__traceback__ = None
+        return {
+            "ok": False,
+            "max_diff": None,
+            "error": err_msg,
+            "device": str(target_dev),
+            "patcher": patcher_used,
+            "peak_alloc_bytes": peak_alloc,
+            "post_unload_alloc_delta_bytes": post_delta,
+        }
     return {
         "ok": ok,
         "max_diff": max_diff,
