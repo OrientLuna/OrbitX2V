@@ -213,21 +213,54 @@ def test_plan_memory_budget_scenarios_and_defensive_inputs() -> None:
     assert p_zero.estimated_vram_peak_bytes >= 0
     assert p_zero.reason == "no_partitioned_blocks"
 
+    # 6. Known exhausted vram_available_bytes=0 must NEVER be overwritten by vram_cap_bytes
+    p_exhausted = plan_memory_budget(
+        fixed_bytes=0,
+        block_bytes=[1 * GIB],
+        vram_available_bytes=0,
+        host_available_bytes=16 * GIB,
+        activation_reserve_bytes=512 * MIB,
+        vram_cap_bytes=10 * GIB,
+    )
+    assert p_exhausted.vram_budget_bytes == 0
+    assert p_exhausted.recommended_keep_gpu_blocks == 0
+    assert p_exhausted.reason == "minimal_keep_exceeds_vram"
+
+    p_unknown = plan_memory_budget(
+        fixed_bytes=0,
+        block_bytes=[1 * GIB],
+        vram_available_bytes=None,
+        host_available_bytes=None,
+        activation_reserve_bytes=512 * MIB,
+        vram_cap_bytes=10 * GIB,
+    )
+    assert p_unknown.vram_budget_bytes == 10 * GIB
+    assert p_unknown.recommended_keep_gpu_blocks == 1
+    assert p_unknown.reason == "resident_fits_vram"
+    assert p_unknown.allow_pinned_staging is True
+    assert p_unknown.host_tight_evict_on_unload is False
+
 
 def test_probe_native_patcher_layout_cpu_parity_and_failure() -> None:
-    """Verify isolated single-block native capability probe detects parity and captures broken modules."""
-    torch.manual_seed(0)
-    fixed_lin = torch.nn.Linear(8, 8)
-    sample = torch.randn(2, 8)
-
+    """Verify isolated single-block native capability probe detects parity, handles random factories, and rejects unavailable Comfy."""
     ok_res = probe_native_patcher_layout(
-        lambda: fixed_lin,
-        lambda: sample,
+        lambda: torch.nn.Linear(8, 8),
+        lambda: torch.randn(2, 8),
         device="cpu",
     )
     assert ok_res["ok"] is True
     assert ok_res["max_diff"] == 0.0
     assert ok_res["error"] is None
+
+    unavail_res = probe_native_patcher_layout(
+        lambda: torch.nn.Linear(4, 4),
+        lambda: torch.randn(1, 4),
+        device="cpu",
+        use_comfy_patcher=True,
+    )
+    assert unavail_res["ok"] is False
+    assert unavail_res["patcher"] == "unavailable"
+    assert "ImportError" in str(unavail_res["error"])
 
     class _CorruptOnCpuReload(torch.nn.Module):
         def __init__(self) -> None:
@@ -245,10 +278,9 @@ def test_probe_native_patcher_layout_cpu_parity_and_failure() -> None:
         def forward(self, x: torch.Tensor) -> torch.Tensor:
             return self.lin(x)
 
-    shared_bad = _CorruptOnCpuReload()
     bad_res = probe_native_patcher_layout(
-        lambda: shared_bad,
-        lambda: sample,
+        _CorruptOnCpuReload,
+        lambda: torch.randn(2, 8),
         device="cpu",
     )
     assert bad_res["ok"] is False

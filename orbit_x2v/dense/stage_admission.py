@@ -189,8 +189,8 @@ def plan_memory_budget(
     *,
     fixed_bytes: int,
     block_bytes: Sequence[int],
-    vram_available_bytes: int,
-    host_available_bytes: int,
+    vram_available_bytes: int | None,
+    host_available_bytes: int | None,
     activation_reserve_bytes: int,
     workspace_reserve_bytes: int = 512 * MIB,
     overlap_reserve_bytes: int = 0,
@@ -205,21 +205,22 @@ def plan_memory_budget(
     fx = max(0, int(fixed_bytes))
     blk_b = [max(0, int(x)) for x in block_bytes]
     n_blocks = len(blk_b)
-    vram_avail = max(0, int(vram_available_bytes))
-    host_avail = max(0, int(host_available_bytes))
+    vram_known = vram_available_bytes is not None
+    vram_avail = 0 if not vram_known else max(0, int(vram_available_bytes))  # type: ignore[arg-type]
+    host_known = host_available_bytes is not None
+    host_avail = 0 if not host_known else max(0, int(host_available_bytes))  # type: ignore[arg-type]
     act_b = max(0, int(activation_reserve_bytes))
     ws_b = max(0, int(workspace_reserve_bytes))
     ov_b = max(0, int(overlap_reserve_bytes))
     host_hr = max(0, int(host_headroom_bytes))
     dual_ov = max(0, int(dual_expert_overlap_bytes))
 
-    if is_unified_memory:
-        eff_budget = host_avail
-    else:
-        eff_budget = vram_avail
+    raw_budget = (host_avail if host_known else None) if is_unified_memory else (vram_avail if vram_known else None)
     if vram_cap_bytes is not None and int(vram_cap_bytes) > 0:
         cap = int(vram_cap_bytes)
-        eff_budget = min(eff_budget, cap) if eff_budget > 0 else cap
+        eff_budget = cap if raw_budget is None else min(raw_budget, cap)
+    else:
+        eff_budget = 0 if raw_budget is None else raw_budget
 
     weight_budget = max(0, eff_budget - act_b - ws_b - ov_b)
     total_model_bytes = fx + sum(blk_b)
@@ -265,8 +266,8 @@ def plan_memory_budget(
             eff_pinned = (2 * max_stream_blk) if is_streaming else 0
 
     est_host = offloaded + eff_pinned + dual_ov
-    allow_pinned = (host_avail <= 0) or (host_avail >= (est_host + host_hr // 2))
-    host_tight = (not is_unified_memory) and (host_avail > 0) and ((total_model_bytes + host_hr) > host_avail)
+    allow_pinned = (not host_known) or (host_avail >= (est_host + host_hr // 2))
+    host_tight = (not is_unified_memory) and host_known and ((total_model_bytes + host_hr) > host_avail)
     return MemoryBudgetPlan(
         recommended_keep_gpu_blocks=int(rec_k),
         estimated_vram_peak_bytes=int(est_vram),
