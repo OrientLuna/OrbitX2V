@@ -748,6 +748,8 @@ def probe_native_patcher_layout(
             "post_unload_alloc_delta_bytes": post_delta,
         }
     try:
+        if tuple(ref_out.shape) != tuple(out2.shape):
+            raise RuntimeError(f"Output shape mismatch: {tuple(ref_out.shape)} vs {tuple(out2.shape)}")
         max_diff = float((ref_out - out2).abs().max().item()) if ref_out.numel() > 0 else 0.0
         ok = bool(torch.allclose(ref_out, out2, rtol=float(rtol), atol=float(atol)))
     except Exception as exc:

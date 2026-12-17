@@ -329,7 +329,7 @@ def test_probe_native_patcher_layout_cpu_parity_and_failure() -> None:
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
             self._calls += 1
-            return torch.ones((1, 4 if self._calls == 1 else 6), dtype=torch.float32)
+            return torch.ones((1, 4) if self._calls == 1 else (4,), dtype=torch.float32)
 
     mismatch_res = probe_native_patcher_layout(
         _ShapeMismatchOnReload,
@@ -338,7 +338,7 @@ def test_probe_native_patcher_layout_cpu_parity_and_failure() -> None:
     )
     assert mismatch_res["ok"] is False
     assert mismatch_res["max_diff"] is None
-    assert "RuntimeError:" in str(mismatch_res["error"])
+    assert "Output shape mismatch:" in str(mismatch_res["error"])
 
 
 def test_deterministic_residency_and_fault_simulation_sequence() -> None:
