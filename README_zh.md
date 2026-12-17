@@ -1,12 +1,12 @@
-# OrbitX2V (`orbit-x2v`) · `v0.5.8`
+# OrbitX2V (`orbit-x2v`) · `v0.6.0`
 
 [English](README.md) | **简体中文**
 
 > 面向消费级显卡、工作站、大容量统一内存及多卡环境的视频与音视频扩散推理引擎。
 
-- **开箱即用的硬件与后端自适应**：`orbit-x2v probe` 自动探测加速卡、实时可用显存/`cgroup` 余量与存储介质（`HDD`/`SSD`），结合实时 `comfy_kitchen` 后端查询与 CUDA OOM 安全检查点，自动匹配全常驻、单拷贝 2 槽流式、`comfy_aimdo` 协同或异构多卡策略。
+- **开箱即用的硬件与所有权自适应**：`orbit-x2v probe` 自动探测加速卡、实时可用显存/`cgroup` 余量与存储介质（`HDD`/`SSD`），配合显式 `ownership_mode` 路由（`auto` / `native` / `streamed`）、显存与宿主内存拆分预算及文件头单次完整权重加载旁路，自动匹配 ComfyUI 原生 `ModelPatcher`/`aimdo` 托管、单拷贝 2 槽流式或异构多卡策略。
 - **模型与硬件**  下表按模型列出实测配置。显存需求随权重、分辨率、帧数和卸载策略变化。
-- **运行环境**  推理使用 **CUDA**。MoE 通过对应模型的适配器运行。支持的量化层可直接挂载 LoRA，无需重新打包权重。参见 [ComfyUI 节点](https://github.com/OrientLuna/ComfyUI-OrbitX2V)、[兼容矩阵](docs/COMPATIBILITY_MATRIX_zh.md)和 [v0.5.8 更新说明](docs/RELEASE_NOTES_v0.5.8_zh.md)。
+- **运行环境**  推理使用 **CUDA**。MoE 通过对应模型的适配器运行。支持的量化层可直接挂载 LoRA，无需重新打包权重。参见 [ComfyUI 节点](https://github.com/OrientLuna/ComfyUI-OrbitX2V)、[兼容矩阵](docs/COMPATIBILITY_MATRIX_zh.md)和 [v0.6.0 更新说明](docs/RELEASE_NOTES_v0.6.0_zh.md)。
 
 ---
 
@@ -96,7 +96,7 @@ ComfyUI 画布节点、配套公开权重自动发现（`Lakonik/pi-H3` 与 `Qwe
 - [`docs/COMPATIBILITY_MATRIX_zh.md`](docs/COMPATIBILITY_MATRIX_zh.md)（[EN](docs/COMPATIBILITY_MATRIX.md)）— 真实显卡 E2E 已闭环模型、编码器与算子兼容矩阵
 - [`docs/HARDWARE_MATRIX_zh.md`](docs/HARDWARE_MATRIX_zh.md)（[EN](docs/HARDWARE_MATRIX.md)）— 硬件支持列表与实测性能矩阵
 - [`docs/ARCHITECTURE_zh.md`](docs/ARCHITECTURE_zh.md)（[EN](docs/ARCHITECTURE.md)）— 引擎架构、插件机制与执行范式设计
-- [v0.5.8 更新说明](docs/RELEASE_NOTES_v0.5.8_zh.md) · [v0.5.7 更新说明](docs/RELEASE_NOTES_v0.5.7_zh.md) · [`docs/RELEASE_NOTES_v0.5.5_zh.md`](docs/RELEASE_NOTES_v0.5.5_zh.md) · [`docs/RELEASE_NOTES_v0.5.0_zh.md`](docs/RELEASE_NOTES_v0.5.0_zh.md)（[EN](docs/RELEASE_NOTES_v0.5.0.md)）· [`docs/RELEASE_NOTES_v0.4.3_zh.md`](docs/RELEASE_NOTES_v0.4.3_zh.md) · [`CHANGELOG.md`](CHANGELOG.md) — 发布说明与更新日志
+- [v0.6.0 更新说明](docs/RELEASE_NOTES_v0.6.0_zh.md) · [v0.5.8 更新说明](docs/RELEASE_NOTES_v0.5.8_zh.md) · [v0.5.7 更新说明](docs/RELEASE_NOTES_v0.5.7_zh.md) · [`docs/RELEASE_NOTES_v0.5.5_zh.md`](docs/RELEASE_NOTES_v0.5.5_zh.md) · [`docs/RELEASE_NOTES_v0.5.0_zh.md`](docs/RELEASE_NOTES_v0.5.0_zh.md)（[EN](docs/RELEASE_NOTES_v0.5.0.md)）· [`docs/RELEASE_NOTES_v0.4.3_zh.md`](docs/RELEASE_NOTES_v0.4.3_zh.md) · [`CHANGELOG.md`](CHANGELOG.md) — 发布说明与更新日志
 - [`docs/FRAMEWORK_COMPARISON.md`](docs/FRAMEWORK_COMPARISON.md) — 第三方推理框架同口径对标测试报告
 - [`docs/DEMO_ARCHIVE_zh.md`](docs/DEMO_ARCHIVE_zh.md)（[EN](docs/DEMO_ARCHIVE.md)）· [`benchmarks/v0.3.0_baselines.json`](benchmarks/v0.3.0_baselines.json)
 
