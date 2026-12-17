@@ -485,7 +485,7 @@ def test_raw_tensor_to_meta_and_mid_eviction_continues_across_submodules() -> No
     def _trace_commit_ev(frame, event, arg):
         if frame.f_code.co_name == "commit_evict" and event == "line":
             line = linecache.getline(frame.f_code.co_filename, frame.f_lineno).strip()
-            if line == "self.reported_vram_bytes = vram_val" and not fired_commit_ev[0]:
+            if line == "self.reported_vram_bytes = max(0, int(vram_bytes))" and not fired_commit_ev[0]:
                 fired_commit_ev[0] = True
                 raise KeyboardInterrupt("trace commit_evict")
         return _trace_commit_ev
@@ -548,13 +548,14 @@ def test_raw_tensor_to_meta_and_mid_eviction_continues_across_submodules() -> No
         assert beg_ev.begin_evict() is True
         beg_ev.cancel_evict()
 
-    # R20 P1 #2: commit_evict host_val, fail_evict first _evicting=False, fail_rehydrate first _rehydrating=False.
+    # R21 P1 #1: commit_evict host_bytes interrupt still records evicted_meta, blocks leases, allows rehydrate.
+    beg_ev.commit_load("resident_streamed", vram_bytes=256, host_bytes=256)
     assert beg_ev.begin_evict() is True
     fired_host_val = [False]
     def _trace_host_val(frame, event, arg):
         if frame.f_code.co_name == "commit_evict" and event == "line":
             line = linecache.getline(frame.f_code.co_filename, frame.f_lineno).strip()
-            if line == "host_val = max(0, int(host_bytes))" and not fired_host_val[0]:
+            if line == "self.reported_host_bytes = max(0, int(host_bytes))" and not fired_host_val[0]:
                 fired_host_val[0] = True
                 raise KeyboardInterrupt("trace host_val")
         return _trace_host_val
@@ -565,7 +566,35 @@ def test_raw_tensor_to_meta_and_mid_eviction_continues_across_submodules() -> No
     finally:
         sys.settrace(None)
     assert fired_host_val == [True]
+    assert beg_ev.phase == "evicted_meta"
     assert beg_ev._evicting is False
+    with pytest.raises(RuntimeError, match="evicted_meta"):
+        with beg_ev.lease():
+            pass
+    tok_after_host_int = beg_ev.begin_rehydrate()
+    assert tok_after_host_int is not None
+    beg_ev.fail_rehydrate(token=tok_after_host_int)
+
+    # R21 P1 #2: lease() exit interrupted on `with self._lock:` still decrements active_leases cleanly.
+    beg_ev.commit_load("resident_streamed", vram_bytes=256, host_bytes=256)
+    fired_exit_lock = [False]
+    in_lease_body = [False]
+    def _trace_exit_lock(frame, event, arg):
+        if frame.f_code.co_name == "lease" and event == "line":
+            line = linecache.getline(frame.f_code.co_filename, frame.f_lineno).strip()
+            if in_lease_body[0] and line == "with self._lock:" and not fired_exit_lock[0]:
+                fired_exit_lock[0] = True
+                raise KeyboardInterrupt("trace lease exit lock")
+        return _trace_exit_lock
+    sys.settrace(_trace_exit_lock)
+    try:
+        with pytest.raises(KeyboardInterrupt, match="trace lease exit lock"):
+            with beg_ev.lease():
+                in_lease_body[0] = True
+    finally:
+        sys.settrace(None)
+    assert fired_exit_lock == [True]
+    assert beg_ev.active_leases == 0
     assert beg_ev.begin_evict() is True
     beg_ev.cancel_evict()
 
@@ -694,3 +723,48 @@ def test_custom_child_swap_error_after_fn_still_converts_in_fallback() -> None:
     assert outer.after_fn_swap.failed_once is True
     assert outer.after_fn_swap.weight.dtype == torch.float64
     assert old_after_stor() is None
+
+
+def test_custom_child_post_super_apply_attr_converts_in_fallback() -> None:
+    """R21 P1 #3: child completing super()._apply(fn) then raising swap still converts plain tensor attrs once."""
+    from orbit_x2v.dense.loader import SVDQuantBypassLinear
+
+    class _PostSuperSwapChild(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.ones(4, 4, dtype=torch.float32))
+            self.extra_tensor = torch.ones(4, 4, dtype=torch.float32)
+            self.failed_once = False
+
+        def _apply(self, fn, recurse: bool = True):
+            super()._apply(fn, recurse=recurse)
+            if not self.failed_once:
+                self.failed_once = True
+                raise RuntimeError("simulated swap error post super")
+            self.extra_tensor = fn(self.extra_tensor)
+            return self
+
+    outer = SVDQuantBypassLinear(torch.nn.Linear(4, 4, bias=False))
+    outer.post_super_swap = _PostSuperSwapChild()
+    old_w_stor = weakref.ref(outer.post_super_swap.weight.untyped_storage())
+    old_extra_stor = weakref.ref(outer.post_super_swap.extra_tensor.untyped_storage())
+
+    prev_overwrite = torch.__future__.get_overwrite_module_params_on_conversion()
+    has_swap_future = hasattr(torch.__future__, "get_swap_module_params_on_conversion")
+    prev_swap = torch.__future__.get_swap_module_params_on_conversion() if has_swap_future else False
+    torch.__future__.set_overwrite_module_params_on_conversion(True)
+    if has_swap_future:
+        torch.__future__.set_swap_module_params_on_conversion(False)
+    try:
+        outer.to(dtype=torch.float64)
+    finally:
+        torch.__future__.set_overwrite_module_params_on_conversion(prev_overwrite)
+        if has_swap_future:
+            torch.__future__.set_swap_module_params_on_conversion(prev_swap)
+
+    gc.collect()
+    assert outer.post_super_swap.failed_once is True
+    assert outer.post_super_swap.weight.dtype == torch.float64
+    assert outer.post_super_swap.extra_tensor.dtype == torch.float64
+    assert old_w_stor() is None
+    assert old_extra_stor() is None
