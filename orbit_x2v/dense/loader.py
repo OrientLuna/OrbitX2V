@@ -968,7 +968,7 @@ class SVDQuantBypassLinear(torch.nn.Module):
         applied_out_ids: set[int] = set()
         applied_out_sigs: set[tuple[Any, ...]] = set()
         slot_keys_by_id: dict[int, list[tuple[int, str, str]]] = {}
-        subtree_slots: dict[int, list[tuple[int, str, str]]] = {}
+        subtree_slots: dict[int, list[tuple[torch.nn.Module, str, str]]] = {}
         completed_slots: set[tuple[int, str, str]] = set()
         fallback_mode = False
 
@@ -999,10 +999,21 @@ class SVDQuantBypassLinear(torch.nn.Module):
                     applied_out_sigs.add(out_dsig)
             return out
 
+        def _slot_installed(sub: torch.nn.Module, kind: str, name: str) -> bool:
+            if (id(sub), kind, name) not in completed_slots:
+                return False
+            cur = sub._parameters.get(name) if kind == "param" else sub._buffers.get(name)
+            if cur is None:
+                return True
+            rec = applied_records.get(id(cur))
+            if rec is not None and rec[1] is not cur and _tensor_sig(cur) == rec[0]:
+                return False
+            return True
+
         def _fallback_apply_module(mod: torch.nn.Module) -> None:
             if mod is not self and type(mod)._apply is not torch.nn.Module._apply:
                 s_list = subtree_slots.get(id(mod), ())
-                if s_list and all(s in completed_slots for s in s_list):
+                if s_list and all(_slot_installed(sub, kind, name) for sub, kind, name in s_list):
                     sync_fn = getattr(mod, "_sync_base_tensors", None)
                     if callable(sync_fn):
                         sync_fn()
@@ -1061,15 +1072,14 @@ class SVDQuantBypassLinear(torch.nn.Module):
                     if bval is not None:
                         slot_keys_by_id.setdefault(id(bval), []).append((mod_id, "buf", bname))
                 if mod is not self and type(mod)._apply is not torch.nn.Module._apply:
-                    sub_slots: list[tuple[int, str, str]] = []
+                    sub_slots: list[tuple[torch.nn.Module, str, str]] = []
                     for sub in (mod.modules() if recurse else (mod,)):
-                        sub_id = id(sub)
                         for pname, pval in sub._parameters.items():
                             if pval is not None:
-                                sub_slots.append((sub_id, "param", pname))
+                                sub_slots.append((sub, "param", pname))
                         for bname, bval in sub._buffers.items():
                             if bval is not None:
-                                sub_slots.append((sub_id, "buf", bname))
+                                sub_slots.append((sub, "buf", bname))
                     subtree_slots[mod_id] = sub_slots
             try:
                 super()._apply(_tracked_fn, recurse=recurse)

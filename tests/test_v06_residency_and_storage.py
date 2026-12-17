@@ -500,13 +500,13 @@ def test_raw_tensor_to_meta_and_mid_eviction_continues_across_submodules() -> No
     assert beg_ev.begin_evict() is True
     beg_ev.cancel_evict()
 
-    # R19 P1 #2: sys.settrace KeyboardInterrupt on the lease() finally decrement line still decrements active_leases.
+    # R19 P1 #2: sys.settrace KeyboardInterrupt on the lease() release assignment still decrements active_leases.
     beg_ev.commit_load("resident_streamed", vram_bytes=256, host_bytes=256)
     fired_lease_dec = [False]
     def _trace_lease_dec(frame, event, arg):
         if frame.f_code.co_name == "lease" and event == "line":
             line = linecache.getline(frame.f_code.co_filename, frame.f_lineno).strip()
-            if line == "self.active_leases = max(0, self.active_leases - 1)" and not fired_lease_dec[0]:
+            if line == "self.active_leases = release_target" and not fired_lease_dec[0]:
                 fired_lease_dec[0] = True
                 raise KeyboardInterrupt("trace lease decrement")
         return _trace_lease_dec
@@ -521,6 +521,99 @@ def test_raw_tensor_to_meta_and_mid_eviction_continues_across_submodules() -> No
     assert beg_ev.active_leases == 0
     assert beg_ev.begin_evict() is True
     beg_ev.cancel_evict()
+
+    # R20 P1 #1: two concurrent leases; KeyboardInterrupt during first release must not double-decrement.
+    for target_line in ("release_target = max(0, self.active_leases - 1)", "self.active_leases = release_target"):
+        fired_two = [False]
+        def _trace_two_leases(frame, event, arg, target_line=target_line, fired_two=fired_two):
+            if frame.f_code.co_name == "lease" and event == "line":
+                line = linecache.getline(frame.f_code.co_filename, frame.f_lineno).strip()
+                if line == target_line and not fired_two[0]:
+                    fired_two[0] = True
+                    raise KeyboardInterrupt("trace two leases")
+            return _trace_two_leases
+        with beg_ev.lease():
+            assert beg_ev.active_leases == 1
+            sys.settrace(_trace_two_leases)
+            try:
+                with pytest.raises(KeyboardInterrupt, match="trace two leases"):
+                    with beg_ev.lease():
+                        assert beg_ev.active_leases == 2
+            finally:
+                sys.settrace(None)
+            assert fired_two == [True]
+            assert beg_ev.active_leases == 1
+            assert beg_ev.begin_evict() is False
+        assert beg_ev.active_leases == 0
+        assert beg_ev.begin_evict() is True
+        beg_ev.cancel_evict()
+
+    # R20 P1 #2: commit_evict host_val, fail_evict first _evicting=False, fail_rehydrate first _rehydrating=False.
+    assert beg_ev.begin_evict() is True
+    fired_host_val = [False]
+    def _trace_host_val(frame, event, arg):
+        if frame.f_code.co_name == "commit_evict" and event == "line":
+            line = linecache.getline(frame.f_code.co_filename, frame.f_lineno).strip()
+            if line == "host_val = max(0, int(host_bytes))" and not fired_host_val[0]:
+                fired_host_val[0] = True
+                raise KeyboardInterrupt("trace host_val")
+        return _trace_host_val
+    sys.settrace(_trace_host_val)
+    try:
+        with pytest.raises(KeyboardInterrupt, match="trace host_val"):
+            beg_ev.commit_evict(to_meta=True, vram_bytes=0, host_bytes=0)
+    finally:
+        sys.settrace(None)
+    assert fired_host_val == [True]
+    assert beg_ev._evicting is False
+    assert beg_ev.begin_evict() is True
+    beg_ev.cancel_evict()
+
+    assert beg_ev.begin_evict() is True
+    fired_fail_ev = [False]
+    def _trace_fail_ev(frame, event, arg):
+        if frame.f_code.co_name == "fail_evict" and event == "line":
+            line = linecache.getline(frame.f_code.co_filename, frame.f_lineno).strip()
+            if line == "self._evicting = False" and not fired_fail_ev[0]:
+                fired_fail_ev[0] = True
+                raise KeyboardInterrupt("trace fail_evict clear")
+        return _trace_fail_ev
+    sys.settrace(_trace_fail_ev)
+    try:
+        with pytest.raises(KeyboardInterrupt, match="trace fail_evict clear"):
+            beg_ev.fail_evict(vram_bytes=128, host_bytes=0)
+    finally:
+        sys.settrace(None)
+    assert fired_fail_ev == [True]
+    assert beg_ev._evicting is False
+    assert beg_ev.begin_evict() is True
+    beg_ev.cancel_evict()
+
+    reh_fail_handle = ModelResidencyHandle(torch.nn.Linear(2, 2), ownership_mode="streamed")
+    reh_fail_handle.commit_load("resident_streamed", vram_bytes=256, host_bytes=256)
+    assert reh_fail_handle.begin_evict() is True
+    reh_fail_handle.commit_evict(to_meta=True, vram_bytes=0, host_bytes=0)
+    tok_reh_fail = reh_fail_handle.begin_rehydrate()
+    assert tok_reh_fail is not None
+    fired_fail_reh = [False]
+    def _trace_fail_reh(frame, event, arg):
+        if frame.f_code.co_name == "fail_rehydrate" and event == "line":
+            line = linecache.getline(frame.f_code.co_filename, frame.f_lineno).strip()
+            if line == "self._rehydrating = False" and not fired_fail_reh[0]:
+                fired_fail_reh[0] = True
+                raise KeyboardInterrupt("trace fail_rehydrate clear")
+        return _trace_fail_reh
+    sys.settrace(_trace_fail_reh)
+    try:
+        with pytest.raises(KeyboardInterrupt, match="trace fail_rehydrate clear"):
+            reh_fail_handle.fail_rehydrate(token=tok_reh_fail)
+    finally:
+        sys.settrace(None)
+    assert fired_fail_reh == [True]
+    assert reh_fail_handle._rehydrating is False
+    tok_reh_fail2 = reh_fail_handle.begin_rehydrate()
+    assert tok_reh_fail2 is not None
+    reh_fail_handle.fail_rehydrate(token=tok_reh_fail2)
 
 
 def test_nested_svdquant_bypass_fallback_apply_syncs_and_releases_old_storage() -> None:
@@ -561,3 +654,43 @@ def test_nested_svdquant_bypass_fallback_apply_syncs_and_releases_old_storage() 
     assert outer.second_bypass.weight.dtype == torch.float64
     assert outer.second_bypass.base.weight is outer.second_bypass.weight
     assert old_child_stor() is None
+
+
+def test_custom_child_swap_error_after_fn_still_converts_in_fallback() -> None:
+    """R20 P1 #3: custom-_apply child raising swap after fn(weight) returns still converts slot in fallback."""
+    from orbit_x2v.dense.loader import SVDQuantBypassLinear
+
+    class _AfterFnSwapChild(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.ones(4, 4, dtype=torch.float32))
+            self.failed_once = False
+
+        def _apply(self, fn, recurse: bool = True):
+            if not self.failed_once:
+                self.failed_once = True
+                _ = fn(self._parameters["weight"])
+                raise RuntimeError("simulated swap error after fn")
+            return super()._apply(fn, recurse=recurse)
+
+    outer = SVDQuantBypassLinear(torch.nn.Linear(4, 4, bias=False))
+    outer.after_fn_swap = _AfterFnSwapChild()
+    old_after_stor = weakref.ref(outer.after_fn_swap.weight.untyped_storage())
+
+    prev_overwrite = torch.__future__.get_overwrite_module_params_on_conversion()
+    has_swap_future = hasattr(torch.__future__, "get_swap_module_params_on_conversion")
+    prev_swap = torch.__future__.get_swap_module_params_on_conversion() if has_swap_future else False
+    torch.__future__.set_overwrite_module_params_on_conversion(True)
+    if has_swap_future:
+        torch.__future__.set_swap_module_params_on_conversion(False)
+    try:
+        outer.to(dtype=torch.float64)
+    finally:
+        torch.__future__.set_overwrite_module_params_on_conversion(prev_overwrite)
+        if has_swap_future:
+            torch.__future__.set_swap_module_params_on_conversion(prev_swap)
+
+    gc.collect()
+    assert outer.after_fn_swap.failed_once is True
+    assert outer.after_fn_swap.weight.dtype == torch.float64
+    assert old_after_stor() is None

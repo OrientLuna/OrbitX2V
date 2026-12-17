@@ -113,6 +113,7 @@ class ModelResidencyHandle:
     def lease(self) -> Iterator["ModelResidencyHandle"]:
         """Hold an active compute/copy lease; blocks on ongoing transitions and rejects evicted_meta."""
         acquired = False
+        release_target: int | None = None
         try:
             with self._lock:
                 while self._evicting or self._rehydrating:
@@ -132,13 +133,15 @@ class ModelResidencyHandle:
         finally:
             if acquired:
                 with self._lock:
-                    decremented = False
                     try:
-                        self.active_leases = max(0, self.active_leases - 1)
-                        decremented = True
+                        release_target = max(0, self.active_leases - 1)
+                        self.active_leases = release_target
                     finally:
-                        if not decremented:
-                            self.active_leases = max(0, self.active_leases - 1)
+                        self.active_leases = (
+                            max(0, self.active_leases - 1)
+                            if release_target is None
+                            else release_target
+                        )
                         self._cond.notify_all()
 
     def commit_load(
@@ -195,46 +198,43 @@ class ModelResidencyHandle:
         """Release an active eviction claim without mutating phase or byte telemetry."""
         with self._lock:
             if self._evicting:
-                self._evicting = False
-                self._cond.notify_all()
+                try:
+                    self._evicting = False
+                finally:
+                    self._evicting = False
+                    self._cond.notify_all()
 
     def commit_evict(self, *, to_meta: bool, vram_bytes: int = 0, host_bytes: int = 0) -> None:
         """Record a completed (or partial-residual) eviction to CPU or meta and wake waiters."""
         with self._lock:
-            vram_val = max(0, int(vram_bytes))
-            host_val = max(0, int(host_bytes))
             try:
+                vram_val = max(0, int(vram_bytes))
+                host_val = max(0, int(host_bytes))
                 self.phase = "evicted_meta" if to_meta else "unloaded"
                 self.reported_vram_bytes = vram_val
                 self.reported_host_bytes = host_val
                 self.evict_deferred = False
             finally:
-                cleared = False
                 try:
                     self._evicting = False
-                    cleared = True
                 finally:
-                    if not cleared:
-                        self._evicting = False
+                    self._evicting = False
                     self._cond.notify_all()
 
     def fail_evict(self, *, vram_bytes: int, host_bytes: int) -> None:
         """Record a failed offload without lying to callers about freed VRAM."""
         with self._lock:
-            vram_val = max(0, int(vram_bytes))
-            host_val = max(0, int(host_bytes))
             try:
+                vram_val = max(0, int(vram_bytes))
+                host_val = max(0, int(host_bytes))
                 self.phase = "offload_failed"
                 self.reported_vram_bytes = vram_val
                 self.reported_host_bytes = host_val
             finally:
-                cleared = False
                 try:
                     self._evicting = False
-                    cleared = True
                 finally:
-                    if not cleared:
-                        self._evicting = False
+                    self._evicting = False
                     self._cond.notify_all()
 
     def needs_rehydrate(self) -> bool:
@@ -309,15 +309,12 @@ class ModelResidencyHandle:
             try:
                 self.phase = "evicted_meta"
             finally:
-                cleared = False
                 try:
                     self._rehydrating = False
                     self._rehydrate_token = None
-                    cleared = True
                 finally:
-                    if not cleared:
-                        self._rehydrating = False
-                        self._rehydrate_token = None
+                    self._rehydrating = False
+                    self._rehydrate_token = None
                     self._cond.notify_all()
 
     def __deepcopy__(self, memo: dict[int, Any]) -> "ModelResidencyHandle":
