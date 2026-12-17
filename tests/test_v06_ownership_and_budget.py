@@ -286,6 +286,42 @@ def test_probe_native_patcher_layout_cpu_parity_and_failure() -> None:
     assert bad_res["ok"] is False
     assert bad_res["error"] is not None
 
+    class _ReusedBufferMutatesOnReload(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.buf = torch.nn.Parameter(torch.zeros(2, 4, dtype=torch.float32), requires_grad=False)
+            self._calls = 0
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            self._calls += 1
+            with torch.no_grad():
+                self.buf.fill_(float(self._calls))
+            return self.buf
+
+    buf_res = probe_native_patcher_layout(
+        _ReusedBufferMutatesOnReload,
+        lambda: torch.ones(2, 4),
+        device="cpu",
+    )
+    assert buf_res["ok"] is False
+    assert "allclose_failed" in str(buf_res["error"])
+
+    class _ErrorForward(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.lin = torch.nn.Linear(4, 4)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            raise RuntimeError("boom in forward")
+
+    err_res = probe_native_patcher_layout(
+        _ErrorForward,
+        lambda: torch.randn(1, 4),
+        device="cpu",
+    )
+    assert err_res["ok"] is False
+    assert "boom in forward" in str(err_res["error"])
+
 
 def test_deterministic_residency_and_fault_simulation_sequence() -> None:
     """Simulate deterministic budget underflow, lease deferral, failed rehydrate retry, and repeat eviction."""

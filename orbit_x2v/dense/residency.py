@@ -661,86 +661,72 @@ def probe_native_patcher_layout(
     raw2 = None
     s1 = None
     s2 = None
+    err_msg: str | None = None
+    ref_out = None
+    out2 = None
     try:
-        if use_comfy_patcher:
-            try:
-                import comfy.model_management as mm  # type: ignore
-                import comfy.model_patcher as mp_mod  # type: ignore
-            except ImportError as exc:
-                return {
-                    "ok": False,
-                    "max_diff": None,
-                    "error": f"ImportError: {exc}",
-                    "device": str(target_dev),
-                    "patcher": "unavailable",
-                    "peak_alloc_bytes": 0,
-                    "post_unload_alloc_delta_bytes": 0,
-                }
-            cand_mod = module_factory()
-            sample_cpu = _move_sample(sample_input_factory(), torch.device("cpu"))
-            mp = mp_mod.ModelPatcher(cand_mod, load_device=target_dev, offload_device=torch.device("cpu"))
-            patcher_used = type(mp).__name__
-            mm.load_models_gpu([mp])
-            s1 = _move_sample(sample_cpu, target_dev)
-            raw1 = _run_forward(mp.model, s1)
-            ref_out = _first_tensor(raw1).detach().float().cpu()
-            del raw1, s1
-            raw1 = None
-            s1 = None
-            mp.unpatch_model(device_to=torch.device("cpu"), unpatch_weights=True)
-            mm.load_models_gpu([mp])
-            s2 = _move_sample(sample_cpu, target_dev)
-            raw2 = _run_forward(mp.model, s2)
-            out2 = _first_tensor(raw2).detach().float().cpu()
-            del raw2, s2
-            raw2 = None
-            s2 = None
-            mp.unpatch_model(device_to=torch.device("cpu"), unpatch_weights=True)
-            del mp
-            mp = None
-        else:
-            cand_mod = module_factory()
-            sample_cpu = _move_sample(sample_input_factory(), torch.device("cpu"))
-            cand_mod.to(target_dev)
-            s1 = _move_sample(sample_cpu, target_dev)
-            raw1 = _run_forward(cand_mod, s1)
-            ref_out = _first_tensor(raw1).detach().float().cpu()
-            del raw1, s1
-            raw1 = None
-            s1 = None
-            cand_mod.to("cpu")
-            cand_mod.to(target_dev)
-            s2 = _move_sample(sample_cpu, target_dev)
-            raw2 = _run_forward(cand_mod, s2)
-            out2 = _first_tensor(raw2).detach().float().cpu()
-            del raw2, s2
-            raw2 = None
-            s2 = None
-            cand_mod.to("cpu")
-
-        del cand_mod, sample_cpu
-        cand_mod = None
-        sample_cpu = None
-        gc.collect()
-        if is_cuda:
-            torch.cuda.synchronize(dev_idx)
-            torch.cuda.empty_cache()
-
-        max_diff = float((ref_out - out2).abs().max().item()) if ref_out.numel() > 0 else 0.0
-        ok = bool(torch.allclose(ref_out, out2, rtol=float(rtol), atol=float(atol)))
-        peak_alloc = int(torch.cuda.max_memory_allocated(dev_idx)) if is_cuda else 0
-        post_delta = (int(torch.cuda.memory_allocated(dev_idx)) - base_alloc) if is_cuda else 0
-        return {
-            "ok": ok,
-            "max_diff": max_diff,
-            "error": None if ok else f"allclose_failed(max_diff={max_diff:.6g})",
-            "device": str(target_dev),
-            "patcher": patcher_used,
-            "peak_alloc_bytes": peak_alloc,
-            "post_unload_alloc_delta_bytes": post_delta,
-        }
-    except Exception as exc:
+        try:
+            if use_comfy_patcher:
+                try:
+                    import comfy.model_management as mm  # type: ignore
+                    import comfy.model_patcher as mp_mod  # type: ignore
+                except ImportError as exc:
+                    return {
+                        "ok": False,
+                        "max_diff": None,
+                        "error": f"ImportError: {exc}",
+                        "device": str(target_dev),
+                        "patcher": "unavailable",
+                        "peak_alloc_bytes": 0,
+                        "post_unload_alloc_delta_bytes": 0,
+                    }
+                cand_mod = module_factory()
+                sample_cpu = _move_sample(sample_input_factory(), torch.device("cpu"))
+                mp = mp_mod.ModelPatcher(cand_mod, load_device=target_dev, offload_device=torch.device("cpu"))
+                patcher_used = type(mp).__name__
+                mm.load_models_gpu([mp])
+                s1 = _move_sample(sample_cpu, target_dev)
+                raw1 = _run_forward(mp.model, s1)
+                ref_out = _first_tensor(raw1).detach().float().cpu().clone()
+                del raw1, s1
+                raw1 = None
+                s1 = None
+                mp.unpatch_model(device_to=torch.device("cpu"), unpatch_weights=True)
+                mm.load_models_gpu([mp])
+                s2 = _move_sample(sample_cpu, target_dev)
+                raw2 = _run_forward(mp.model, s2)
+                out2 = _first_tensor(raw2).detach().float().cpu().clone()
+                del raw2, s2
+                raw2 = None
+                s2 = None
+                mp.unpatch_model(device_to=torch.device("cpu"), unpatch_weights=True)
+                del mp
+                mp = None
+            else:
+                cand_mod = module_factory()
+                sample_cpu = _move_sample(sample_input_factory(), torch.device("cpu"))
+                cand_mod.to(target_dev)
+                s1 = _move_sample(sample_cpu, target_dev)
+                raw1 = _run_forward(cand_mod, s1)
+                ref_out = _first_tensor(raw1).detach().float().cpu().clone()
+                del raw1, s1
+                raw1 = None
+                s1 = None
+                cand_mod.to("cpu")
+                cand_mod.to(target_dev)
+                s2 = _move_sample(sample_cpu, target_dev)
+                raw2 = _run_forward(cand_mod, s2)
+                out2 = _first_tensor(raw2).detach().float().cpu().clone()
+                del raw2, s2
+                raw2 = None
+                s2 = None
+                cand_mod.to("cpu")
+        except Exception as exc:
+            err_msg = f"{type(exc).__name__}: {exc}"
+            exc.__traceback__ = None
+    finally:
         del raw1, raw2, s1, s2, mp, cand_mod, sample_cpu
+        raw1 = raw2 = s1 = s2 = mp = cand_mod = sample_cpu = None
         gc.collect()
         if is_cuda:
             try:
@@ -748,12 +734,27 @@ def probe_native_patcher_layout(
                 torch.cuda.empty_cache()
             except Exception:
                 pass
+
+    peak_alloc = int(torch.cuda.max_memory_allocated(dev_idx)) if is_cuda else 0
+    post_delta = (int(torch.cuda.memory_allocated(dev_idx)) - base_alloc) if is_cuda else 0
+    if err_msg is not None or ref_out is None or out2 is None:
         return {
             "ok": False,
             "max_diff": None,
-            "error": f"{type(exc).__name__}: {exc}",
+            "error": err_msg or "RuntimeError: Probe did not produce outputs",
             "device": str(target_dev),
             "patcher": patcher_used,
-            "peak_alloc_bytes": int(torch.cuda.max_memory_allocated(dev_idx)) if is_cuda else 0,
-            "post_unload_alloc_delta_bytes": (int(torch.cuda.memory_allocated(dev_idx)) - base_alloc) if is_cuda else 0,
+            "peak_alloc_bytes": peak_alloc,
+            "post_unload_alloc_delta_bytes": post_delta,
         }
+    max_diff = float((ref_out - out2).abs().max().item()) if ref_out.numel() > 0 else 0.0
+    ok = bool(torch.allclose(ref_out, out2, rtol=float(rtol), atol=float(atol)))
+    return {
+        "ok": ok,
+        "max_diff": max_diff,
+        "error": None if ok else f"allclose_failed(max_diff={max_diff:.6g})",
+        "device": str(target_dev),
+        "patcher": patcher_used,
+        "peak_alloc_bytes": peak_alloc,
+        "post_unload_alloc_delta_bytes": post_delta,
+    }
