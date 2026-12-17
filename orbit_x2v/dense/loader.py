@@ -985,7 +985,6 @@ class SVDQuantBypassLinear(torch.nn.Module):
                     if cached_out is tensor or _tensor_sig(tensor) != orig_sig:
                         return tensor
                     return cached_out
-                return fn(tensor)
             orig_sig = _tensor_sig(tensor)
             out = fn(tensor)
             applied_records[tid] = (orig_sig, out)
@@ -1018,6 +1017,7 @@ class SVDQuantBypassLinear(torch.nn.Module):
                         if param.grad is not None:
                             param_applied.grad = param.grad
                     else:
+                        applied_out_ids.add(id(param))
                         continue
                 else:
                     with torch.no_grad():
@@ -1053,6 +1053,8 @@ class SVDQuantBypassLinear(torch.nn.Module):
                         mod._buffers[key] = new_b
                         if new_b is not None:
                             applied_out_ids.add(id(new_b))
+                    else:
+                        applied_out_ids.add(id(buf))
                     continue
                 new_b = _tracked_fn(buf)
                 mod._buffers[key] = new_b

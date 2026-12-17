@@ -133,8 +133,8 @@ class ModelResidencyHandle:
                     raise
             yield self
         finally:
-            if acquired:
-                try:
+            try:
+                if acquired:
                     with self._lock:
                         try:
                             release_target = max(0, self.active_leases - 1)
@@ -150,20 +150,20 @@ class ModelResidencyHandle:
                                 released = True
                             self._cond.notify_all()
                             notified = True
-                except BaseException:
-                    if not released or not notified:
-                        with self._lock:
-                            if not released:
-                                self.active_leases = (
-                                    max(0, self.active_leases - 1)
-                                    if release_target is None
-                                    else release_target
-                                )
-                                released = True
-                            if not notified:
-                                self._cond.notify_all()
-                                notified = True
-                    raise
+            except BaseException:
+                if acquired and (not released or not notified):
+                    with self._lock:
+                        if not released:
+                            self.active_leases = (
+                                max(0, self.active_leases - 1)
+                                if release_target is None
+                                else release_target
+                            )
+                            released = True
+                        if not notified:
+                            self._cond.notify_all()
+                            notified = True
+                raise
 
     def commit_load(
         self,
@@ -263,6 +263,11 @@ class ModelResidencyHandle:
                         self.phase = "evicted_meta" if to_meta else "unloaded"
                         self.evict_deferred = False
                         self._evicting = False
+                        try:
+                            self.reported_vram_bytes = max(0, int(vram_bytes))
+                            self.reported_host_bytes = max(0, int(host_bytes))
+                        except (TypeError, ValueError):
+                            pass
                         done = True
                     self._cond.notify_all()
                     notified = True
@@ -273,6 +278,11 @@ class ModelResidencyHandle:
                         self.phase = "evicted_meta" if to_meta else "unloaded"
                         self.evict_deferred = False
                         self._evicting = False
+                        try:
+                            self.reported_vram_bytes = max(0, int(vram_bytes))
+                            self.reported_host_bytes = max(0, int(host_bytes))
+                        except (TypeError, ValueError):
+                            pass
                         done = True
                     if not notified:
                         self._cond.notify_all()
@@ -297,6 +307,11 @@ class ModelResidencyHandle:
                         self.phase = "offload_failed"
                         self.evict_deferred = False
                         self._evicting = False
+                        try:
+                            self.reported_vram_bytes = max(0, int(vram_bytes))
+                            self.reported_host_bytes = max(0, int(host_bytes))
+                        except (TypeError, ValueError):
+                            pass
                         done = True
                     self._cond.notify_all()
                     notified = True
@@ -307,6 +322,11 @@ class ModelResidencyHandle:
                         self.phase = "offload_failed"
                         self.evict_deferred = False
                         self._evicting = False
+                        try:
+                            self.reported_vram_bytes = max(0, int(vram_bytes))
+                            self.reported_host_bytes = max(0, int(host_bytes))
+                        except (TypeError, ValueError):
+                            pass
                         done = True
                     if not notified:
                         self._cond.notify_all()

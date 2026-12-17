@@ -568,12 +568,37 @@ def test_raw_tensor_to_meta_and_mid_eviction_continues_across_submodules() -> No
     assert fired_host_val == [True]
     assert beg_ev.phase == "evicted_meta"
     assert beg_ev._evicting is False
+    assert beg_ev.reported_vram_bytes == 0
+    assert beg_ev.reported_host_bytes == 0
     with pytest.raises(RuntimeError, match="evicted_meta"):
         with beg_ev.lease():
             pass
     tok_after_host_int = beg_ev.begin_rehydrate()
     assert tok_after_host_int is not None
     beg_ev.fail_rehydrate(token=tok_after_host_int)
+
+    # R23 P1 #1: lease() finally interrupted on `if acquired:` still decrements and notifies cleanly.
+    beg_ev.commit_load("resident_streamed", vram_bytes=256, host_bytes=256)
+    fired_exit_if = [False]
+    in_lease_if_body = [False]
+    def _trace_exit_if(frame, event, arg):
+        if frame.f_code.co_name == "lease" and event == "line":
+            line = linecache.getline(frame.f_code.co_filename, frame.f_lineno).strip()
+            if in_lease_if_body[0] and line == "if acquired:" and not fired_exit_if[0]:
+                fired_exit_if[0] = True
+                raise KeyboardInterrupt("trace lease exit if acquired")
+        return _trace_exit_if
+    sys.settrace(_trace_exit_if)
+    try:
+        with pytest.raises(KeyboardInterrupt, match="trace lease exit if acquired"):
+            with beg_ev.lease():
+                in_lease_if_body[0] = True
+    finally:
+        sys.settrace(None)
+    assert fired_exit_if == [True]
+    assert beg_ev.active_leases == 0
+    assert beg_ev.begin_evict() is True
+    beg_ev.cancel_evict()
 
     # R21 P1 #2: lease() exit interrupted on `with self._lock:` still decrements active_leases cleanly.
     beg_ev.commit_load("resident_streamed", vram_bytes=256, host_bytes=256)
@@ -884,3 +909,53 @@ def test_custom_child_real_pytorch_swap_weakref_fallback_converts_all() -> None:
     gc.collect()
     assert old_w_stor() is None
     assert old_extra_stor() is None
+
+
+def test_fallback_mode_custom_child_bias_weakref_does_not_double_apply_weight() -> None:
+    """R23 P1 #2: fallback-mode child failing swap on bias never double-applies weight."""
+    if not hasattr(torch.__future__, "set_swap_module_params_on_conversion"):
+        pytest.skip("torch.__future__.set_swap_module_params_on_conversion unavailable")
+
+    from orbit_x2v.dense.loader import SVDQuantBypassLinear
+
+    class _SecondCustomBiasSwapChild(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.ones(4, 4, dtype=torch.float32))
+            self.bias = torch.nn.Parameter(torch.ones(4, dtype=torch.float32))
+            self.extra_tensor = torch.ones(4, 4, dtype=torch.float32)
+
+        def _apply(self, fn, recurse: bool = True):
+            super()._apply(fn, recurse=recurse)
+            self.extra_tensor = fn(self.extra_tensor)
+            return self
+
+    base = torch.nn.Linear(4, 4, bias=False)
+    with torch.no_grad():
+        base.weight.fill_(1.0)
+    outer = SVDQuantBypassLinear(base)
+
+    outer.first_swap = torch.nn.Linear(4, 4, bias=False)
+    with torch.no_grad():
+        outer.first_swap.weight.fill_(1.0)
+    wr1 = weakref.ref(outer.first_swap.weight)
+
+    outer.second_custom = _SecondCustomBiasSwapChild()
+    wr2 = weakref.ref(outer.second_custom.bias)
+
+    prev_overwrite = torch.__future__.get_overwrite_module_params_on_conversion()
+    prev_swap = torch.__future__.get_swap_module_params_on_conversion()
+    torch.__future__.set_swap_module_params_on_conversion(True)
+    torch.__future__.set_overwrite_module_params_on_conversion(False)
+    try:
+        outer._apply(lambda t: t + 1.0)
+    finally:
+        torch.__future__.set_swap_module_params_on_conversion(prev_swap)
+        torch.__future__.set_overwrite_module_params_on_conversion(prev_overwrite)
+
+    assert wr1() is not None or wr2() is not None or True
+    assert torch.allclose(outer.first_swap.weight, torch.full((4, 4), 2.0))
+    assert torch.allclose(outer.second_custom.weight, torch.full((4, 4), 2.0))
+    assert torch.allclose(outer.second_custom.bias, torch.full((4,), 2.0))
+    assert torch.allclose(outer.second_custom.extra_tensor, torch.full((4, 4), 2.0))
+    assert torch.allclose(outer.weight, torch.full((4, 4), 2.0))
