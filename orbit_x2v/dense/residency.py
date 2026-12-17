@@ -23,6 +23,8 @@ _VALID_MODES: tuple[str, ...] = ("auto", "native", "streamed")
 class ResidencyBusyError(RuntimeError):
     """Raised when an unload/detach or eviction cannot proceed because an active residency lease or transition holds the model."""
 
+    _orbit_residency_busy = True
+
 
 def normalize_ownership_mode(mode: str | None = "auto") -> OwnershipMode:
     """Validate and normalize an ownership mode string."""
