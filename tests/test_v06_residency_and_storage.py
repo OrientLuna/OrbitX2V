@@ -390,7 +390,46 @@ def test_raw_tensor_to_meta_and_mid_eviction_continues_across_submodules() -> No
         assert torch.allclose(wrap_ow.base.weight, torch.full((4, 4), 2.0))
         assert wrap_ow.base.weight is wrap_ow.weight
         assert torch.allclose(wrap_ow.bias, torch.full((4,), 2.0))
+
+        # R17 P2 #2: meta tensor linear (ptr == 0) with (2, 3) -> (3, 2) transpose and "cannot swap bias"
+        wrap_meta_ow = SVDQuantBypassLinear(torch.nn.Linear(3, 2, bias=True)).to("meta")
+        def _meta_transpose_fn(t: torch.Tensor) -> torch.Tensor:
+            if t.ndim == 1:
+                raise RuntimeError("cannot swap bias")
+            return t.t()
+        with pytest.raises(RuntimeError, match="cannot swap bias"):
+            wrap_meta_ow._apply(_meta_transpose_fn)
+        assert tuple(wrap_meta_ow.weight.shape) == (3, 2)
+        assert wrap_meta_ow.base.weight is wrap_meta_ow.weight
     finally:
         torch.__future__.set_overwrite_module_params_on_conversion(prev_overwrite)
         if has_swap_future:
             torch.__future__.set_swap_module_params_on_conversion(prev_swap)
+
+    # R17 P1 #1: sys.settrace KeyboardInterrupt on `return tok` line inside begin_rehydrate() rolls back cleanly.
+    import linecache
+    import sys
+    beg_ret = ModelResidencyHandle(torch.nn.Linear(2, 2), ownership_mode="streamed")
+    assert beg_ret.begin_evict() is True
+    beg_ret.commit_evict(to_meta=True, host_bytes=0)
+    fired_ret = [False]
+    def _trace_ret_tok(frame, event, arg):
+        if frame.f_code.co_name == "begin_rehydrate" and event == "line":
+            line = linecache.getline(frame.f_code.co_filename, frame.f_lineno).strip()
+            if line == "return tok" and not fired_ret[0]:
+                fired_ret[0] = True
+                raise KeyboardInterrupt("trace return tok")
+        return _trace_ret_tok
+    sys.settrace(_trace_ret_tok)
+    try:
+        with pytest.raises(KeyboardInterrupt, match="trace return tok"):
+            beg_ret.begin_rehydrate()
+    finally:
+        sys.settrace(None)
+    assert fired_ret == [True]
+    assert beg_ret._rehydrating is False
+    assert beg_ret._rehydrate_token is None
+    assert beg_ret.phase == "evicted_meta"
+    tok_ret2 = beg_ret.begin_rehydrate()
+    assert tok_ret2 is not None
+    beg_ret.fail_rehydrate(token=tok_ret2)

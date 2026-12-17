@@ -193,26 +193,28 @@ class ModelResidencyHandle:
         with self._lock:
             return self.phase == "evicted_meta"
 
-    def begin_rehydrate(self) -> int | None:
+    def begin_rehydrate(self, *, _token_box: list[int] | None = None) -> int | None:
         """Atomically claim exclusive rehydration rights if no leases or transitions are active."""
         with self._lock:
             if self.phase != "evicted_meta" or self._rehydrating or self._evicting or self.active_leases > 0:
                 return None
             prev_next_token = self._next_token
-            claimed = False
             try:
                 tok = prev_next_token
                 self._next_token = prev_next_token + 1
                 self._rehydrate_token = tok
                 self._rehydrating = True
-                claimed = True
+                if _token_box is not None:
+                    _token_box.append(tok)
                 return tok
-            finally:
-                if not claimed:
-                    self._next_token = prev_next_token
-                    self._rehydrate_token = None
-                    self._rehydrating = False
-                    self._cond.notify_all()
+            except BaseException:
+                if _token_box is not None:
+                    _token_box.clear()
+                self._next_token = prev_next_token
+                self._rehydrate_token = None
+                self._rehydrating = False
+                self._cond.notify_all()
+                raise
 
     def commit_rehydrate(self, new_dm: Any, *, host_bytes: int = 0, token: int | None = None) -> int:
         """Publish a newly re-hydrated model instance using the exclusive active token."""
