@@ -635,12 +635,6 @@ class SVDQuantBypassLinear(torch.nn.Module):
         if getattr(base, "_prefetch", None) is not None or getattr(base, "_combined_linear", None) is not None:
             raise RuntimeError("Cannot wrap a prefetched or combined linear; unload it before attaching LoRA")
 
-    def _apply(self, fn: Callable[[torch.Tensor], torch.Tensor], recurse: bool = True):  # type: ignore[override]
-        res = super()._apply(fn, recurse=recurse)
-        self._sync_base_tensors()
-        self._invalidate_bypass_caches()
-        return res
-
     def _sync_base_tensors(self) -> None:
         base_mod = object.__getattribute__(self, "_base_mod")
         base_params = getattr(base_mod, "_parameters", None)
@@ -913,9 +907,21 @@ class SVDQuantBypassLinear(torch.nn.Module):
         self._weight_override_source = str(source)
 
     def _apply(self, fn, recurse: bool = True):
+        # PyTorch nn.Module._apply asserts non-Parameter tensors in _parameters fail on device/meta moves;
+        # detach and transform raw entries (e.g. raw Tensor or QuantizedTensor) explicitly around super()._apply.
+        raw_params: dict[str, torch.Tensor] = {}
+        for pname in list(self._parameters.keys()):
+            pval = self._parameters.get(pname)
+            if pval is not None and not isinstance(pval, torch.nn.Parameter):
+                raw_params[pname] = self._parameters.pop(pname)
         try:
             super()._apply(fn, recurse=recurse)
+            with torch.no_grad():
+                for pname, pval in raw_params.items():
+                    self._parameters[pname] = fn(pval)
         except RuntimeError as exc:
+            for pname, pval in raw_params.items():
+                self._parameters.setdefault(pname, pval)
             if "swap" not in str(exc).lower():
                 raise
             if recurse:
@@ -938,6 +944,10 @@ class SVDQuantBypassLinear(torch.nn.Module):
             for key, buf in list(self._buffers.items()):
                 if buf is not None:
                     self._buffers[key] = fn(buf)
+        except Exception:
+            for pname, pval in raw_params.items():
+                self._parameters.setdefault(pname, pval)
+            raise
         self._sync_base_tensors()
         if self._lora_adapters:
             self._lora_adapters = [

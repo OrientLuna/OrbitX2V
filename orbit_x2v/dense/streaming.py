@@ -729,6 +729,7 @@ def evict_module_weights_to_meta(mod: torch.nn.Module) -> int:
     before = measure_module_device_bytes(mod)
     freed_bytes = sum(int(v) for k, v in before.items() if k != "meta")
     meta_dev = torch.device("meta")
+    first_exc: BaseException | None = None
     for sub in mod.modules():
         for pname, p in list(sub._parameters.items()):
             if p is None:
@@ -751,14 +752,20 @@ def evict_module_weights_to_meta(mod: torch.nn.Module) -> int:
             sub._weight_override = None
         if getattr(sub, "_weight_override_source", None) is not None:
             sub._weight_override_source = None
-        if hasattr(sub, "_sync_base_tensors"):
-            sub._sync_base_tensors()
-        if hasattr(sub, "_invalidate_bypass_caches"):
-            sub._invalidate_bypass_caches()
+        for helper_name in ("_sync_base_tensors", "_invalidate_bypass_caches"):
+            helper = getattr(sub, helper_name, None)
+            if callable(helper):
+                try:
+                    helper()
+                except Exception as exc:
+                    if first_exc is None:
+                        first_exc = exc
     try:
         mod._orbit_weights_evicted = True
     except Exception:
         pass
+    if first_exc is not None:
+        raise first_exc
     return freed_bytes
 
 

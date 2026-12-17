@@ -108,18 +108,41 @@ def test_model_residency_handle_state_machine_and_leases() -> None:
     del dm1
     gc.collect()
     assert dm1_ref() is None
-    assert handle.begin_rehydrate() is True
+    assert handle.needs_rehydrate() is True
 
     # Failed rehydration leaves retryable evicted_meta state.
-    handle.fail_rehydrate()
+    tok = handle.begin_rehydrate()
+    assert tok == 0
+    assert handle.begin_rehydrate() is None  # single-winner exclusive token
+    handle.fail_rehydrate(token=tok)
     assert handle.phase == "evicted_meta"
-    assert handle.begin_rehydrate() is True
+    assert handle.needs_rehydrate() is True
 
+    tok2 = handle.begin_rehydrate()
+    assert tok2 == 0
     dm2 = _DummyDM()
-    gen = handle.commit_rehydrate(dm2, host_bytes=512 * (1024**2))
+    gen = handle.commit_rehydrate(dm2, host_bytes=512 * (1024**2), token=tok2)
     assert gen == 1
     assert handle.current_dm() is dm2
     assert handle.reported_vram_bytes == 0
+    # Stale token failure must not clobber the committed generation.
+    handle.fail_rehydrate(token=tok)
+    assert handle.generation == 1
+    assert handle.phase == "unloaded"
+
+    # begin_evict blocks concurrent leases until commit_evict releases them.
+    import threading
+    assert handle.begin_evict() is True
+    assert handle.request_evict() is False
+    lease_acquired = threading.Event()
+    def _wait_lease() -> None:
+        with handle.lease():
+            lease_acquired.set()
+    th = threading.Thread(target=_wait_lease, daemon=True)
+    th.start()
+    assert lease_acquired.wait(timeout=0.05) is False
+    handle.commit_evict(to_meta=True)
+    assert lease_acquired.wait(timeout=1.0) is True
 
     # Ownership routing decisions.
     assert resolve_ownership_mode("auto", is_quantized=False, will_stream=False) == "native"
@@ -136,3 +159,43 @@ def test_model_residency_handle_state_machine_and_leases() -> None:
     assert copied is not handle
     assert copied.current_dm() is None
     assert copied.generation == handle.generation
+
+
+def test_raw_tensor_to_meta_and_mid_eviction_continues_across_submodules() -> None:
+    """Verify `.to('meta')` on non-Parameter weights and full-tree eviction even if one sync raises."""
+    from orbit_x2v.dense.loader import SVDQuantBypassLinear
+    from orbit_x2v.dense.streaming import evict_module_weights_to_meta
+
+    base1 = torch.nn.Linear(4, 4, bias=False)
+    wrap1 = SVDQuantBypassLinear(base1)
+    raw_t = torch.full((4, 4), 2.0, dtype=torch.float32)
+    wrap1._parameters["weight"] = raw_t
+    wrap1._sync_base_tensors()
+    raw_ref = weakref.ref(raw_t)
+    raw_stor = weakref.ref(raw_t.untyped_storage())
+    del raw_t
+
+    wrap1.to("meta")
+    gc.collect()
+    assert raw_ref() is None
+    assert raw_stor() is None
+    assert wrap1._parameters["weight"].device.type == "meta"
+    assert wrap1.base._parameters["weight"].device.type == "meta"
+
+    # Even if an earlier submodule's _sync_base_tensors raises, later submodules still get evicted to meta.
+    b_early = SVDQuantBypassLinear(torch.nn.Linear(4, 4, bias=False))
+    def _boom() -> None:
+        raise RuntimeError("injected sync error")
+    b_early._sync_base_tensors = _boom  # type: ignore[method-assign]
+    b_late = torch.nn.Linear(4, 4, bias=False)
+    late_stor = weakref.ref(b_late.weight.untyped_storage())
+    root = torch.nn.Module()
+    root.early = b_early
+    root.late = b_late
+
+    with pytest.raises(RuntimeError, match="injected sync error"):
+        evict_module_weights_to_meta(root)
+    gc.collect()
+    assert getattr(root, "_orbit_weights_evicted", False) is True
+    assert b_late.weight.device.type == "meta"
+    assert late_stor() is None

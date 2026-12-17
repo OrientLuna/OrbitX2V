@@ -51,7 +51,7 @@ def resolve_ownership_mode(
 
 
 class ModelResidencyHandle:
-    """Shared residency state, generation tracking, and lease/eviction coordination across clones."""
+    """Shared residency state, generation tracking, and serialized lease/eviction/rehydrate coordination."""
 
     def __init__(
         self,
@@ -61,6 +61,7 @@ class ModelResidencyHandle:
         ownership_mode: OwnershipMode = "auto",
     ) -> None:
         self._lock = threading.RLock()
+        self._cond = threading.Condition(self._lock)
         self.weight_source: str | None = weight_source
         self.ownership_mode: OwnershipMode = normalize_ownership_mode(ownership_mode)
         self.phase: ResidencyPhase = "unloaded"
@@ -69,6 +70,8 @@ class ModelResidencyHandle:
         self.reported_host_bytes: int = 0
         self.active_leases: int = 0
         self.evict_deferred: bool = False
+        self._evicting: bool = False
+        self._rehydrating: bool = False
         self._dm_ref: weakref.ReferenceType[Any] | Any | None = None
         if dm is not None:
             self._set_dm_ref_locked(dm)
@@ -100,14 +103,17 @@ class ModelResidencyHandle:
 
     @contextmanager
     def lease(self) -> Iterator["ModelResidencyHandle"]:
-        """Hold an active compute/copy lease so concurrent unload defers eviction safely."""
+        """Hold an active compute/copy lease; blocks until ongoing eviction or rehydration completes."""
         with self._lock:
+            while self._evicting or self._rehydrating:
+                self._cond.wait()
             self.active_leases += 1
         try:
             yield self
         finally:
             with self._lock:
                 self.active_leases = max(0, self.active_leases - 1)
+                self._cond.notify_all()
 
     def commit_load(
         self,
@@ -125,23 +131,36 @@ class ModelResidencyHandle:
             self.reported_vram_bytes = max(0, int(vram_bytes))
             self.reported_host_bytes = max(0, int(host_bytes))
             self.evict_deferred = False
+            self._cond.notify_all()
 
     def request_evict(self) -> bool:
-        """Request eviction permission; defers when active compute/copy leases remain."""
+        """Snapshot whether eviction can begin without blocking active leases or transitions."""
         with self._lock:
-            if self.active_leases > 0:
+            if self.active_leases > 0 or self._evicting or self._rehydrating:
                 self.evict_deferred = True
                 return False
             self.evict_deferred = False
             return True
 
+    def begin_evict(self) -> bool:
+        """Atomically claim exclusive eviction ownership if no active leases or transitions exist."""
+        with self._lock:
+            if self.active_leases > 0 or self._evicting or self._rehydrating:
+                self.evict_deferred = True
+                return False
+            self._evicting = True
+            self.evict_deferred = False
+            return True
+
     def commit_evict(self, *, to_meta: bool, host_bytes: int = 0) -> None:
-        """Record a completed unload/eviction to CPU or meta."""
+        """Record a completed unload/eviction to CPU or meta and release waiting leaseholders."""
         with self._lock:
             self.phase = "evicted_meta" if to_meta else "unloaded"
             self.reported_vram_bytes = 0
             self.reported_host_bytes = max(0, int(host_bytes))
             self.evict_deferred = False
+            self._evicting = False
+            self._cond.notify_all()
 
     def fail_evict(self, *, vram_bytes: int, host_bytes: int) -> None:
         """Record a failed offload without lying to callers about freed VRAM."""
@@ -149,29 +168,49 @@ class ModelResidencyHandle:
             self.phase = "offload_failed"
             self.reported_vram_bytes = max(0, int(vram_bytes))
             self.reported_host_bytes = max(0, int(host_bytes))
+            self._evicting = False
+            self._cond.notify_all()
 
-    def begin_rehydrate(self) -> bool:
-        """Return whether a fresh disk re-hydration is needed for the current phase."""
+    def needs_rehydrate(self) -> bool:
+        """Return whether weights are currently evicted to meta."""
         with self._lock:
             return self.phase == "evicted_meta"
 
-    def commit_rehydrate(self, new_dm: Any, *, host_bytes: int = 0) -> int:
-        """Publish a newly re-hydrated model instance, bump generation, and return generation."""
+    def begin_rehydrate(self) -> int | None:
+        """Atomically claim single-winner rehydration rights and return the current generation token."""
         with self._lock:
+            if self.phase != "evicted_meta" or self._rehydrating or self._evicting:
+                return None
+            self._rehydrating = True
+            return self.generation
+
+    def commit_rehydrate(self, new_dm: Any, *, host_bytes: int = 0, token: int | None = None) -> int:
+        """Publish a newly re-hydrated model instance, bump generation, and wake waiters."""
+        with self._lock:
+            if token is not None and token != self.generation:
+                self._rehydrating = False
+                self._cond.notify_all()
+                return self.generation
             self._set_dm_ref_locked(new_dm)
             self.generation += 1
             self.phase = "unloaded"
             self.reported_vram_bytes = 0
             self.reported_host_bytes = max(0, int(host_bytes))
             self.evict_deferred = False
+            self._rehydrating = False
+            self._cond.notify_all()
             return self.generation
 
-    def fail_rehydrate(self) -> None:
-        """Leave residency cleanly retryable in evicted_meta when re-hydration fails."""
+    def fail_rehydrate(self, *, token: int | None = None) -> None:
+        """Leave residency cleanly retryable in evicted_meta unless superseded by a newer generation."""
         with self._lock:
+            if token is not None and token != self.generation:
+                return
             self.phase = "evicted_meta"
             self.reported_vram_bytes = 0
             self.reported_host_bytes = 0
+            self._rehydrating = False
+            self._cond.notify_all()
 
     def __deepcopy__(self, memo: dict[int, Any]) -> "ModelResidencyHandle":
         """Allow copy.deepcopy on parent modules without pickling threading.RLock."""
