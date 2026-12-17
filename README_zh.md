@@ -44,19 +44,20 @@ OrbitX2V 根据张量结构和元数据识别下列模型家族，通常无需�
 ## 快速上手
 
 ```bash
-# 1. 安装核心引擎（Ref2VA 的 w3a8_int8 需配套支持 w3a8_int8 的 ComfyUI 与 comfy-kitchen>=0.2.42）
-pip install -e ".[dense]"
-# 可选：为紧显存 Stage-1 编码器启用 bitsandbytes 4-bit NF4（未安装时自动回退零依赖 INT8）：
-# pip install -e ".[bnb]"
-# 如需运行 LingBot-30B，补充安装 sdnq：
-# pip install -e ".[lingbot]" && pip install git+https://github.com/Disty0/sdnq.git
+# 1. 安装 PyPI 正式版（源码开发可选：pip install -e ".[dense]"）
+pip install -U orbit-x2v
+# 可选扩展：[bnb] 为紧显存 Stage-1 启用 NF4，[lingbot] + sdnq 用于 LingBot-30B：
+# pip install -U "orbit-x2v[bnb]"
+# pip install -U "orbit-x2v[lingbot]" && pip install git+https://github.com/Disty0/sdnq.git
 
 # 2. 硬件探测、模型扫描与自检
 orbit-x2v probe --human
 orbit-x2v probe --scan-dir /path/to/models/minimax-h3 --human
 orbit-x2v probe --backend cpu --run-tests --human
 
-# 3. 运行 MiniMini-H3 / MiniMax-H3（>=32G 显卡可加 --resident --sage-fp8 --step-cache-thresh 0.08 提速）
+# 3. 运行 MiniMini-H3 / MiniMax-H3（常用预设还包含 minimini_h3_nvfp4_16g.json、
+#    minimini_h3_fastomni_16g.json、minimini_h3_triprism_16g.json、wan22_a14b_16g.json / 12g.json、
+#    uma_128g_h3_nvfp4_resident.json）
 orbit-x2v dense \
   --preset configs/minimini_h3_fl2va_svdq_16g.json \
   --models-dir /path/to/models/minimax-h3 \
@@ -73,17 +74,24 @@ orbit-x2v info
 orbit-x2v magi2-plan --paradigm single --vram-budget-gb 44 --activation-reserve-gb 12.0
 ```
 
-ComfyUI 画布节点、配套公开权重自动发现（`Lakonik/pi-H3` 与 `Qwen3-VL-8B` + `NicoLab28/ClipProj-MiniMax-H3`）、兼容性自动提醒（如 `Wan2.2 A14B` 须配 16 通道 `wan_2.1_vae.safetensors`）与原生 LoRA 无损旁路模板请安装：[`OrientLuna/ComfyUI-OrbitX2V`](https://github.com/OrientLuna/ComfyUI-OrbitX2V)。
+- **显存所有权与诊断（`v0.6.0`）**：加载接口提供 `ownership_mode`（`auto` / `native` / `streamed`，或环境变量 `ORBIT_COMFY_OWNERSHIP_MODE`）。`auto` 模式下通过文件头预判，仅加载一次完整权重即可自动委托 ComfyUI 原生 `ModelPatcher`/`aimdo` 或切换至 OrbitX2V 2-slot 流式引擎，并在 `schema_version = 3` 中真实上报 `residency_owner`、`estimated_vram_peak_mib` 与 `estimated_host_peak_mib`。
+- ComfyUI 画布节点、配套公开权重自动发现（`pi-H3`、`Qwen3-VL-8B` + `ClipProj`）、VAE 提醒与原生 LoRA 无损旁路请安装：[`OrientLuna/ComfyUI-OrbitX2V`](https://github.com/OrientLuna/ComfyUI-OrbitX2V)。
 
 ---
 
 ## 效果演示
 
-| 模型与场景 | 预览图 | 对比视频与亮点 |
+> 为控制 Git 仓库体积，`assets/demos/` 保留历史核心对比 MP4；`v0.6.0` 新增模型以轻量 JPG 关键帧拼图收录于 `assets/grids/`，完整视频托管在公开模型卡与 GitHub Release 附件。
+
+| 模型与场景 | 预览图 | 对比视频 / 模型卡与亮点 |
 | :--- | :---: | :--- |
-| **`MiniMini-H3-FL2VA`**（`1024×576 × 124f` 音画，`<16G`） | ![MiniMini-H3-FL2VA 打铁场景](assets/grids/minimini_h3_fl2va_blacksmith_strip.jpg) | [FL2VA vs 原版对比 MP4](assets/demos/minimini_h3_fl2va_blacksmith_compare.mp4)（`2.4 MB`）— `12.1 GiB` 显存保真锤击与火星飞溅 |
-| **`MiniMini-H3-Ref2VA`**（`1024×576 × 124f` 多图参考人声） | ![MiniMini-H3-Ref2VA 多图人声](assets/grids/minimini_h3_ref2va_speech_strip.jpg) | [Ref2VA vs 原版对比 MP4](assets/demos/minimini_h3_ref2va_speech_compare.mp4)（`1.4 MB`）— `11.5 GiB` 显存运行 33B 多图音画参考 |
-| **`MiniMini-H3-Regen2K`**（`1080p` 汉字招牌保真精修） | ![MiniMini-H3-Regen2K 汉字对比](assets/grids/minimini_h3_regen2k_hanzi_strip.jpg) | [Regen2K 三档调度对比 MP4](assets/demos/minimini_h3_regen2k_hanzi_compare.mp4)（`3.8 MB`）— 清晰保留 `居酒屋 / ラーメン / RAMEN` |
+| **`MiniMini-H3-NVFP4`**（`12.0–12.3 GiB`，Blackwell 双镜头） | ![MiniMini-H3-NVFP4 双镜头](assets/grids/minimini_h3_nvfp4_2shot_strip.jpg) | [HF `OrientLuna/MiniMini-H3-NVFP4`](https://huggingface.co/OrientLuna/MiniMini-H3-NVFP4) — RTX 5060 Ti 16G 原生 TensorCore `scaled_mm` 零回退直推 |
+| **`LTX-2.5 22B`**（`1536×896` 两阶段 `x2`，`16 GB` 独显） | ![LTX-2.5 22B 1024p](assets/grids/ltx25_22b_16g_1024p_strip.jpg) | [发布说明](docs/RELEASE_NOTES_v0.6.0_zh.md) — `keep=22/48` 两阶段超分精修端到端闭环（`11.04–11.11 GiB` 采样峰显存） |
+| **`HunyuanVideo 1.5 FP8`**（`1280×720` 图生，`16 GB` 流式） | ![HunyuanVideo 1.5 720p I2V](assets/grids/hunyuan15_720p_i2v_stream16g_strip.jpg) | [`硬件矩阵`](docs/HARDWARE_MATRIX_zh.md) — 单次加载分块流式；`20 GB+` 卡 `auto` 自动切回 `native` 原生托管 |
+| **`Wan2.2 A14B FP8`**（`832×480` 文生双专家，`16 GB` / `10 GB`） | ![Wan2.2 A14B 480p T2V](assets/grids/wan22_a14b_t2v_stream16g_strip.jpg) | [`兼容矩阵`](docs/COMPATIBILITY_MATRIX_zh.md) — 双专家卸载重加载 + `VaceHintStepCache("auto")` 实测通过物理 `10 GB` 与 `16 GB` |
+| **`MiniMini-H3-FL2VA`**（`1024×576 × 124f` 音画，`<16G`） | ![MiniMini-H3-FL2VA 打铁场景](assets/grids/minimini_h3_fl2va_blacksmith_strip.jpg) | [FL2VA vs 原版对比 MP4](assets/demos/minimini_h3_fl2va_blacksmith_compare.mp4)（`2.4 MB`）· [HF 模型](https://huggingface.co/OrientLuna/MiniMini-H3-FL2VA) |
+| **`MiniMini-H3-Ref2VA`**（`1024×576 × 124f` 多图参考人声） | ![MiniMini-H3-Ref2VA 多图人声](assets/grids/minimini_h3_ref2va_speech_strip.jpg) | [Ref2VA vs 原版对比 MP4](assets/demos/minimini_h3_ref2va_speech_compare.mp4)（`1.4 MB`）· [HF 模型](https://huggingface.co/OrientLuna/MiniMini-H3-Ref2VA) |
+| **`MiniMini-H3-Regen2K`**（`1080p` 汉字招牌保真精修） | ![MiniMini-H3-Regen2K 汉字对比](assets/grids/minimini_h3_regen2k_hanzi_strip.jpg) | [Regen2K 三档调度对比 MP4](assets/demos/minimini_h3_regen2k_hanzi_compare.mp4)（`3.8 MB`）· [HF 模型](https://huggingface.co/OrientLuna/MiniMini-H3-Regen2K) |
 | **`LingBot-30B`**（`16 GB` 显存 + 零 Swap 紧内存，3 镜头） | ![LingBot 3 镜头灯塔](assets/grids/lingbot_5060ti_16g_3shot_storyboard.jpg) | [3 镜头灯塔 MP4](assets/demos/lingbot_5060ti_16g_3shot_lighthouse.mp4)（`2.6 MB`）· [Arctic 73f](assets/demos/arctic_73f_3way_vs_orig.mp4) · [Arctic 25f](assets/demos/arctic_25f_12g_vs_orig.mp4) |
 | **`MAGI-2-114B`**（`单卡 / 双卡 48 GB` 显存，`540p` 音画） | ![MAGI-2 双卡 PP=2 网格](assets/grids/magi2_540p_dual48g_pp2_stepcache_50s.jpg) | [单卡 48G 三路对比 MP4](assets/demos/magi2_540p_single48g_3way_compare.mp4) · [双卡 PP=2 StepCache MP4](assets/demos/magi2_540p_dual48g_pp2_stepcache_50s.mp4) |
 

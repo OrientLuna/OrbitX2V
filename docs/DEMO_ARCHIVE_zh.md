@@ -1,8 +1,8 @@
-# OrbitX2V `v0.4.0` 演示素材与校验归档
+# OrbitX2V `v0.6.0` 演示素材与校验归档
 
 [English](DEMO_ARCHIVE.md) | **简体中文**
 
-本归档中的全部对比视频（`assets/demos/`）与关键帧预览图（`assets/grids/`）均在消费级显卡（物理 `16 GB` 显存独显、`<16G` 预算模拟）与工作站（`48 GB` 显存显卡）实机生成并经逐帧与音频人工检查。
+本归档中的全部对比视频（`assets/demos/`）与关键帧预览图（`assets/grids/`）均在消费级显卡（`10 GB`–`16 GB` 独显）与工作站（`20 GB`–`48 GB` 显存显卡）实机生成并经逐帧与音频人工检查。为控制 Git 仓库体积，`v0.4.0` 之后新增模型仅保留轻量 JPG 关键帧拼图于 `assets/grids/`，完整独立对比 MP4 托管在公开 HuggingFace / ModelScope 模型卡与 GitHub Release 附件中。
 
 ---
 
@@ -36,8 +36,13 @@
 
 ---
 
-## 2. 关键帧预览网格图（`assets/grids/`，共 9 张）
+## 2. 关键帧预览网格图（`assets/grids/`，共 13 张）
 
+- **`v0.6.0` 新增轻量拼图（完整 MP4 见公开模型卡 / Release 附件）**：
+  - [`minimini_h3_nvfp4_2shot_strip.jpg`](../assets/grids/minimini_h3_nvfp4_2shot_strip.jpg)（`153 KB`）— Blackwell 原生 NVFP4 双镜头对比原版 INT8-ConvRot（`16 GB` RTX 5060 Ti 上 `12.00–12.27 GiB`；[HF `OrientLuna/MiniMini-H3-NVFP4`](https://huggingface.co/OrientLuna/MiniMini-H3-NVFP4)）
+  - [`ltx25_22b_16g_1024p_strip.jpg`](../assets/grids/ltx25_22b_16g_1024p_strip.jpg)（`171 KB`）— `LTX-2.5 22B` 两阶段 `x2`（`1536×896`）于物理 `16 GB` RTX 5060 Ti（`keep=22/48`、`12G*` 预算）
+  - [`hunyuan15_720p_i2v_stream16g_strip.jpg`](../assets/grids/hunyuan15_720p_i2v_stream16g_strip.jpg)（`82 KB`）— `HunyuanVideo 1.5 FP8` `1280×720 × 25f` 图生视频 `16G` 流式生成
+  - [`wan22_a14b_t2v_stream16g_strip.jpg`](../assets/grids/wan22_a14b_t2v_stream16g_strip.jpg)（`56 KB`）— `Wan2.2 A14B FP8` `832×480 × 21f` 文生双专家 `16G` 流式生成
 - **`MiniMini-H3 v1.0`**：
   - [`minimini_h3_fl2va_blacksmith_strip.jpg`](../assets/grids/minimini_h3_fl2va_blacksmith_strip.jpg)（`368 KB`）— 打铁场景（`FL2VA v1.0` vs 原版 INT8）
   - [`minimini_h3_ref2va_speech_strip.jpg`](../assets/grids/minimini_h3_ref2va_speech_strip.jpg)（`205 KB`）— 多图人声参考对比（`Ref2VA v1.0` vs 原版 INT8）

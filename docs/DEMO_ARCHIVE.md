@@ -1,8 +1,8 @@
-# OrbitX2V `v0.4.0` Demo Showcase & Verification Archive
+# OrbitX2V `v0.6.0` Demo Showcase & Verification Archive
 
 **English** | [简体中文](DEMO_ARCHIVE_zh.md)
 
-All archived demo videos (`assets/demos/`) and keyframe contact-sheet grids (`assets/grids/`) below were generated on verified consumer (`16 GB` discrete GPU, `<16G` budget) and workstation (`48 GB` GPU) hardware and inspected frame-by-frame for visual and audio integrity.
+All archived demo videos (`assets/demos/`) and keyframe contact-sheet grids (`assets/grids/`) below were generated on verified consumer (`10 GB`–`16 GB` discrete GPU) and workstation (`20 GB`–`48 GB` GPU) hardware and inspected frame-by-frame for visual and audio integrity. To keep the Git repository lean, post-`v0.4.0` model additions store lightweight JPEG contact sheets in `assets/grids/`, while standalone MP4 comparisons are hosted on public HuggingFace/ModelScope model cards and GitHub Release assets.
 
 ---
 
@@ -36,8 +36,13 @@ All archived demo videos (`assets/demos/`) and keyframe contact-sheet grids (`as
 
 ---
 
-## 2. Keyframe Contact Sheets (`assets/grids/`, 9 sheets)
+## 2. Keyframe Contact Sheets (`assets/grids/`, 13 sheets)
 
+- **`v0.6.0` Lightweight Additions (videos on public model cards / Release assets)**:
+  - [`minimini_h3_nvfp4_2shot_strip.jpg`](../assets/grids/minimini_h3_nvfp4_2shot_strip.jpg) (`153 KB`) — Blackwell native NVFP4 FL2VA 2-Shot vs Official INT8-ConvRot (`12.00–12.27 GiB` on `16 GB` RTX 5060 Ti; [HF `OrientLuna/MiniMini-H3-NVFP4`](https://huggingface.co/OrientLuna/MiniMini-H3-NVFP4))
+  - [`ltx25_22b_16g_1024p_strip.jpg`](../assets/grids/ltx25_22b_16g_1024p_strip.jpg) (`171 KB`) — `LTX-2.5 22B` 2-stage `x2` (`1536×896`) on `16 GB` RTX 5060 Ti (`keep=22/48`, `12G*` budget)
+  - [`hunyuan15_720p_i2v_stream16g_strip.jpg`](../assets/grids/hunyuan15_720p_i2v_stream16g_strip.jpg) (`82 KB`) — `HunyuanVideo 1.5 FP8` `1280×720 × 25f` I2V streamed under `16G`
+  - [`wan22_a14b_t2v_stream16g_strip.jpg`](../assets/grids/wan22_a14b_t2v_stream16g_strip.jpg) (`56 KB`) — `Wan2.2 A14B FP8` `832×480 × 21f` T2V dual-expert streamed under `16G`
 - **`MiniMini-H3 v1.0`**:
   - [`minimini_h3_fl2va_blacksmith_strip.jpg`](../assets/grids/minimini_h3_fl2va_blacksmith_strip.jpg) (`368 KB`) — Blacksmith forge comparison (`FL2VA v1.0` vs Official INT8)
   - [`minimini_h3_ref2va_speech_strip.jpg`](../assets/grids/minimini_h3_ref2va_speech_strip.jpg) (`205 KB`) — Multi-image dialogue comparison (`Ref2VA v1.0` vs Official INT8)

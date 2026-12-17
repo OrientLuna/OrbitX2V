@@ -44,19 +44,20 @@ OrbitX2V identifies the following model families from tensor structure and metad
 ## Quick Start
 
 ```bash
-# 1. Install core package (`Ref2VA w3a8_int8` requires comfy-kitchen>=0.2.42 + w3a8_int8-capable ComfyUI)
-pip install -e ".[dense]"
-# Optional: enable bitsandbytes NF4 for tight-VRAM Stage-1 encoders (auto-falls back to zero-dep INT8 otherwise):
-# pip install -e ".[bnb]"
-# For LingBot-30B, also install the SDNQ runtime:
-# pip install -e ".[lingbot]" && pip install git+https://github.com/Disty0/sdnq.git
+# 1. Install release package (or editable source: pip install -e ".[dense]")
+pip install -U orbit-x2v
+# Optional extras: [bnb] for 4-bit Stage-1 encoders, [lingbot] + sdnq for LingBot-30B:
+# pip install -U "orbit-x2v[bnb]"
+# pip install -U "orbit-x2v[lingbot]" && pip install git+https://github.com/Disty0/sdnq.git
 
 # 2. Hardware/model inspection & self-tests
 orbit-x2v probe --human
 orbit-x2v probe --scan-dir /path/to/models/minimax-h3 --human
 orbit-x2v probe --backend cpu --run-tests --human
 
-# 3. Run MiniMini-H3 / MiniMax-H3 (add --resident --sage-fp8 --step-cache-thresh 0.08 on >=32G GPUs)
+# 3. Run MiniMini-H3 / MiniMax-H3 (additional configs: minimini_h3_nvfp4_16g.json,
+#    minimini_h3_fastomni_16g.json, minimini_h3_triprism_16g.json, wan22_a14b_16g.json / 12g.json,
+#    uma_128g_h3_nvfp4_resident.json)
 orbit-x2v dense \
   --preset configs/minimini_h3_fl2va_svdq_16g.json \
   --models-dir /path/to/models/minimax-h3 \
@@ -73,17 +74,24 @@ orbit-x2v info
 orbit-x2v magi2-plan --paradigm single --vram-budget-gb 44 --activation-reserve-gb 12.0
 ```
 
-For ComfyUI drag-and-drop nodes, automatic companion-weight discovery (`pi-H3` from `Lakonik/pi-H3`, `Qwen3-VL-8B` + `ClipProj` from `NicoLab28/ClipProj-MiniMax-H3`), compatibility hints (`Wan2.2 A14B` 16-ch `wan_2.1_vae.safetensors`), and native LoRA bypasses, install [`OrientLuna/ComfyUI-OrbitX2V`](https://github.com/OrientLuna/ComfyUI-OrbitX2V).
+- **Residency Ownership & Telemetry (`v0.6.0`)**: Loaders expose `ownership_mode` (`"auto"`, `"native"`, `"streamed"`; env override `ORBIT_COMFY_OWNERSHIP_MODE`). In `"auto"`, header-first inspection picks native ComfyUI `ModelPatcher`/`aimdo` delegation or OrbitX2V 2-slot block streaming in a single weight load, reporting `residency_owner`, `estimated_vram_peak_mib`, and `estimated_host_peak_mib` (`schema_version = 3`).
+- For ComfyUI drag-and-drop nodes, companion-weight discovery (`pi-H3`, `Qwen3-VL-8B` + `ClipProj`), VAE reminders, and native LoRA bypasses, install [`OrientLuna/ComfyUI-OrbitX2V`](https://github.com/OrientLuna/ComfyUI-OrbitX2V).
 
 ---
 
 ## Demos
 
+> Archived `v0.4.0` comparison MP4s remain in `assets/demos/`, while `v0.6.0` additions store lightweight keyframe contact sheets in `assets/grids/` with full videos hosted on public model cards and GitHub Release assets to keep Git lean.
+
 | Model & Scenario | Preview | Video & Highlights |
 | :--- | :---: | :--- |
-| **`MiniMini-H3-FL2VA`** (`1024×576 × 124f` A+V, `<16G`) | ![MiniMini-H3-FL2VA Blacksmith](assets/grids/minimini_h3_fl2va_blacksmith_strip.jpg) | [FL2VA vs Teacher MP4](assets/demos/minimini_h3_fl2va_blacksmith_compare.mp4) (`2.4 MB`) — Full-motion hammer & sparks in `12.1 GiB` VRAM |
-| **`MiniMini-H3-Ref2VA`** (`1024×576 × 124f` Multi-Image Speech) | ![MiniMini-H3-Ref2VA Speech](assets/grids/minimini_h3_ref2va_speech_strip.jpg) | [Ref2VA vs Teacher MP4](assets/demos/minimini_h3_ref2va_speech_compare.mp4) (`1.4 MB`) — 33B multimodal reference in `11.5 GiB` VRAM |
-| **`MiniMini-H3-Regen2K`** (`1080p` CJK/Hanzi Signage Refine) | ![MiniMini-H3-Regen2K Hanzi](assets/grids/minimini_h3_regen2k_hanzi_strip.jpg) | [Regen2K Schedule Compare MP4](assets/demos/minimini_h3_regen2k_hanzi_compare.mp4) (`3.8 MB`) — Preserves `居酒屋 / ラーメン / RAMEN` signage |
+| **`MiniMini-H3-NVFP4`** (`12.0–12.3 GiB`, Blackwell 2-Shot) | ![MiniMini-H3-NVFP4 2-Shot](assets/grids/minimini_h3_nvfp4_2shot_strip.jpg) | [HF `OrientLuna/MiniMini-H3-NVFP4`](https://huggingface.co/OrientLuna/MiniMini-H3-NVFP4) — Native TensorCore NVFP4 (`16 GB` RTX 5060 Ti, `scaled_mm` zero dequant fallback) |
+| **`LTX-2.5 22B`** (`1536×896` 2-Stage `x2` on `16 GB` GPU) | ![LTX-2.5 22B 1024p](assets/grids/ltx25_22b_16g_1024p_strip.jpg) | [Release Notes](docs/RELEASE_NOTES_v0.6.0.md) — Mixed/W4A8 `keep=22/48` streamed Base + `x2` Spatial Upscale + Refine (`11.04–11.11 GiB` sampled E2E) |
+| **`HunyuanVideo 1.5 FP8`** (`1280×720` I2V, `16 GB` streamed) | ![HunyuanVideo 1.5 720p I2V](assets/grids/hunyuan15_720p_i2v_stream16g_strip.jpg) | [`HARDWARE_MATRIX`](docs/HARDWARE_MATRIX.md) — Single-load block streaming; `auto` delegates `native` cleanly on `20 GB+` GPUs |
+| **`Wan2.2 A14B FP8`** (`832×480` T2V Dual-Expert, `16 GB` / `10 GB`) | ![Wan2.2 A14B 480p T2V](assets/grids/wan22_a14b_t2v_stream16g_strip.jpg) | [`COMPATIBILITY_MATRIX`](docs/COMPATIBILITY_MATRIX.md) — `host_evictions=1` + `VaceHintStepCache("auto")` verified down to physical `10 GB` & `16 GB` |
+| **`MiniMini-H3-FL2VA`** (`1024×576 × 124f` A+V, `<16G`) | ![MiniMini-H3-FL2VA Blacksmith](assets/grids/minimini_h3_fl2va_blacksmith_strip.jpg) | [FL2VA vs Teacher MP4](assets/demos/minimini_h3_fl2va_blacksmith_compare.mp4) (`2.4 MB`) · [HF Model](https://huggingface.co/OrientLuna/MiniMini-H3-FL2VA) |
+| **`MiniMini-H3-Ref2VA`** (`1024×576 × 124f` Multi-Image Speech) | ![MiniMini-H3-Ref2VA Speech](assets/grids/minimini_h3_ref2va_speech_strip.jpg) | [Ref2VA vs Teacher MP4](assets/demos/minimini_h3_ref2va_speech_compare.mp4) (`1.4 MB`) · [HF Model](https://huggingface.co/OrientLuna/MiniMini-H3-Ref2VA) |
+| **`MiniMini-H3-Regen2K`** (`1080p` CJK/Hanzi Signage Refine) | ![MiniMini-H3-Regen2K Hanzi](assets/grids/minimini_h3_regen2k_hanzi_strip.jpg) | [Regen2K Schedule Compare MP4](assets/demos/minimini_h3_regen2k_hanzi_compare.mp4) (`3.8 MB`) · [HF Model](https://huggingface.co/OrientLuna/MiniMini-H3-Regen2K) |
 | **`LingBot-30B`** (`16 GB` VRAM, zero-swap tight RAM, 3-Shot) | ![LingBot 3-Shot](assets/grids/lingbot_5060ti_16g_3shot_storyboard.jpg) | [3-Shot Lighthouse MP4](assets/demos/lingbot_5060ti_16g_3shot_lighthouse.mp4) (`2.6 MB`) · [Arctic 73f](assets/demos/arctic_73f_3way_vs_orig.mp4) · [Arctic 25f](assets/demos/arctic_25f_12g_vs_orig.mp4) |
 | **`MAGI-2-114B`** (`1×` & `2× 48 GB` GPUs, `540p` A+V) | ![MAGI-2 Dual PP=2](assets/grids/magi2_540p_dual48g_pp2_stepcache_50s.jpg) | [Single 48G 3-Way MP4](assets/demos/magi2_540p_single48g_3way_compare.mp4) · [Dual PP=2 StepCache MP4](assets/demos/magi2_540p_dual48g_pp2_stepcache_50s.mp4) |
 
