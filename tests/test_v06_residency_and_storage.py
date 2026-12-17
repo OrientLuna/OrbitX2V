@@ -98,10 +98,13 @@ def test_model_residency_handle_state_machine_and_leases() -> None:
         assert handle.evict_deferred is True
     assert handle.request_evict() is True
 
-    # Failed offload preserves honest non-zero reported bytes.
+    # Failed offload preserves honest non-zero reported bytes and rejects leases until recovered.
     handle.fail_evict(vram_bytes=4 * (1024**3), host_bytes=2 * (1024**3))
     assert handle.phase == "offload_failed"
     assert handle.reported_vram_bytes == 4 * (1024**3)
+    with pytest.raises(RuntimeError, match="offload_failed"):
+        with handle.lease():
+            pass
 
     # Complete meta eviction must release old dm weakref once external refs drop.
     dm1_ref = weakref.ref(dm1)

@@ -115,8 +115,8 @@ class ModelResidencyHandle:
         with self._lock:
             while self._evicting or self._rehydrating:
                 self._cond.wait()
-            if self.phase == "evicted_meta":
-                raise RuntimeError("Cannot lease evicted_meta model before re-hydration")
+            if self.phase in ("evicted_meta", "offload_failed"):
+                raise RuntimeError(f"Cannot lease {self.phase} model before recovery")
             self.active_leases += 1
         try:
             yield self
