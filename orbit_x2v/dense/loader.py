@@ -967,10 +967,8 @@ class SVDQuantBypassLinear(torch.nn.Module):
         applied_records: dict[int, tuple[tuple[Any, ...], Any]] = {}
         applied_out_ids: set[int] = set()
         applied_out_sigs: set[tuple[Any, ...]] = set()
-        param_keys_by_id: dict[int, list[str]] = {}
-        buf_keys_by_id: dict[int, list[str]] = {}
-        completed_param_keys: set[str] = set()
-        completed_buf_keys: set[str] = set()
+        slot_keys_by_id: dict[int, list[tuple[int, str, str]]] = {}
+        completed_slots: set[tuple[int, str, str]] = set()
         fallback_mode = False
 
         def _tracked_fn(tensor: Any) -> Any:
@@ -991,16 +989,50 @@ class SVDQuantBypassLinear(torch.nn.Module):
             orig_sig = _tensor_sig(tensor)
             out = fn(tensor)
             applied_records[tid] = (orig_sig, out)
-            for p_k in param_keys_by_id.get(tid, ()):
-                completed_param_keys.add(p_k)
-            for b_k in buf_keys_by_id.get(tid, ()):
-                completed_buf_keys.add(b_k)
+            for slot in slot_keys_by_id.get(tid, ()):
+                completed_slots.add(slot)
             if out is not None:
                 applied_out_ids.add(id(out))
                 out_dsig = _tensor_data_sig(out)
                 if out_dsig is not None:
                     applied_out_sigs.add(out_dsig)
             return out
+
+        def _fallback_apply_module(mod: torch.nn.Module) -> None:
+            if recurse:
+                for module in mod.children():
+                    _fallback_apply_module(module)
+            mod_id = id(mod)
+            for key, param in list(mod._parameters.items()):
+                if param is None:
+                    continue
+                if (mod_id, "param", key) in completed_slots:
+                    rec = applied_records.get(id(param))
+                    if rec is not None and rec[1] is not param and _tensor_sig(param) == rec[0]:
+                        param_applied = rec[1]
+                    else:
+                        continue
+                else:
+                    with torch.no_grad():
+                        param_applied = _tracked_fn(param)
+                if isinstance(param_applied, torch.nn.Parameter):
+                    mod._parameters[key] = param_applied
+                elif isinstance(param_applied, torch.Tensor):
+                    # Preserve QuantizedTensor subclasses directly or re-wrap plain tensors as Parameter
+                    mod._parameters[key] = (
+                        param_applied
+                        if type(param_applied) is not torch.Tensor
+                        else torch.nn.Parameter(param_applied, requires_grad=bool(getattr(param, "requires_grad", False)))
+                    )
+            for key, buf in list(mod._buffers.items()):
+                if buf is None:
+                    continue
+                if (mod_id, "buf", key) in completed_slots:
+                    rec = applied_records.get(id(buf))
+                    if rec is not None and rec[1] is not buf and _tensor_sig(buf) == rec[0]:
+                        mod._buffers[key] = rec[1]
+                    continue
+                mod._buffers[key] = _tracked_fn(buf)
 
         raw_params: dict[str, torch.Tensor] = {}
         apply_ok = False
@@ -1010,12 +1042,14 @@ class SVDQuantBypassLinear(torch.nn.Module):
                 if pval is not None and not isinstance(pval, torch.nn.Parameter):
                     raw_params[pname] = pval
                     self._parameters.pop(pname, None)
-            for pname, pval in self._parameters.items():
-                if pval is not None:
-                    param_keys_by_id.setdefault(id(pval), []).append(pname)
-            for bname, bval in self._buffers.items():
-                if bval is not None:
-                    buf_keys_by_id.setdefault(id(bval), []).append(bname)
+            for mod in (self.modules() if recurse else (self,)):
+                mod_id = id(mod)
+                for pname, pval in mod._parameters.items():
+                    if pval is not None:
+                        slot_keys_by_id.setdefault(id(pval), []).append((mod_id, "param", pname))
+                for bname, bval in mod._buffers.items():
+                    if bval is not None:
+                        slot_keys_by_id.setdefault(id(bval), []).append((mod_id, "buf", bname))
             try:
                 super()._apply(_tracked_fn, recurse=recurse)
             except RuntimeError as exc:
@@ -1024,39 +1058,7 @@ class SVDQuantBypassLinear(torch.nn.Module):
                 fallback_mode = True
                 for pname, pval in raw_params.items():
                     self._parameters.setdefault(pname, pval)
-                if recurse:
-                    for module in self.children():
-                        module._apply(_tracked_fn)
-                for key, param in list(self._parameters.items()):
-                    if param is None:
-                        continue
-                    if key in completed_param_keys:
-                        rec = applied_records.get(id(param))
-                        if rec is not None and rec[1] is not param and _tensor_sig(param) == rec[0]:
-                            param_applied = rec[1]
-                        else:
-                            continue
-                    else:
-                        with torch.no_grad():
-                            param_applied = _tracked_fn(param)
-                    if isinstance(param_applied, torch.nn.Parameter):
-                        self._parameters[key] = param_applied
-                    elif isinstance(param_applied, torch.Tensor):
-                        # Preserve QuantizedTensor subclasses directly or re-wrap plain tensors as Parameter
-                        self._parameters[key] = (
-                            param_applied
-                            if type(param_applied) is not torch.Tensor
-                            else torch.nn.Parameter(param_applied, requires_grad=bool(getattr(param, "requires_grad", False)))
-                        )
-                for key, buf in list(self._buffers.items()):
-                    if buf is None:
-                        continue
-                    if key in completed_buf_keys:
-                        rec = applied_records.get(id(buf))
-                        if rec is not None and rec[1] is not buf and _tensor_sig(buf) == rec[0]:
-                            self._buffers[key] = rec[1]
-                        continue
-                    self._buffers[key] = _tracked_fn(buf)
+                _fallback_apply_module(self)
             else:
                 with torch.no_grad():
                     for pname, pval in raw_params.items():
@@ -1066,10 +1068,8 @@ class SVDQuantBypassLinear(torch.nn.Module):
             applied_records.clear()
             applied_out_ids.clear()
             applied_out_sigs.clear()
-            param_keys_by_id.clear()
-            buf_keys_by_id.clear()
-            completed_param_keys.clear()
-            completed_buf_keys.clear()
+            slot_keys_by_id.clear()
+            completed_slots.clear()
             for pname, pval in raw_params.items():
                 self._parameters.setdefault(pname, pval)
             if not apply_ok:

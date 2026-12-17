@@ -112,18 +112,28 @@ class ModelResidencyHandle:
     @contextmanager
     def lease(self) -> Iterator["ModelResidencyHandle"]:
         """Hold an active compute/copy lease; blocks on ongoing transitions and rejects evicted_meta."""
-        with self._lock:
-            while self._evicting or self._rehydrating:
-                self._cond.wait()
-            if self.phase in ("evicted_meta", "offload_failed"):
-                raise RuntimeError(f"Cannot lease {self.phase} model before recovery")
-            self.active_leases += 1
+        acquired = False
         try:
+            with self._lock:
+                while self._evicting or self._rehydrating:
+                    self._cond.wait()
+                if self.phase in ("evicted_meta", "offload_failed"):
+                    raise RuntimeError(f"Cannot lease {self.phase} model before recovery")
+                prev_leases = self.active_leases
+                try:
+                    self.active_leases = prev_leases + 1
+                    acquired = True
+                except BaseException:
+                    if not acquired:
+                        self.active_leases = prev_leases
+                        self._cond.notify_all()
+                    raise
             yield self
         finally:
-            with self._lock:
-                self.active_leases = max(0, self.active_leases - 1)
-                self._cond.notify_all()
+            if acquired:
+                with self._lock:
+                    self.active_leases = max(0, self.active_leases - 1)
+                    self._cond.notify_all()
 
     def commit_load(
         self,
@@ -152,15 +162,28 @@ class ModelResidencyHandle:
             self.evict_deferred = False
             return True
 
-    def begin_evict(self) -> bool:
+    def begin_evict(self, *, _claim_box: list[bool] | None = None) -> bool:
         """Atomically claim exclusive eviction ownership if no active leases or transitions exist."""
         with self._lock:
             if self.active_leases > 0 or self._evicting or self._rehydrating:
                 self.evict_deferred = True
                 return False
-            self._evicting = True
-            self.evict_deferred = False
-            return True
+            prev_deferred = self.evict_deferred
+            claimed = False
+            try:
+                self._evicting = True
+                self.evict_deferred = False
+                if _claim_box is not None:
+                    _claim_box.append(True)
+                claimed = True
+                return claimed
+            except BaseException:
+                if _claim_box is not None:
+                    _claim_box.clear()
+                self._evicting = False
+                self.evict_deferred = prev_deferred
+                self._cond.notify_all()
+                raise
 
     def cancel_evict(self) -> None:
         """Release an active eviction claim without mutating phase or byte telemetry."""

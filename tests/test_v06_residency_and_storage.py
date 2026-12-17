@@ -391,8 +391,9 @@ def test_raw_tensor_to_meta_and_mid_eviction_continues_across_submodules() -> No
         assert wrap_ow.base.weight is wrap_ow.weight
         assert torch.allclose(wrap_ow.bias, torch.full((4,), 2.0))
 
-        # R17 P2 #2: meta tensor linear (ptr == 0) with (2, 3) -> (3, 2) transpose and "cannot swap bias"
+        # R17 P2 #2 + R18 P2 #3: meta tensor linear + recursive child submodule (ptr == 0) with (2, 3) -> (3, 2)
         wrap_meta_ow = SVDQuantBypassLinear(torch.nn.Linear(3, 2, bias=True)).to("meta")
+        wrap_meta_ow.child_lin = torch.nn.Linear(3, 2, bias=False).to("meta")
         def _meta_transpose_fn(t: torch.Tensor) -> torch.Tensor:
             if t.ndim == 1:
                 raise RuntimeError("cannot swap bias")
@@ -400,6 +401,7 @@ def test_raw_tensor_to_meta_and_mid_eviction_continues_across_submodules() -> No
         with pytest.raises(RuntimeError, match="cannot swap bias"):
             wrap_meta_ow._apply(_meta_transpose_fn)
         assert tuple(wrap_meta_ow.weight.shape) == (3, 2)
+        assert tuple(wrap_meta_ow.child_lin.weight.shape) == (3, 2)
         assert wrap_meta_ow.base.weight is wrap_meta_ow.weight
     finally:
         torch.__future__.set_overwrite_module_params_on_conversion(prev_overwrite)
@@ -433,3 +435,46 @@ def test_raw_tensor_to_meta_and_mid_eviction_continues_across_submodules() -> No
     tok_ret2 = beg_ret.begin_rehydrate()
     assert tok_ret2 is not None
     beg_ret.fail_rehydrate(token=tok_ret2)
+
+    # R18 P1 #1: sys.settrace KeyboardInterrupt on `return claimed` line inside begin_evict() rolls back cleanly.
+    beg_ev = ModelResidencyHandle(torch.nn.Linear(2, 2), ownership_mode="streamed")
+    beg_ev.commit_load("resident_streamed", vram_bytes=256, host_bytes=256)
+    fired_ev = [False]
+    def _trace_ret_ev(frame, event, arg):
+        if frame.f_code.co_name == "begin_evict" and event == "line":
+            line = linecache.getline(frame.f_code.co_filename, frame.f_lineno).strip()
+            if line == "return claimed" and not fired_ev[0]:
+                fired_ev[0] = True
+                raise KeyboardInterrupt("trace return True evict")
+        return _trace_ret_ev
+    sys.settrace(_trace_ret_ev)
+    try:
+        with pytest.raises(KeyboardInterrupt, match="trace return True evict"):
+            beg_ev.begin_evict()
+    finally:
+        sys.settrace(None)
+    assert fired_ev == [True]
+    assert beg_ev._evicting is False
+    assert beg_ev.begin_evict() is True
+    beg_ev.cancel_evict()
+
+    # R18 P1 #2: sys.settrace KeyboardInterrupt inside lease() right after active_leases increment does not leak lease.
+    fired_lease = [False]
+    def _trace_lease_acq(frame, event, arg):
+        if frame.f_code.co_name == "lease" and event == "line":
+            line = linecache.getline(frame.f_code.co_filename, frame.f_lineno).strip()
+            if line == "acquired = True" and not fired_lease[0]:
+                fired_lease[0] = True
+                raise KeyboardInterrupt("trace acquired=True")
+        return _trace_lease_acq
+    sys.settrace(_trace_lease_acq)
+    try:
+        with pytest.raises(KeyboardInterrupt, match="trace acquired=True"):
+            with beg_ev.lease():
+                pass
+    finally:
+        sys.settrace(None)
+    assert fired_lease == [True]
+    assert beg_ev.active_leases == 0
+    assert beg_ev.begin_evict() is True
+    beg_ev.cancel_evict()
