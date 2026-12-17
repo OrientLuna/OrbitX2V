@@ -339,3 +339,58 @@ def test_raw_tensor_to_meta_and_mid_eviction_continues_across_submodules() -> No
     assert torch.allclose(wrap_param_swap.base.weight, torch.full((4, 4), 2.0))
     assert wrap_param_swap.base.weight is wrap_param_swap.weight
     assert torch.allclose(wrap_param_swap.bias, torch.full((4,), 2.0))
+
+    # R16 P1 #1: KeyboardInterrupt inside begin_rehydrate() releases _rehydrating lock/flag cleanly.
+    from orbit_x2v.dense.residency import ModelResidencyHandle
+    beg_kb = ModelResidencyHandle(torch.nn.Linear(2, 2), ownership_mode="streamed")
+    assert beg_kb.begin_evict() is True
+    beg_kb.commit_evict(to_meta=True, host_bytes=0)
+    class _KbAddInt(int):
+        def __add__(self, other):
+            raise KeyboardInterrupt("begin_rehydrate interrupted")
+    orig_next_tok = beg_kb._next_token
+    beg_kb._next_token = _KbAddInt(orig_next_tok)  # type: ignore[assignment]
+    try:
+        with pytest.raises(KeyboardInterrupt, match="begin_rehydrate interrupted"):
+            beg_kb.begin_rehydrate()
+        assert beg_kb._rehydrating is False
+        assert beg_kb._rehydrate_token is None
+        assert beg_kb.phase == "evicted_meta"
+    finally:
+        beg_kb._next_token = orig_next_tok
+    tok_after_kb = beg_kb.begin_rehydrate()
+    assert tok_after_kb is not None
+    beg_kb.fail_rehydrate(token=tok_after_kb)
+
+    # R16 P1 #2: inference_mode tensors do not support _version; normal .to(dtype=torch.float64) must succeed.
+    with torch.inference_mode():
+        base_inf = torch.nn.Linear(4, 4, bias=True)
+    wrap_inf = SVDQuantBypassLinear(base_inf)
+    wrap_inf.to(dtype=torch.float64)
+    assert wrap_inf.weight.dtype == torch.float64
+    assert wrap_inf.base.weight is wrap_inf.weight
+
+    # R16 P2 #3: set_overwrite_module_params_on_conversion(True) replaces Parameter identity before bias fails;
+    # fallback must still transform weight only ONCE (2.0, not 3.0).
+    prev_overwrite = torch.__future__.get_overwrite_module_params_on_conversion()
+    has_swap_future = hasattr(torch.__future__, "get_swap_module_params_on_conversion")
+    prev_swap = torch.__future__.get_swap_module_params_on_conversion() if has_swap_future else False
+    torch.__future__.set_overwrite_module_params_on_conversion(True)
+    if has_swap_future:
+        torch.__future__.set_swap_module_params_on_conversion(False)
+    try:
+        base_ow = torch.nn.Linear(4, 4, bias=True)
+        with torch.no_grad():
+            base_ow.weight.fill_(1.0)
+            base_ow.bias.fill_(2.0)
+        wrap_ow = SVDQuantBypassLinear(base_ow)
+        with pytest.raises(RuntimeError, match="cannot swap bias"):
+            wrap_ow._apply(_param_swap_fn)
+        assert torch.allclose(wrap_ow.weight, torch.full((4, 4), 2.0))
+        assert torch.allclose(wrap_ow.base.weight, torch.full((4, 4), 2.0))
+        assert wrap_ow.base.weight is wrap_ow.weight
+        assert torch.allclose(wrap_ow.bias, torch.full((4,), 2.0))
+    finally:
+        torch.__future__.set_overwrite_module_params_on_conversion(prev_overwrite)
+        if has_swap_future:
+            torch.__future__.set_swap_module_params_on_conversion(prev_swap)

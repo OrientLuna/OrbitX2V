@@ -909,7 +909,7 @@ class SVDQuantBypassLinear(torch.nn.Module):
     def _apply(self, fn, recurse: bool = True):
         # PyTorch nn.Module._apply asserts non-Parameter tensors in _parameters fail on device/meta moves;
         # detach and transform raw entries (e.g. raw Tensor or QuantizedTensor) explicitly around super()._apply.
-        def _tensor_sig(t: Any) -> tuple[Any, ...]:
+        def _tensor_ptrs(t: Any) -> tuple[int | None, int | None]:
             ptr = None
             qptr = None
             try:
@@ -922,21 +922,61 @@ class SVDQuantBypassLinear(torch.nn.Module):
                     qptr = qd.data_ptr()
                 except Exception:
                     pass
-            return (
-                type(t),
-                ptr,
-                qptr,
-                getattr(t, "dtype", None),
-                str(getattr(t, "device", "")),
-                getattr(t, "_version", None),
-            )
+            return ptr, qptr
+
+        def _tensor_sig(t: Any) -> tuple[Any, ...]:
+            ptr, qptr = _tensor_ptrs(t)
+            dtype = None
+            dev = ""
+            ver = None
+            try:
+                dtype = getattr(t, "dtype", None)
+            except Exception:
+                pass
+            try:
+                dev = str(getattr(t, "device", ""))
+            except Exception:
+                pass
+            try:
+                ver = getattr(t, "_version", None)
+            except Exception:
+                pass
+            return (type(t), ptr, qptr, dtype, dev, ver)
+
+        def _tensor_data_sig(t: Any) -> tuple[Any, ...] | None:
+            ptr, qptr = _tensor_ptrs(t)
+            if not ptr and not qptr:
+                return None
+            shape = None
+            dtype = None
+            dev = ""
+            try:
+                shape = tuple(t.shape)
+            except Exception:
+                pass
+            try:
+                dtype = getattr(t, "dtype", None)
+            except Exception:
+                pass
+            try:
+                dev = str(getattr(t, "device", ""))
+            except Exception:
+                pass
+            return (ptr, qptr, shape, dtype, dev)
 
         applied_records: dict[int, tuple[tuple[Any, ...], Any]] = {}
+        applied_out_ids: set[int] = set()
+        applied_out_sigs: set[tuple[Any, ...]] = set()
         fallback_mode = False
 
         def _tracked_fn(tensor: Any) -> Any:
             tid = id(tensor)
             if fallback_mode:
+                if tid in applied_out_ids:
+                    return tensor
+                cur_dsig = _tensor_data_sig(tensor)
+                if cur_dsig is not None and cur_dsig in applied_out_sigs:
+                    return tensor
                 rec = applied_records.get(tid)
                 if rec is not None:
                     orig_sig, cached_out = rec
@@ -947,6 +987,11 @@ class SVDQuantBypassLinear(torch.nn.Module):
             orig_sig = _tensor_sig(tensor)
             out = fn(tensor)
             applied_records[tid] = (orig_sig, out)
+            if out is not None:
+                applied_out_ids.add(id(out))
+                out_dsig = _tensor_data_sig(out)
+                if out_dsig is not None:
+                    applied_out_sigs.add(out_dsig)
             return out
 
         raw_params: dict[str, torch.Tensor] = {}
@@ -992,6 +1037,8 @@ class SVDQuantBypassLinear(torch.nn.Module):
             apply_ok = True
         finally:
             applied_records.clear()
+            applied_out_ids.clear()
+            applied_out_sigs.clear()
             for pname, pval in raw_params.items():
                 self._parameters.setdefault(pname, pval)
             if not apply_ok:
