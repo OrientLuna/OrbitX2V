@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import nullcontext
 import contextvars
 import importlib.metadata
@@ -635,6 +635,12 @@ class SVDQuantBypassLinear(torch.nn.Module):
         if getattr(base, "_prefetch", None) is not None or getattr(base, "_combined_linear", None) is not None:
             raise RuntimeError("Cannot wrap a prefetched or combined linear; unload it before attaching LoRA")
 
+    def _apply(self, fn: Callable[[torch.Tensor], torch.Tensor], recurse: bool = True):  # type: ignore[override]
+        res = super()._apply(fn, recurse=recurse)
+        self._sync_base_tensors()
+        self._invalidate_bypass_caches()
+        return res
+
     def _sync_base_tensors(self) -> None:
         base_mod = object.__getattribute__(self, "_base_mod")
         base_params = getattr(base_mod, "_parameters", None)
@@ -644,10 +650,12 @@ class SVDQuantBypassLinear(torch.nn.Module):
             if "bias" in base_params or "bias" in self._parameters:
                 base_params["bias"] = self._parameters.get("bias")
         base_bufs = getattr(base_mod, "_buffers", None)
-        if isinstance(base_bufs, dict) and self._buffers:
+        if isinstance(base_bufs, dict):
+            for bname in list(base_bufs.keys()):
+                if bname not in self._buffers:
+                    base_bufs.pop(bname, None)
             for bname, buf in self._buffers.items():
-                if bname in base_bufs:
-                    base_bufs[bname] = buf
+                base_bufs[bname] = buf
 
     @property
     def base(self) -> torch.nn.Module:
