@@ -919,9 +919,6 @@ class SVDQuantBypassLinear(torch.nn.Module):
                     self._parameters.pop(pname, None)
             try:
                 super()._apply(fn, recurse=recurse)
-                with torch.no_grad():
-                    for pname, pval in raw_params.items():
-                        self._parameters[pname] = fn(pval)
             except RuntimeError as exc:
                 if "swap" not in str(exc).lower():
                     raise
@@ -947,6 +944,10 @@ class SVDQuantBypassLinear(torch.nn.Module):
                 for key, buf in list(self._buffers.items()):
                     if buf is not None:
                         self._buffers[key] = fn(buf)
+            else:
+                with torch.no_grad():
+                    for pname, pval in raw_params.items():
+                        self._parameters[pname] = fn(pval)
             apply_ok = True
         finally:
             for pname, pval in raw_params.items():
