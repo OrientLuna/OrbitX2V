@@ -1519,8 +1519,8 @@ def test_stage_rpc_buffered_bytes_cap_and_lingbot_runtime_eviction(tmp_path: Pat
     import orbit_x2v.parallel.disaggregated_rpc as rpc_mod
     from orbit_x2v.parallel.disaggregated_rpc import StageRPCClient, StageRPCServer, pack_tensor_bundle
 
-    payload = pack_tensor_bundle({"x": torch.arange(2048, dtype=torch.float32)}, {"step": "1"})
-    cap = len(payload) * 2 + 256
+    payload = pack_tensor_bundle({"x": torch.arange(1024, dtype=torch.float32)}, {"step": "1"})
+    cap = len(payload) + 256
     entered = threading.Event()
     release = threading.Event()
 
@@ -1535,14 +1535,14 @@ def test_stage_rpc_buffered_bytes_cap_and_lingbot_runtime_eviction(tmp_path: Pat
         holder: list[object] = []
 
         def _worker() -> None:
-            holder.append(cli.call_stage("slow", {"x": torch.arange(2048, dtype=torch.float32)}, metadata={"step": "1"}))
+            holder.append(cli.call_stage("slow", {"x": torch.arange(1024, dtype=torch.float32)}, metadata={"step": "1"}))
 
         t1 = threading.Thread(target=_worker, daemon=True)
         t1.start()
         assert entered.wait(timeout=2.0)
 
         with _pytest.raises(urllib.error.HTTPError) as exc503:
-            cli.call_stage("slow", {"x": torch.arange(2048, dtype=torch.float32)}, metadata={"step": "1"})
+            cli.call_stage("slow", {"x": torch.arange(1024, dtype=torch.float32)}, metadata={"step": "1"})
         assert exc503.value.code == 503
 
         release.set()
