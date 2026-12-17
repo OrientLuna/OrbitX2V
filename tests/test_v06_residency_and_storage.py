@@ -322,3 +322,20 @@ def test_raw_tensor_to_meta_and_mid_eviction_continues_across_submodules() -> No
     assert torch.allclose(wrap_swap._parameters["weight"], torch.full((4, 4), 2.0))
     assert wrap_swap._parameters["bias"] is raw_sb
     assert wrap_swap.base._parameters["weight"] is wrap_swap._parameters["weight"]
+
+    # Normal nn.Parameter weights: "swap" RuntimeError on bias must NOT double-apply fn to already-swapped weight.
+    base_param_swap = torch.nn.Linear(4, 4, bias=True)
+    with torch.no_grad():
+        base_param_swap.weight.fill_(1.0)
+        base_param_swap.bias.fill_(2.0)
+    wrap_param_swap = SVDQuantBypassLinear(base_param_swap)
+    def _param_swap_fn(t: torch.Tensor) -> torch.Tensor:
+        if t.ndim == 1:
+            raise RuntimeError("cannot swap bias")
+        return t + 1.0
+    with pytest.raises(RuntimeError, match="cannot swap bias"):
+        wrap_param_swap._apply(_param_swap_fn)
+    assert torch.allclose(wrap_param_swap.weight, torch.full((4, 4), 2.0))
+    assert torch.allclose(wrap_param_swap.base.weight, torch.full((4, 4), 2.0))
+    assert wrap_param_swap.base.weight is wrap_param_swap.weight
+    assert torch.allclose(wrap_param_swap.bias, torch.full((4,), 2.0))

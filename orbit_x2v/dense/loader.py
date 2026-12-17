@@ -909,6 +909,46 @@ class SVDQuantBypassLinear(torch.nn.Module):
     def _apply(self, fn, recurse: bool = True):
         # PyTorch nn.Module._apply asserts non-Parameter tensors in _parameters fail on device/meta moves;
         # detach and transform raw entries (e.g. raw Tensor or QuantizedTensor) explicitly around super()._apply.
+        def _tensor_sig(t: Any) -> tuple[Any, ...]:
+            ptr = None
+            qptr = None
+            try:
+                ptr = t.data_ptr()
+            except Exception:
+                pass
+            qd = getattr(t, "_qdata", None)
+            if qd is not None:
+                try:
+                    qptr = qd.data_ptr()
+                except Exception:
+                    pass
+            return (
+                type(t),
+                ptr,
+                qptr,
+                getattr(t, "dtype", None),
+                str(getattr(t, "device", "")),
+                getattr(t, "_version", None),
+            )
+
+        applied_records: dict[int, tuple[tuple[Any, ...], Any]] = {}
+        fallback_mode = False
+
+        def _tracked_fn(tensor: Any) -> Any:
+            tid = id(tensor)
+            if fallback_mode:
+                rec = applied_records.get(tid)
+                if rec is not None:
+                    orig_sig, cached_out = rec
+                    if cached_out is tensor or _tensor_sig(tensor) != orig_sig:
+                        return tensor
+                    return cached_out
+                return fn(tensor)
+            orig_sig = _tensor_sig(tensor)
+            out = fn(tensor)
+            applied_records[tid] = (orig_sig, out)
+            return out
+
         raw_params: dict[str, torch.Tensor] = {}
         apply_ok = False
         try:
@@ -918,20 +958,21 @@ class SVDQuantBypassLinear(torch.nn.Module):
                     raw_params[pname] = pval
                     self._parameters.pop(pname, None)
             try:
-                super()._apply(fn, recurse=recurse)
+                super()._apply(_tracked_fn, recurse=recurse)
             except RuntimeError as exc:
                 if "swap" not in str(exc).lower():
                     raise
+                fallback_mode = True
                 for pname, pval in raw_params.items():
                     self._parameters.setdefault(pname, pval)
                 if recurse:
                     for module in self.children():
-                        module._apply(fn)
+                        module._apply(_tracked_fn)
                 for key, param in list(self._parameters.items()):
                     if param is None:
                         continue
                     with torch.no_grad():
-                        param_applied = fn(param)
+                        param_applied = _tracked_fn(param)
                     if isinstance(param_applied, torch.nn.Parameter):
                         self._parameters[key] = param_applied
                     elif isinstance(param_applied, torch.Tensor):
@@ -943,13 +984,14 @@ class SVDQuantBypassLinear(torch.nn.Module):
                         )
                 for key, buf in list(self._buffers.items()):
                     if buf is not None:
-                        self._buffers[key] = fn(buf)
+                        self._buffers[key] = _tracked_fn(buf)
             else:
                 with torch.no_grad():
                     for pname, pval in raw_params.items():
                         self._parameters[pname] = fn(pval)
             apply_ok = True
         finally:
+            applied_records.clear()
             for pname, pval in raw_params.items():
                 self._parameters.setdefault(pname, pval)
             if not apply_ok:
