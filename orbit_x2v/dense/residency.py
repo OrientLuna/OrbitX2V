@@ -77,7 +77,9 @@ class ModelResidencyHandle:
         self.active_leases: int = 0
         self.evict_deferred: bool = False
         self._evicting: bool = False
+        self._evict_owner_tid: int | None = None
         self._rehydrating: bool = False
+        self._rehydrate_owner_tid: int | None = None
         self._rehydrate_token: int | None = None
         self._next_token: int = 1
         self._dm_ref: weakref.ReferenceType[Any] | Any | None = None
@@ -119,6 +121,11 @@ class ModelResidencyHandle:
         try:
             with self._lock:
                 while self._evicting or self._rehydrating:
+                    cur_tid = threading.get_ident()
+                    if self._evicting and self._evict_owner_tid == cur_tid:
+                        raise RuntimeError("Cannot acquire lease on same thread while eviction is in progress")
+                    if self._rehydrating and self._rehydrate_owner_tid == cur_tid:
+                        raise RuntimeError("Cannot acquire lease on same thread while rehydration is in progress")
                     self._cond.wait()
                 if self.phase in ("evicted_meta", "offload_failed"):
                     raise RuntimeError(f"Cannot lease {self.phase} model before recovery")
@@ -202,6 +209,7 @@ class ModelResidencyHandle:
             claimed = False
             try:
                 self._evicting = True
+                self._evict_owner_tid = threading.get_ident()
                 self.evict_deferred = False
                 if _claim_box is not None:
                     _claim_box.append(True)
@@ -211,6 +219,7 @@ class ModelResidencyHandle:
                 if _claim_box is not None:
                     _claim_box.clear()
                 self._evicting = False
+                self._evict_owner_tid = None
                 self.evict_deferred = prev_deferred
                 self._cond.notify_all()
                 raise
@@ -227,10 +236,12 @@ class ModelResidencyHandle:
                     return
                 try:
                     self._evicting = False
+                    self._evict_owner_tid = None
                     done = True
                 finally:
                     if not done:
                         self._evicting = False
+                        self._evict_owner_tid = None
                         done = True
                     self._cond.notify_all()
                     notified = True
@@ -239,6 +250,7 @@ class ModelResidencyHandle:
                 with self._lock:
                     if not done and self._evicting:
                         self._evicting = False
+                        self._evict_owner_tid = None
                     done = True
                     if not notified:
                         self._cond.notify_all()
@@ -257,12 +269,14 @@ class ModelResidencyHandle:
                     self.reported_vram_bytes = max(0, int(vram_bytes))
                     self.reported_host_bytes = max(0, int(host_bytes))
                     self._evicting = False
+                    self._evict_owner_tid = None
                     done = True
                 finally:
                     if not done:
                         self.phase = "evicted_meta" if to_meta else "unloaded"
                         self.evict_deferred = False
                         self._evicting = False
+                        self._evict_owner_tid = None
                         try:
                             self.reported_vram_bytes = max(0, int(vram_bytes))
                             self.reported_host_bytes = max(0, int(host_bytes))
@@ -278,6 +292,7 @@ class ModelResidencyHandle:
                         self.phase = "evicted_meta" if to_meta else "unloaded"
                         self.evict_deferred = False
                         self._evicting = False
+                        self._evict_owner_tid = None
                         try:
                             self.reported_vram_bytes = max(0, int(vram_bytes))
                             self.reported_host_bytes = max(0, int(host_bytes))
@@ -301,12 +316,14 @@ class ModelResidencyHandle:
                     self.reported_vram_bytes = max(0, int(vram_bytes))
                     self.reported_host_bytes = max(0, int(host_bytes))
                     self._evicting = False
+                    self._evict_owner_tid = None
                     done = True
                 finally:
                     if not done:
                         self.phase = "offload_failed"
                         self.evict_deferred = False
                         self._evicting = False
+                        self._evict_owner_tid = None
                         try:
                             self.reported_vram_bytes = max(0, int(vram_bytes))
                             self.reported_host_bytes = max(0, int(host_bytes))
@@ -322,6 +339,7 @@ class ModelResidencyHandle:
                         self.phase = "offload_failed"
                         self.evict_deferred = False
                         self._evicting = False
+                        self._evict_owner_tid = None
                         try:
                             self.reported_vram_bytes = max(0, int(vram_bytes))
                             self.reported_host_bytes = max(0, int(host_bytes))
@@ -349,6 +367,7 @@ class ModelResidencyHandle:
                 self._next_token = prev_next_token + 1
                 self._rehydrate_token = tok
                 self._rehydrating = True
+                self._rehydrate_owner_tid = threading.get_ident()
                 if _token_box is not None:
                     _token_box.append(tok)
                 return tok
@@ -358,6 +377,7 @@ class ModelResidencyHandle:
                 self._next_token = prev_next_token
                 self._rehydrate_token = None
                 self._rehydrating = False
+                self._rehydrate_owner_tid = None
                 self._cond.notify_all()
                 raise
 
@@ -381,6 +401,7 @@ class ModelResidencyHandle:
                 self.reported_host_bytes = max(0, int(host_bytes))
                 self.evict_deferred = False
                 self._rehydrating = False
+                self._rehydrate_owner_tid = None
                 self._rehydrate_token = None
                 self._cond.notify_all()
                 committed = True
@@ -394,6 +415,7 @@ class ModelResidencyHandle:
                     self.reported_host_bytes = prev_host
                     self.evict_deferred = prev_deferred
                     self._rehydrating = False
+                    self._rehydrate_owner_tid = None
                     self._rehydrate_token = None
                     self._cond.notify_all()
 
@@ -410,12 +432,14 @@ class ModelResidencyHandle:
                 try:
                     self.phase = "evicted_meta"
                     self._rehydrating = False
+                    self._rehydrate_owner_tid = None
                     self._rehydrate_token = None
                     done = True
                 finally:
                     if not done:
                         self.phase = "evicted_meta"
                         self._rehydrating = False
+                        self._rehydrate_owner_tid = None
                         self._rehydrate_token = None
                         done = True
                     self._cond.notify_all()
@@ -427,6 +451,7 @@ class ModelResidencyHandle:
                         if self._rehydrating and token is not None and token == self._rehydrate_token:
                             self.phase = "evicted_meta"
                             self._rehydrating = False
+                            self._rehydrate_owner_tid = None
                             self._rehydrate_token = None
                         else:
                             notified = True

@@ -926,9 +926,24 @@ class SVDQuantBypassLinear(torch.nn.Module):
 
         def _tensor_sig(t: Any) -> tuple[Any, ...]:
             ptr, qptr = _tensor_ptrs(t)
+            shape = None
+            stride = None
+            storage_offset = None
             dtype = None
             dev = ""
             ver = None
+            try:
+                shape = tuple(t.shape)
+            except Exception:
+                pass
+            try:
+                stride = tuple(t.stride())
+            except Exception:
+                pass
+            try:
+                storage_offset = int(t.storage_offset())
+            except Exception:
+                pass
             try:
                 dtype = getattr(t, "dtype", None)
             except Exception:
@@ -941,17 +956,27 @@ class SVDQuantBypassLinear(torch.nn.Module):
                 ver = getattr(t, "_version", None)
             except Exception:
                 pass
-            return (type(t), ptr, qptr, dtype, dev, ver)
+            return (type(t), ptr, qptr, shape, stride, storage_offset, dtype, dev, ver)
 
         def _tensor_data_sig(t: Any) -> tuple[Any, ...] | None:
             ptr, qptr = _tensor_ptrs(t)
             if not ptr and not qptr:
                 return None
             shape = None
+            stride = None
+            storage_offset = None
             dtype = None
             dev = ""
             try:
                 shape = tuple(t.shape)
+            except Exception:
+                pass
+            try:
+                stride = tuple(t.stride())
+            except Exception:
+                pass
+            try:
+                storage_offset = int(t.storage_offset())
             except Exception:
                 pass
             try:
@@ -962,7 +987,7 @@ class SVDQuantBypassLinear(torch.nn.Module):
                 dev = str(getattr(t, "device", ""))
             except Exception:
                 pass
-            return (ptr, qptr, shape, dtype, dev)
+            return (ptr, qptr, shape, stride, storage_offset, dtype, dev)
 
         applied_records: dict[int, tuple[tuple[Any, ...], Any]] = {}
         applied_out_ids: set[int] = set()

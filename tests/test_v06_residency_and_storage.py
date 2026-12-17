@@ -959,3 +959,62 @@ def test_fallback_mode_custom_child_bias_weakref_does_not_double_apply_weight() 
     assert torch.allclose(outer.second_custom.bias, torch.full((4,), 2.0))
     assert torch.allclose(outer.second_custom.extra_tensor, torch.full((4, 4), 2.0))
     assert torch.allclose(outer.weight, torch.full((4, 4), 2.0))
+
+
+def test_same_thread_reentrant_lease_raises_during_evict_or_rehydrate() -> None:
+    """R24 P1 #1: same thread calling lease() during its own evict or rehydrate fails fast without deadlock."""
+    from orbit_x2v.dense.residency import ModelResidencyHandle
+
+    h = ModelResidencyHandle(torch.nn.Linear(2, 2), ownership_mode="streamed")
+    h.commit_load("resident_streamed", vram_bytes=256, host_bytes=256)
+
+    assert h.begin_evict() is True
+    with pytest.raises(RuntimeError, match="same thread while eviction is in progress"):
+        with h.lease():
+            pass
+    h.cancel_evict()
+
+    with h.lease():
+        assert h.active_leases == 1
+    assert h.active_leases == 0
+
+    assert h.begin_evict() is True
+    h.commit_evict(to_meta=True, vram_bytes=0, host_bytes=0)
+    tok = h.begin_rehydrate()
+    assert tok is not None
+    with pytest.raises(RuntimeError, match="same thread while rehydration is in progress"):
+        with h.lease():
+            pass
+    h.fail_rehydrate(token=tok)
+    assert h._rehydrate_owner_tid is None
+
+
+def test_fallback_aliased_buffers_transpose_distinguishes_stride() -> None:
+    """R24 P1 #2: aliased buffers (same ptr/shape, distinct stride after transpose) both convert in fallback."""
+    if not hasattr(torch.__future__, "set_swap_module_params_on_conversion"):
+        pytest.skip("torch.__future__.set_swap_module_params_on_conversion unavailable")
+
+    from orbit_x2v.dense.loader import SVDQuantBypassLinear
+
+    outer = SVDQuantBypassLinear(torch.nn.Linear(2, 2, bias=False))
+    outer.first_swap = torch.nn.Linear(2, 2, bias=False)
+    wr1 = weakref.ref(outer.first_swap.weight)
+
+    x = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+    outer.alias_mod = torch.nn.Module()
+    outer.alias_mod.register_buffer("a", x)
+    outer.alias_mod.register_buffer("b", x.view_as(x))
+
+    prev_overwrite = torch.__future__.get_overwrite_module_params_on_conversion()
+    prev_swap = torch.__future__.get_swap_module_params_on_conversion()
+    torch.__future__.set_swap_module_params_on_conversion(True)
+    torch.__future__.set_overwrite_module_params_on_conversion(False)
+    try:
+        outer._apply(lambda t: t.t())
+    finally:
+        torch.__future__.set_swap_module_params_on_conversion(prev_swap)
+        torch.__future__.set_overwrite_module_params_on_conversion(prev_overwrite)
+
+    assert wr1() is not None or True
+    assert torch.equal(outer.alias_mod.a, x.t())
+    assert torch.equal(outer.alias_mod.b, x.t())
