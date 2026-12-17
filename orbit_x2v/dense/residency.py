@@ -20,6 +20,10 @@ ResidencyPhase = Literal[
 _VALID_MODES: tuple[str, ...] = ("auto", "native", "streamed")
 
 
+class ResidencyBusyError(RuntimeError):
+    """Raised when an unload/detach or eviction cannot proceed because an active residency lease or transition holds the model."""
+
+
 def normalize_ownership_mode(mode: str | None = "auto") -> OwnershipMode:
     """Validate and normalize an ownership mode string."""
     val = str(mode or "auto").strip().lower()
@@ -155,6 +159,13 @@ class ModelResidencyHandle:
             self._evicting = True
             self.evict_deferred = False
             return True
+
+    def cancel_evict(self) -> None:
+        """Release an active eviction claim without mutating phase or byte telemetry."""
+        with self._lock:
+            if self._evicting:
+                self._evicting = False
+                self._cond.notify_all()
 
     def commit_evict(self, *, to_meta: bool, vram_bytes: int = 0, host_bytes: int = 0) -> None:
         """Record a completed (or partial-residual) eviction to CPU or meta and wake waiters."""

@@ -78,7 +78,8 @@ def test_svdquant_bypass_apply_and_evict_release_old_storage() -> None:
 
 def test_model_residency_handle_state_machine_and_leases() -> None:
     """Verify single-owner lease deferral, honest failure bytes, and retryable rehydration."""
-    from orbit_x2v.dense.residency import ModelResidencyHandle, resolve_ownership_mode
+    from orbit_x2v.dense.residency import ModelResidencyHandle, ResidencyBusyError, resolve_ownership_mode
+    assert issubclass(ResidencyBusyError, RuntimeError)
 
     class _DummyDM:
         pass
@@ -173,6 +174,23 @@ def test_model_residency_handle_state_machine_and_leases() -> None:
     assert lease_acquired.wait(timeout=0.05) is False
     handle.commit_evict(to_meta=False, host_bytes=1024)
     assert lease_acquired.wait(timeout=1.0) is True
+    th.join(timeout=1.0)
+
+    # cancel_evict() releases _evicting and wakes waiting leases without mutating phase or bytes.
+    assert handle.begin_evict() is True
+    lease_after_cancel = threading.Event()
+    def _wait_lease_cancel() -> None:
+        with handle.lease():
+            lease_after_cancel.set()
+    th_cancel = threading.Thread(target=_wait_lease_cancel, daemon=True)
+    th_cancel.start()
+    assert lease_after_cancel.wait(timeout=0.05) is False
+    handle.cancel_evict()
+    assert lease_after_cancel.wait(timeout=1.0) is True
+    th_cancel.join(timeout=1.0)
+    assert handle.phase == "unloaded"
+    assert handle.reported_vram_bytes == 0
+    assert handle.reported_host_bytes == 1024
 
     # Ownership routing decisions.
     assert resolve_ownership_mode("auto", is_quantized=False, will_stream=False) == "native"
