@@ -316,11 +316,13 @@ class VaceHintStepCache:
         pin_cpu_cache: bool = True,
         max_entries: int = 2,
         storage_mode: Literal["auto", "gpu", "cpu_pinned", "bypass"] | None = None,
+        vram_budget_gb: float | None = None,
     ) -> None:
         self.threshold = float(threshold)
         self.warmup_steps = max(0, int(warmup_steps))
         self.cooldown_steps = max(0, int(cooldown_steps))
         self.total_steps = int(total_steps) if total_steps is not None else None
+        self.vram_budget_gb: float | None = float(vram_budget_gb) if vram_budget_gb is not None else None
         if storage_mode is not None:
             req_mode = str(storage_mode).strip().lower()
             if req_mode not in _VALID_VACE_STORAGE_MODES:
@@ -410,6 +412,10 @@ class VaceHintStepCache:
         try:
             dev_idx = device.index if device.index is not None else torch.cuda.current_device()
             vram_free_b, _ = torch.cuda.mem_get_info(dev_idx)
+            if self.vram_budget_gb is not None and self.vram_budget_gb > 0.0:
+                alloc_b = int(torch.cuda.memory_allocated(dev_idx))
+                budget_free_b = max(0, int(float(self.vram_budget_gb) * gib) - alloc_b)
+                vram_free_b = min(int(vram_free_b), budget_free_b)
         except Exception:
             vram_free_b = 0
         host_avail_b = int(get_host_memory_manager().effective_host_available_bytes())
@@ -888,6 +894,7 @@ class Wan22DualExpertAdapter:
                 if self.config.vace_stepcache_cpu_offload == "auto"
                 else ("cpu_pinned" if self.config.vace_stepcache_cpu_offload else "gpu")
             ),
+            vram_budget_gb=self.config.vram_budget_gb,
         )
         self._prefetch_executor: ThreadPoolExecutor | None = None
         self._prefetch_future: Future[Any] | None = None
@@ -1024,23 +1031,33 @@ class Wan22DualExpertAdapter:
                 return
             vace_mod = getattr(mod, "vace_blocks", None)
             target_mods = [vace_mod] if vace_mod is not None else [mod]
+            had_error = False
             for tree in target_mods:
                 for sub in tree.modules():
+                    changed = False
                     for pname, p in list(sub._parameters.items()):
                         if p is not None and p.device.type == "cpu" and not p.is_pinned():
                             try:
                                 sub._parameters[pname] = torch.nn.Parameter(
                                     p.data.pin_memory(), requires_grad=False
                                 )
+                                changed = True
                             except Exception:
-                                pass
+                                had_error = True
                     for bname, b in list(sub._buffers.items()):
                         if b is not None and b.device.type == "cpu" and not b.is_pinned():
                             try:
                                 sub._buffers[bname] = b.pin_memory()
+                                changed = True
                             except Exception:
-                                pass
-            self._pinned_experts.add(other)
+                                had_error = True
+                    if changed:
+                        if hasattr(sub, "_sync_base_tensors"):
+                            sub._sync_base_tensors()
+                        if hasattr(sub, "_invalidate_bypass_caches"):
+                            sub._invalidate_bypass_caches()
+            if not had_error:
+                self._pinned_experts.add(other)
 
         self._prefetch_future = self._prefetch_executor.submit(_pin_cpu_fixed)
 

@@ -2,6 +2,15 @@
 
 All notable changes to **OrbitX2V (`orbit-x2v`)** are documented in this file.
 
+## [0.5.8] - 2026-12-17
+
+### Fixed & Hardened
+- **`SVDQuantBypassLinear` Meta-Eviction Leak & Buffer Desync (`dense/streaming.py`, `dense/loader.py`)**: Updated `evict_module_weights_to_meta()` to clear `_lora_sources`/`_delta_sources`/`_weight_override_source` and invoke `sub._sync_base_tensors()` before cache invalidation—fixing a 6–8 GiB GPU `QuantizedTensor` retention leak across tight-RAM unload/handoff. Extended `_sync_base_tensors_if_needed()` to compare registered buffer object identity (covering buffer-only `BlackwellNVFP4Linear` fallback updates).
+- **Budget-Aware `VaceHintStepCache("auto")` & Safe Async Host Pinning (`adapters/wan22.py`)**: Capped `VaceHintStepCache("auto")` free-VRAM detection using `config.vram_budget_gb` and current allocated CUDA bytes; updated `_schedule_prefetch_other()` to sync `_base_mod` tensors when CPU weights are pinned and avoid marking failed pin attempts as pinned.
+- **Grouped Streaming Residency Consistency (`dense/streaming.py`)**: Synced `_base_mod` tensors during `_move_ungrouped_subtree_to_device()`, and updated end-of-forward `restore_host_refs(include_unpartitioned=False)` so ungrouped scaffolding remains on target device across consecutive forwards while `close()` still restores all host references.
+
+[Release notes](docs/RELEASE_NOTES_v0.5.8.md) · [中文说明](docs/RELEASE_NOTES_v0.5.8_zh.md)
+
 ## [0.5.7] - 2026-12-16
 
 ### Added & Improved

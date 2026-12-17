@@ -1,4 +1,4 @@
-# OrbitX2V (`orbit-x2v`) · `v0.5.7`
+# OrbitX2V (`orbit-x2v`) · `v0.5.8`
 
 **English** | [简体中文](README_zh.md)
 
@@ -6,7 +6,7 @@
 
 - **Zero-Config Hardware & Backend Adaptation**: `orbit-x2v probe` inspects accelerators, live memory/cgroup headroom, and storage media (`HDD`/`SSD`), while live `comfy_kitchen` backend probing and CUDA OOM backoff checkpoints pick resident, single-copy block-streamed, `comfy_aimdo`-deferred, or multi-GPU plans automatically.
 - **Models and hardware**  The tables below list tested configurations by model. VRAM use varies with the checkpoint, resolution, frame count and offload settings.
-- **Runtime**  Inference uses **CUDA**. MoE models use family-specific adapters. Supported quantized layers can apply LoRAs without repacking weights. See the [ComfyUI nodes](https://github.com/OrientLuna/ComfyUI-OrbitX2V), [compatibility matrix](docs/COMPATIBILITY_MATRIX.md) and [v0.5.7 release notes](docs/RELEASE_NOTES_v0.5.7.md).
+- **Runtime**  Inference uses **CUDA**. MoE models use family-specific adapters. Supported quantized layers can apply LoRAs without repacking weights. See the [ComfyUI nodes](https://github.com/OrientLuna/ComfyUI-OrbitX2V), [compatibility matrix](docs/COMPATIBILITY_MATRIX.md) and [v0.5.8 release notes](docs/RELEASE_NOTES_v0.5.8.md).
 
 ---
 
@@ -96,7 +96,7 @@ See [`docs/DEMO_ARCHIVE.md`](docs/DEMO_ARCHIVE.md) for the complete asset catalo
 - [`docs/COMPATIBILITY_MATRIX.md`](docs/COMPATIBILITY_MATRIX.md) ([简体中文](docs/COMPATIBILITY_MATRIX_zh.md)) — E2E verified checkpoint, Stage-1 encoder & feature matrix
 - [`docs/HARDWARE_MATRIX.md`](docs/HARDWARE_MATRIX.md) — Hardware support & measured benchmark matrix
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Package layout, plugin contracts, and execution paradigms
-- [v0.5.7 release notes](docs/RELEASE_NOTES_v0.5.7.md) · [`docs/RELEASE_NOTES_v0.5.5.md`](docs/RELEASE_NOTES_v0.5.5.md) · [`docs/RELEASE_NOTES_v0.5.0.md`](docs/RELEASE_NOTES_v0.5.0.md) · [`docs/RELEASE_NOTES_v0.4.3.md`](docs/RELEASE_NOTES_v0.4.3.md) · [`CHANGELOG.md`](CHANGELOG.md) — Release notes & changelog
+- [v0.5.8 release notes](docs/RELEASE_NOTES_v0.5.8.md) · [v0.5.7 release notes](docs/RELEASE_NOTES_v0.5.7.md) · [`docs/RELEASE_NOTES_v0.5.5.md`](docs/RELEASE_NOTES_v0.5.5.md) · [`docs/RELEASE_NOTES_v0.5.0.md`](docs/RELEASE_NOTES_v0.5.0.md) · [`docs/RELEASE_NOTES_v0.4.3.md`](docs/RELEASE_NOTES_v0.4.3.md) · [`CHANGELOG.md`](CHANGELOG.md) — Release notes & changelog
 - [`docs/FRAMEWORK_COMPARISON.md`](docs/FRAMEWORK_COMPARISON.md) — Third-party inference engine benchmark comparisons
 - [`docs/DEMO_ARCHIVE.md`](docs/DEMO_ARCHIVE.md) · [`benchmarks/v0.3.0_baselines.json`](benchmarks/v0.3.0_baselines.json)
 

@@ -744,11 +744,15 @@ def evict_module_weights_to_meta(mod: torch.nn.Module) -> int:
             if not _is_quantized_tensor(b) and b.device == meta_dev and b.numel() == 0:
                 continue
             sub._buffers[bname] = torch.empty(0, dtype=dt, device=meta_dev)
-        for attr in ("_lora_adapters", "_delta_adapters"):
+        for attr in ("_lora_adapters", "_delta_adapters", "_lora_sources", "_delta_sources"):
             if isinstance(getattr(sub, attr, None), list):
                 setattr(sub, attr, [])
         if getattr(sub, "_weight_override", None) is not None:
             sub._weight_override = None
+        if getattr(sub, "_weight_override_source", None) is not None:
+            sub._weight_override_source = None
+        if hasattr(sub, "_sync_base_tensors"):
+            sub._sync_base_tensors()
         if hasattr(sub, "_invalidate_bypass_caches"):
             sub._invalidate_bypass_caches()
     try:
@@ -1154,6 +1158,10 @@ class FixedSlotBlockStreamer:
                 self._unpartitioned_orig_refs.append((sub, "attr", "_weight_override", w_ov))
                 if w_ov.device != self.device:
                     sub._weight_override = w_ov.to(device=self.device)
+            if hasattr(sub, "_sync_base_tensors"):
+                sub._sync_base_tensors()
+            if hasattr(sub, "_invalidate_bypass_caches"):
+                sub._invalidate_bypass_caches()
 
     def _fill_group_slot(self, gid: int, slot: int) -> None:
         nb = self.group_nbytes[gid]
@@ -1217,7 +1225,7 @@ class FixedSlotBlockStreamer:
                 streamer._active_group_id = None
                 if blk_idx + 1 == n_blocks:
                     streamer._prefetched_group_id = None
-                    streamer.restore_host_refs()
+                    streamer.restore_host_refs(include_unpartitioned=False)
                 return output
 
             return _post
@@ -1848,8 +1856,8 @@ class FixedSlotBlockStreamer:
         self._apply_bindings(self.slot_bindings[blk_idx][slot], slot_bound=True)
 
     @_serialized
-    def restore_host_refs(self) -> None:
-        if self._unpartitioned_orig_refs:
+    def restore_host_refs(self, *, include_unpartitioned: bool = True) -> None:
+        if include_unpartitioned and self._unpartitioned_orig_refs:
             self._apply_bindings(self._unpartitioned_orig_refs)
         for refs in self.group_orig_refs.values():
             self._apply_bindings(refs)

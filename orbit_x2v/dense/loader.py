@@ -580,6 +580,11 @@ class SVDQuantBypassLinear(torch.nn.Module):
             or base_params.get("bias") is not self._parameters.get("bias")
         ):
             self._sync_base_tensors()
+            return
+        base_bufs = getattr(base_mod, "_buffers", None)
+        if isinstance(base_bufs, dict) and self._buffers:
+            if any(base_bufs.get(k) is not v for k, v in self._buffers.items() if k in base_bufs):
+                self._sync_base_tensors()
 
     def _get_cached_bypass_pair(self, device: torch.device, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
         assert self.lora_A is not None and self.lora_B is not None

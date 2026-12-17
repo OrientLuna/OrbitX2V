@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import dataclasses
+import gc
 import sys
+import weakref
 from pathlib import Path
 
 import pytest
@@ -284,3 +287,290 @@ def test_wan22_adapter_stats_exposes_vace_cache_stats() -> None:
         assert "active_storage_mode" in st["vace_cache_stats"]
         assert "observed_hint_bytes" in st["vace_cache_stats"]
         assert "bypasses" in st["vace_cache_stats"]
+
+
+@pytest.mark.parametrize("use_bias", [True, False])
+@pytest.mark.parametrize("with_lora", [True, False])
+def test_evict_module_weights_to_meta_syncs_svdquant_base_and_releases_weakrefs(
+    use_bias: bool,
+    with_lora: bool,
+) -> None:
+    from orbit_x2v.dense.loader import SVDQuantBypassLinear
+
+    base = nn.Linear(4, 4, bias=use_bias)
+    base.register_buffer("scale_buf", torch.ones(4, dtype=torch.float32))
+    lora_a = torch.randn(2, 4) if with_lora else None
+    lora_b = torch.randn(4, 2) if with_lora else None
+    wrapper = SVDQuantBypassLinear(base, lora_A=lora_a, lora_B=lora_b, scale=1.0)
+    wrapper._lora_adapters = [(torch.ones(2, 4), torch.ones(4, 2), 1.0, None)]
+    wrapper._lora_sources = ["dummy_lora.safetensors"]
+    wrapper._delta_sources = ["dummy_delta.safetensors"]
+    wrapper._weight_override = torch.ones(4, 4)
+    wrapper._weight_override_source = "dummy_override.safetensors"
+
+    w_ref = weakref.ref(wrapper._parameters["weight"].data)
+    b_ref = weakref.ref(wrapper._parameters["bias"].data) if use_bias else None
+    buf_ref = weakref.ref(wrapper._buffers["scale_buf"])
+
+    freed = evict_module_weights_to_meta(wrapper)
+    assert freed > 0
+    gc.collect()
+
+    assert base._parameters["weight"] is wrapper._parameters["weight"]
+    assert wrapper._parameters["weight"].device.type == "meta"
+    assert wrapper._parameters["weight"].numel() == 0
+    assert base._parameters["bias"] is wrapper._parameters["bias"]
+    if use_bias:
+        assert wrapper._parameters["bias"].device.type == "meta"
+        assert wrapper._parameters["bias"].numel() == 0
+    else:
+        assert base._parameters["bias"] is None
+    assert base._buffers["scale_buf"] is wrapper._buffers["scale_buf"]
+    assert wrapper._buffers["scale_buf"].device.type == "meta"
+    assert wrapper._buffers["scale_buf"].numel() == 0
+
+    assert w_ref() is None
+    if b_ref is not None:
+        assert b_ref() is None
+    assert buf_ref() is None
+
+    assert wrapper._lora_adapters == []
+    assert wrapper._delta_adapters == []
+    assert wrapper._lora_sources == []
+    assert wrapper._delta_sources == []
+    assert wrapper._weight_override is None
+    assert wrapper._weight_override_source is None
+    assert evict_module_weights_to_meta(wrapper) == 0
+
+
+def test_evict_module_weights_to_meta_quantized_tensor_and_nvfp4_buffer_sync() -> None:
+    from orbit_x2v.dense.loader import SVDQuantBypassLinear
+    from orbit_x2v.kernels_nvfp4 import BlackwellNVFP4Linear
+
+    @dataclasses.dataclass
+    class _FakeQTParams:
+        scale: torch.Tensor
+
+    class _FakeQT(torch.Tensor):
+        @staticmethod
+        def __new__(cls, qdata: torch.Tensor, scale: torch.Tensor):
+            obj = torch.Tensor._make_subclass(cls, qdata, require_grad=False)
+            obj._qdata = qdata
+            obj._layout_cls = object
+            obj._params = _FakeQTParams(scale=scale)
+            return obj
+
+    # Part A: Hardware-style QuantizedTensor inside _parameters["weight"]
+    qdata = torch.randint(0, 127, (4, 4), dtype=torch.int8)
+    scale = torch.ones(4, dtype=torch.float32)
+    qt = _FakeQT(qdata, scale)
+    qt_base = nn.Module()
+    qt_base._parameters["weight"] = qt
+    qt_base._parameters["bias"] = None
+    qt_wrapper = SVDQuantBypassLinear(qt_base)
+
+    qt_ref = weakref.ref(qt)
+    qdata_ref = weakref.ref(qdata)
+    scale_ref = weakref.ref(scale)
+    del qt, qdata, scale
+
+    freed_qt = evict_module_weights_to_meta(qt_wrapper)
+    assert freed_qt > 0
+    gc.collect()
+    assert qt_base._parameters["weight"] is qt_wrapper._parameters["weight"]
+    assert qt_wrapper._parameters["weight"].device.type == "meta"
+    assert qt_wrapper._parameters["weight"].numel() == 0
+    assert qt_ref() is None
+    assert qdata_ref() is None
+    assert scale_ref() is None
+
+    # Part B: Real fallback BlackwellNVFP4Linear (bias=None, buffer-only weights)
+    nv_base = BlackwellNVFP4Linear(
+        16,
+        16,
+        qdata=torch.zeros((16, 8), dtype=torch.uint8),
+        block_scale=torch.ones((16, 1), dtype=torch.float32),
+        tensor_scale=torch.ones((1,), dtype=torch.float32),
+        bias=None,
+        is_hardware_nvfp4=False,
+    )
+    nv_wrapper = SVDQuantBypassLinear(nv_base)
+
+    new_bs = torch.full((16, 1), 2.5, dtype=torch.float32)
+    nv_wrapper._buffers["block_scale"] = new_bs
+    nv_wrapper._sync_base_tensors_if_needed()
+    assert nv_base._buffers["block_scale"] is new_bs
+
+    q_ref = weakref.ref(nv_wrapper._buffers["qdata"])
+    bs_ref = weakref.ref(nv_wrapper._buffers["block_scale"])
+    ts_ref = weakref.ref(nv_wrapper._buffers["tensor_scale"])
+    del new_bs
+
+    freed_nv = evict_module_weights_to_meta(nv_wrapper)
+    assert freed_nv > 0
+    gc.collect()
+    for bname in ("qdata", "block_scale", "tensor_scale"):
+        assert nv_base._buffers[bname] is nv_wrapper._buffers[bname]
+        assert nv_wrapper._buffers[bname].device.type == "meta"
+        assert nv_wrapper._buffers[bname].numel() == 0
+    assert q_ref() is None
+    assert bs_ref() is None
+    assert ts_ref() is None
+
+
+def test_vace_stepcache_auto_respects_vram_budget_gb(monkeypatch) -> None:
+    import orbit_x2v.adapters.wan22 as wan22_mod
+
+    gib = 1024**3
+    cuda_dev = torch.device("cuda", 0)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    # Physical 48G card reports 36 GiB free, but 12 GiB allocated inside a 15 GiB planned budget leaves 3 GiB.
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _idx=0: (int(36 * gib), int(48 * gib)))
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _idx=0: int(12 * gib))
+    monkeypatch.setattr(
+        wan22_mod,
+        "get_host_memory_manager",
+        lambda: type("_HM", (), {"effective_host_available_bytes": staticmethod(lambda: int(100 * gib))})(),
+    )
+
+    uncapped = VaceHintStepCache(threshold=0.08, storage_mode="auto", max_entries=2)
+    m_uncapped, _, _ = uncapped._resolve_effective_mode(int(180 * (1024**2)), total_blocks=8, device=cuda_dev)
+    assert m_uncapped == "gpu"
+
+    capped = VaceHintStepCache(threshold=0.08, storage_mode="auto", max_entries=2, vram_budget_gb=15.0)
+    m_capped, _, reason_capped = capped._resolve_effective_mode(int(180 * (1024**2)), total_blocks=8, device=cuda_dev)
+    assert m_capped == "cpu_pinned"
+    assert reason_capped == "pinned_pool_budgeted"
+
+
+def test_wan22_async_pin_syncs_svdquant_base_and_tracks_pin_errors(monkeypatch) -> None:
+    from orbit_x2v.dense.loader import SVDQuantBypassLinear
+
+    class _MiniExpert(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            b0 = nn.Linear(4, 4, bias=True)
+            b0.register_buffer("scale_buf", torch.ones(4, dtype=torch.float32))
+            self.blocks = nn.ModuleList([SVDQuantBypassLinear(b0)])
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.blocks[0](x)
+
+    hi = _MiniExpert()
+    lo = _MiniExpert()
+    # Patch pin_memory to return a distinct tensor object on CPU
+    monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self: self.clone(), raising=False)
+
+    cfg = Wan22DualExpertConfig(vram_budget_gb=16.0, mlp_chunk_size=0, prefetch_next_expert_pinned=True)
+    with Wan22DualExpertAdapter(hi, lo, cfg, device="cpu", pin_host=False) as adp:
+        adp.pin_host = True  # force _schedule_prefetch_other on CPU mock
+        orig_w = lo.blocks[0]._parameters["weight"]
+        orig_buf = lo.blocks[0]._buffers["scale_buf"]
+        adp._schedule_prefetch_other("high")
+        assert adp._prefetch_future is not None
+        adp._prefetch_future.result(timeout=5.0)
+
+        assert "low" in adp._pinned_experts
+        assert lo.blocks[0]._parameters["weight"] is not orig_w
+        assert lo.blocks[0].base._parameters["weight"] is lo.blocks[0]._parameters["weight"]
+        assert lo.blocks[0]._buffers["scale_buf"] is not orig_buf
+        assert lo.blocks[0].base._buffers["scale_buf"] is lo.blocks[0]._buffers["scale_buf"]
+
+    # Now verify partial failure in pin_memory does NOT mark expert as pinned
+    lo2 = _MiniExpert()
+    calls = {"n": 0}
+
+    def _flaky_pin(self: torch.Tensor) -> torch.Tensor:
+        calls["n"] += 1
+        if calls["n"] >= 2:
+            raise RuntimeError("simulated pin failure")
+        return self.clone()
+
+    monkeypatch.setattr(torch.Tensor, "pin_memory", _flaky_pin, raising=False)
+    with Wan22DualExpertAdapter(_MiniExpert(), lo2, cfg, device="cpu", pin_host=False) as adp2:
+        adp2.pin_host = True
+        adp2._schedule_prefetch_other("high")
+        assert adp2._prefetch_future is not None
+        adp2._prefetch_future.result(timeout=5.0)
+
+        assert "low" not in adp2._pinned_experts
+        # First successful tensor still synced to _base_mod
+        assert lo2.blocks[0].base._parameters["weight"] is lo2.blocks[0]._parameters["weight"]
+
+
+def test_grouped_streaming_keeps_unpartitioned_scaffolding_across_forwards(monkeypatch) -> None:
+    import orbit_x2v.dense.streaming as streaming_mod
+    from orbit_x2v.dense.loader import SVDQuantBypassLinear
+    from orbit_x2v.dense.streaming import FixedSlotBlockStreamer, StreamingGranularity
+
+    class _GroupBlock(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.l1 = nn.Linear(4, 4, bias=False)
+            self.l2 = nn.Linear(4, 4, bias=False)
+            self.gate_wrap = SVDQuantBypassLinear(nn.Linear(4, 4, bias=False).requires_grad_(False))
+            # Direct parameter on block root stays outside leaf groups (_unpartitioned_orig_refs)
+            self.gate_scale = nn.Parameter(torch.full((4,), 2.0), requires_grad=False)
+            self.sync_calls = 0
+
+        def _sync_base_tensors(self) -> None:
+            self.sync_calls += 1
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.l2(self.l1(x)) * self.gate_scale
+
+    class _ToyGroupedDM(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.blocks = nn.ModuleList([_GroupBlock(), _GroupBlock()])
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            for blk in self.blocks:
+                x = blk(x)
+            return x
+
+    dm = _ToyGroupedDM()
+    orig_scale0 = dm.blocks[0].gate_scale
+    orig_unpart_w0 = dm.blocks[0].gate_wrap._parameters["weight"]
+
+    orig_move = streaming_mod._move_tensor_obj
+
+    def _clone_on_move(obj, device):
+        if torch.is_tensor(obj):
+            return obj.clone().to(device=device)
+        return orig_move(obj, device)
+
+    monkeypatch.setattr(streaming_mod, "_move_tensor_obj", _clone_on_move)
+
+    streamer = FixedSlotBlockStreamer(
+        dm,
+        keep_gpu_blocks=0,
+        device="cpu",
+        pin_host=False,
+        granularity=StreamingGranularity.LINEAR_GROUP,
+        linear_group_size=1,
+        auto_rebind=False,
+    )
+    try:
+        # _move_ungrouped_subtree_to_device must move scaffolding AND sync it
+        assert len(streamer._unpartitioned_orig_refs) == 2
+        assert dm.blocks[0].gate_scale is not orig_scale0
+        assert dm.blocks[0].sync_calls >= 1
+        assert dm.blocks[0].gate_wrap.base._parameters["weight"] is dm.blocks[0].gate_wrap._parameters["weight"]
+
+        moved_scale0 = dm.blocks[0].gate_scale
+        x = torch.randn(2, 4)
+        y1 = dm(x)
+        # End-of-forward restore_host_refs(include_unpartitioned=False) must NOT revert unpartitioned scaffolding
+        assert dm.blocks[0].gate_scale is moved_scale0
+        y2 = dm(x)
+        assert torch.allclose(y1, y2)
+        assert dm.blocks[0].gate_scale is moved_scale0
+    finally:
+        streamer.close()
+
+    # After close(), full restore_host_refs() restores unpartitioned originals and grouped host storage
+    assert dm.blocks[0].gate_scale is orig_scale0
+    assert torch.allclose(dm.blocks[0].gate_wrap._parameters["weight"], orig_unpart_w0)
+    assert dm.blocks[0].gate_wrap.base._parameters["weight"] is dm.blocks[0].gate_wrap._parameters["weight"]
