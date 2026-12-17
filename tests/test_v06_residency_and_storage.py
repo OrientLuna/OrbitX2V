@@ -130,6 +130,23 @@ def test_model_residency_handle_state_machine_and_leases() -> None:
     assert handle.phase == "evicted_meta"
     assert handle._rehydrating is False
     assert handle.needs_rehydrate() is True
+    with pytest.raises(RuntimeError, match="rehydration token"):
+        handle.commit_rehydrate(_DummyDM(), token=tok)
+    assert handle.phase == "evicted_meta"
+
+    # Partial meta eviction + failed rehydration preserves residual byte telemetry and rejects stale token commits.
+    partial_handle = ModelResidencyHandle(_DummyDM(), ownership_mode="streamed")
+    assert partial_handle.begin_evict() is True
+    partial_handle.commit_evict(to_meta=True, vram_bytes=256, host_bytes=512)
+    tok_p = partial_handle.begin_rehydrate()
+    assert tok_p is not None
+    partial_handle.fail_rehydrate(token=tok_p)
+    assert partial_handle.phase == "evicted_meta"
+    assert partial_handle.reported_vram_bytes == 256
+    assert partial_handle.reported_host_bytes == 512
+    with pytest.raises(RuntimeError, match="rehydration token"):
+        partial_handle.commit_rehydrate(_DummyDM(), token=tok_p)
+    assert partial_handle.phase == "evicted_meta"
 
     tok2 = handle.begin_rehydrate()
     assert tok2 is not None and tok2 != tok

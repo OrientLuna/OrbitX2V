@@ -194,9 +194,8 @@ class ModelResidencyHandle:
     def commit_rehydrate(self, new_dm: Any, *, host_bytes: int = 0, token: int | None = None) -> int:
         """Publish a newly re-hydrated model instance using the exclusive active token."""
         with self._lock:
-            if self._rehydrating:
-                if token is None or token != self._rehydrate_token:
-                    raise RuntimeError("Invalid or stale rehydration token")
+            if not self._rehydrating or token is None or token != self._rehydrate_token:
+                raise RuntimeError("Invalid or stale rehydration token")
             self._set_dm_ref_locked(new_dm)
             self.generation += 1
             self.phase = "unloaded"
@@ -214,8 +213,6 @@ class ModelResidencyHandle:
             if not self._rehydrating or token is None or token != self._rehydrate_token:
                 return
             self.phase = "evicted_meta"
-            self.reported_vram_bytes = 0
-            self.reported_host_bytes = 0
             self._rehydrating = False
             self._rehydrate_token = None
             self._cond.notify_all()
