@@ -2,6 +2,15 @@
 
 All notable changes to **OrbitX2V (`orbit-x2v`)** are documented in this file.
 
+## [0.6.0] - 2026-12-17
+
+### Added & Changed
+- **Explicit Residency Ownership & VRAM/Host-RAM Budget Split (`dense/residency.py`, `dense/stage_admission.py`, `dense/__init__.py`)**: Introduced explicit `ownership_mode` routing (`"auto"`, `"native"`, `"streamed"`), `resolve_residency_ownership()`, and dedicated host-RAM budget helpers (`plan_host_ram_budget()`, `measure_host_memory()`, `estimate_streamed_host_peak_bytes()`, `estimate_full_model_bytes()`), reporting honest `residency_owner`, `estimated_vram_peak_mib`, `estimated_host_peak_mib`, and `orbit_streamer_host_peak_mib` metrics in `schema_version = 3`.
+- **Single-Load Header Routing & Native Patcher Probes (`dense/residency.py`)**: Added header-based residency planning (`inspect_checkpoint_residency_header()`) so loaders resolve `native` vs `streamed` ownership before full weight materialization in a single disk pass (`load_calls == 1`), plus `probe_native_patcher_layout()` covering `bfloat16`, `TensorCoreFP8Layout`, `AsymW4A8Int8Layout`, and exception-safe CUDA frame cleanup (`post_unload_alloc_delta_bytes == 0`).
+- **Verification**: Physical multi-GPU matrix verified on RTX 5060 Ti 16 GB (native 16 GB + simulated 12 GB/10 GB VRAM pressure via `VramOccupierGuard`: `33/33` L1 lifecycle smoke cases passed, Blackwell native TensorCore NVFP4 E2E passed with `scaled_mm=6000` / `dequantize=0`, `33f` Wan2.2 Fun-VACE W4A8 dual-expert E2E passed with `11.671 GiB` peak CUDA alloc and `PSNR 37.786 dB` / `SSIM 0.99845` vs FP8 teacher, and multi-family `ownership_mode` probes passed with `0.0 MiB` post-detach residual), RTX 3080 20 GiB, and CMP 90HX 10 GiB.
+
+[Release notes](docs/RELEASE_NOTES_v0.6.0.md) · [中文说明](docs/RELEASE_NOTES_v0.6.0_zh.md)
+
 ## [0.5.8] - 2026-12-17
 
 ### Fixed & Hardened
