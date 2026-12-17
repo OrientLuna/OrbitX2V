@@ -211,6 +211,25 @@ def test_model_residency_handle_state_machine_and_leases() -> None:
     assert copied.current_dm() is None
     assert copied.generation == handle.generation
 
+    # KeyboardInterrupt inside commit_rehydrate (after phase assignment) rolls back cleanly to evicted_meta.
+    commit_kb = ModelResidencyHandle(_DummyDM(), ownership_mode="streamed")
+    assert commit_kb.begin_evict() is True
+    commit_kb.commit_evict(to_meta=True, host_bytes=0)
+    tok_kb = commit_kb.begin_rehydrate()
+    assert tok_kb is not None
+    class _BoomInt:
+        def __int__(self) -> int:
+            raise KeyboardInterrupt("commit interrupted")
+    with pytest.raises(KeyboardInterrupt, match="commit interrupted"):
+        commit_kb.commit_rehydrate(_DummyDM(), host_bytes=_BoomInt(), token=tok_kb)  # type: ignore[arg-type]
+    assert commit_kb._rehydrating is False
+    assert commit_kb.phase == "evicted_meta"
+    assert commit_kb.generation == 0
+    tok_kb2 = commit_kb.begin_rehydrate()
+    assert tok_kb2 is not None and tok_kb2 != tok_kb
+    assert commit_kb.commit_rehydrate(_DummyDM(), host_bytes=128, token=tok_kb2) == 1
+    assert commit_kb.phase == "unloaded"
+
 
 def test_raw_tensor_to_meta_and_mid_eviction_continues_across_submodules() -> None:
     """Verify `.to('meta')` on non-Parameter weights and full-tree eviction even if one sync raises."""
@@ -254,3 +273,17 @@ def test_raw_tensor_to_meta_and_mid_eviction_continues_across_submodules() -> No
     from orbit_x2v.dense.streaming import measure_module_device_bytes
     residual = measure_module_device_bytes(root)
     assert residual.get("cpu", 0) == 4 * 4 * 4
+
+    # KeyboardInterrupt inside SVDQuantBypassLinear._apply restores popped non-Parameter _parameters entry.
+    wrap_kb = SVDQuantBypassLinear(torch.nn.Linear(4, 4, bias=False))
+    raw_kb = torch.full((4, 4), 3.0, dtype=torch.float32)
+    wrap_kb._parameters["weight"] = raw_kb
+    def _kb_fn(t: torch.Tensor) -> torch.Tensor:
+        if t is raw_kb:
+            raise KeyboardInterrupt("apply interrupted")
+        return t
+    with pytest.raises(KeyboardInterrupt, match="apply interrupted"):
+        wrap_kb._apply(_kb_fn)
+    assert wrap_kb._parameters.get("weight") is raw_kb
+    wrap_kb.to("meta")
+    assert wrap_kb._parameters["weight"].device.type == "meta"

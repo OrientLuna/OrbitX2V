@@ -209,16 +209,36 @@ class ModelResidencyHandle:
         with self._lock:
             if not self._rehydrating or token is None or token != self._rehydrate_token:
                 raise RuntimeError("Invalid or stale rehydration token")
-            self._set_dm_ref_locked(new_dm)
-            self.generation += 1
-            self.phase = "unloaded"
-            self.reported_vram_bytes = 0
-            self.reported_host_bytes = max(0, int(host_bytes))
-            self.evict_deferred = False
-            self._rehydrating = False
-            self._rehydrate_token = None
-            self._cond.notify_all()
-            return self.generation
+            prev_dm_ref = self._dm_ref
+            prev_gen = self.generation
+            prev_phase = self.phase
+            prev_vram = self.reported_vram_bytes
+            prev_host = self.reported_host_bytes
+            prev_deferred = self.evict_deferred
+            committed = False
+            try:
+                self._set_dm_ref_locked(new_dm)
+                self.generation = prev_gen + 1
+                self.phase = "unloaded"
+                self.reported_vram_bytes = 0
+                self.reported_host_bytes = max(0, int(host_bytes))
+                self.evict_deferred = False
+                self._rehydrating = False
+                self._rehydrate_token = None
+                self._cond.notify_all()
+                committed = True
+                return self.generation
+            finally:
+                if not committed:
+                    self._dm_ref = prev_dm_ref
+                    self.generation = prev_gen
+                    self.phase = prev_phase
+                    self.reported_vram_bytes = prev_vram
+                    self.reported_host_bytes = prev_host
+                    self.evict_deferred = prev_deferred
+                    self._rehydrating = False
+                    self._rehydrate_token = None
+                    self._cond.notify_all()
 
     def fail_rehydrate(self, *, token: int | None = None) -> None:
         """Abort the active rehydration only when the caller holds the owning token."""

@@ -910,44 +910,44 @@ class SVDQuantBypassLinear(torch.nn.Module):
         # PyTorch nn.Module._apply asserts non-Parameter tensors in _parameters fail on device/meta moves;
         # detach and transform raw entries (e.g. raw Tensor or QuantizedTensor) explicitly around super()._apply.
         raw_params: dict[str, torch.Tensor] = {}
-        for pname in list(self._parameters.keys()):
-            pval = self._parameters.get(pname)
-            if pval is not None and not isinstance(pval, torch.nn.Parameter):
-                raw_params[pname] = self._parameters.pop(pname)
         try:
-            super()._apply(fn, recurse=recurse)
-            with torch.no_grad():
-                for pname, pval in raw_params.items():
-                    self._parameters[pname] = fn(pval)
-        except RuntimeError as exc:
-            for pname, pval in raw_params.items():
-                self._parameters.setdefault(pname, pval)
-            if "swap" not in str(exc).lower():
-                raise
-            if recurse:
-                for module in self.children():
-                    module._apply(fn)
-            for key, param in list(self._parameters.items()):
-                if param is None:
-                    continue
+            for pname in list(self._parameters.keys()):
+                pval = self._parameters.get(pname)
+                if pval is not None and not isinstance(pval, torch.nn.Parameter):
+                    raw_params[pname] = self._parameters.pop(pname)
+            try:
+                super()._apply(fn, recurse=recurse)
                 with torch.no_grad():
-                    param_applied = fn(param)
-                if isinstance(param_applied, torch.nn.Parameter):
-                    self._parameters[key] = param_applied
-                elif isinstance(param_applied, torch.Tensor):
-                    # Preserve QuantizedTensor subclasses directly or re-wrap plain tensors as Parameter
-                    self._parameters[key] = (
-                        param_applied
-                        if type(param_applied) is not torch.Tensor
-                        else torch.nn.Parameter(param_applied, requires_grad=bool(getattr(param, "requires_grad", False)))
-                    )
-            for key, buf in list(self._buffers.items()):
-                if buf is not None:
-                    self._buffers[key] = fn(buf)
-        except Exception:
+                    for pname, pval in raw_params.items():
+                        self._parameters[pname] = fn(pval)
+            except RuntimeError as exc:
+                if "swap" not in str(exc).lower():
+                    raise
+                for pname, pval in raw_params.items():
+                    self._parameters.setdefault(pname, pval)
+                if recurse:
+                    for module in self.children():
+                        module._apply(fn)
+                for key, param in list(self._parameters.items()):
+                    if param is None:
+                        continue
+                    with torch.no_grad():
+                        param_applied = fn(param)
+                    if isinstance(param_applied, torch.nn.Parameter):
+                        self._parameters[key] = param_applied
+                    elif isinstance(param_applied, torch.Tensor):
+                        # Preserve QuantizedTensor subclasses directly or re-wrap plain tensors as Parameter
+                        self._parameters[key] = (
+                            param_applied
+                            if type(param_applied) is not torch.Tensor
+                            else torch.nn.Parameter(param_applied, requires_grad=bool(getattr(param, "requires_grad", False)))
+                        )
+                for key, buf in list(self._buffers.items()):
+                    if buf is not None:
+                        self._buffers[key] = fn(buf)
+        finally:
             for pname, pval in raw_params.items():
                 self._parameters.setdefault(pname, pval)
-            raise
         self._sync_base_tensors()
         if self._lora_adapters:
             self._lora_adapters = [
