@@ -618,6 +618,80 @@ def test_raw_tensor_to_meta_and_mid_eviction_continues_across_submodules() -> No
     assert beg_ev.begin_evict() is True
     beg_ev.cancel_evict()
 
+    # R22 P1 #1: fail_rehydrate interrupted on `with self._lock:` still clears _rehydrating.
+    reh_lock_handle = ModelResidencyHandle(torch.nn.Linear(2, 2), ownership_mode="streamed")
+    reh_lock_handle.commit_load("resident_streamed", vram_bytes=256, host_bytes=256)
+    assert reh_lock_handle.begin_evict() is True
+    reh_lock_handle.commit_evict(to_meta=True, vram_bytes=0, host_bytes=0)
+    tok_reh_lock = reh_lock_handle.begin_rehydrate()
+    assert tok_reh_lock is not None
+    fired_reh_lock = [False]
+    def _trace_reh_lock(frame, event, arg):
+        if frame.f_code.co_name == "fail_rehydrate" and event == "line":
+            line = linecache.getline(frame.f_code.co_filename, frame.f_lineno).strip()
+            if line == "with self._lock:" and not fired_reh_lock[0]:
+                fired_reh_lock[0] = True
+                raise KeyboardInterrupt("trace fail_rehydrate lock")
+        return _trace_reh_lock
+    sys.settrace(_trace_reh_lock)
+    try:
+        with pytest.raises(KeyboardInterrupt, match="trace fail_rehydrate lock"):
+            reh_lock_handle.fail_rehydrate(token=tok_reh_lock)
+    finally:
+        sys.settrace(None)
+    assert fired_reh_lock == [True]
+    assert reh_lock_handle._rehydrating is False
+    assert reh_lock_handle.phase == "evicted_meta"
+    tok_reh_lock2 = reh_lock_handle.begin_rehydrate()
+    assert tok_reh_lock2 is not None
+    reh_lock_handle.fail_rehydrate(token=tok_reh_lock2)
+
+    # R22 P1 #2: commit_evict(to_meta=False) interrupted on `self._cond.notify_all()` still wakes sleeping lease() thread.
+    import threading
+    import time
+    wake_handle = ModelResidencyHandle(torch.nn.Linear(2, 2), ownership_mode="streamed")
+    wake_handle.commit_load("resident_streamed", vram_bytes=256, host_bytes=256)
+    assert wake_handle.begin_evict() is True
+    lease_started = threading.Event()
+    lease_entered = threading.Event()
+    def _waiting_lease_worker() -> None:
+        lease_started.set()
+        with wake_handle.lease():
+            lease_entered.set()
+    waiter = threading.Thread(target=_waiting_lease_worker)
+    waiter.start()
+    assert lease_started.wait(timeout=2.0) is True
+    time.sleep(0.05)
+    fired_commit_notify = [False]
+    def _trace_commit_notify(frame, event, arg):
+        if frame.f_code.co_name == "commit_evict" and event == "line":
+            line = linecache.getline(frame.f_code.co_filename, frame.f_lineno).strip()
+            if line == "self._cond.notify_all()" and not fired_commit_notify[0]:
+                fired_commit_notify[0] = True
+                raise KeyboardInterrupt("trace commit_evict notify")
+        return _trace_commit_notify
+    sys.settrace(_trace_commit_notify)
+    try:
+        with pytest.raises(KeyboardInterrupt, match="trace commit_evict notify"):
+            wake_handle.commit_evict(to_meta=False, vram_bytes=0, host_bytes=256)
+    finally:
+        sys.settrace(None)
+    assert fired_commit_notify == [True]
+    assert lease_entered.wait(timeout=2.0) is True
+    waiter.join(timeout=2.0)
+    assert not waiter.is_alive()
+    assert wake_handle.active_leases == 0
+
+    # R22 note: fail_evict clears evict_deferred as well.
+    def_handle = ModelResidencyHandle(torch.nn.Linear(2, 2), ownership_mode="streamed")
+    def_handle.commit_load("resident_streamed", vram_bytes=256, host_bytes=256)
+    assert def_handle.begin_evict() is True
+    assert def_handle.request_evict() is False
+    assert def_handle.evict_deferred is True
+    def_handle.fail_evict(vram_bytes=128, host_bytes=0)
+    assert def_handle.phase == "offload_failed"
+    assert def_handle.evict_deferred is False
+
     reh_fail_handle = ModelResidencyHandle(torch.nn.Linear(2, 2), ownership_mode="streamed")
     reh_fail_handle.commit_load("resident_streamed", vram_bytes=256, host_bytes=256)
     assert reh_fail_handle.begin_evict() is True
@@ -766,5 +840,47 @@ def test_custom_child_post_super_apply_attr_converts_in_fallback() -> None:
     assert outer.post_super_swap.failed_once is True
     assert outer.post_super_swap.weight.dtype == torch.float64
     assert outer.post_super_swap.extra_tensor.dtype == torch.float64
+    assert old_w_stor() is None
+    assert old_extra_stor() is None
+
+
+def test_custom_child_real_pytorch_swap_weakref_fallback_converts_all() -> None:
+    """R22 P1 #3: real PyTorch swap_tensors weakref failure recovers child params + custom post-super attrs."""
+    if not hasattr(torch.__future__, "set_swap_module_params_on_conversion"):
+        pytest.skip("torch.__future__.set_swap_module_params_on_conversion unavailable")
+
+    from orbit_x2v.dense.loader import SVDQuantBypassLinear
+
+    class _RealSwapChild(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.ones(4, 4, dtype=torch.float32))
+            self.extra_tensor = torch.ones(4, 4, dtype=torch.float32)
+
+        def _apply(self, fn, recurse: bool = True):
+            super()._apply(fn, recurse=recurse)
+            self.extra_tensor = fn(self.extra_tensor)
+            return self
+
+    outer = SVDQuantBypassLinear(torch.nn.Linear(4, 4, bias=False))
+    outer.real_swap_child = _RealSwapChild()
+    param_weakref = weakref.ref(outer.real_swap_child.weight)
+    old_w_stor = weakref.ref(outer.real_swap_child.weight.untyped_storage())
+    old_extra_stor = weakref.ref(outer.real_swap_child.extra_tensor.untyped_storage())
+
+    prev_overwrite = torch.__future__.get_overwrite_module_params_on_conversion()
+    prev_swap = torch.__future__.get_swap_module_params_on_conversion()
+    torch.__future__.set_swap_module_params_on_conversion(True)
+    torch.__future__.set_overwrite_module_params_on_conversion(False)
+    try:
+        outer.to(dtype=torch.float64)
+    finally:
+        torch.__future__.set_swap_module_params_on_conversion(prev_swap)
+        torch.__future__.set_overwrite_module_params_on_conversion(prev_overwrite)
+
+    assert outer.real_swap_child.weight.dtype == torch.float64
+    assert outer.real_swap_child.extra_tensor.dtype == torch.float64
+    del param_weakref
+    gc.collect()
     assert old_w_stor() is None
     assert old_extra_stor() is None

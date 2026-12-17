@@ -114,6 +114,7 @@ class ModelResidencyHandle:
         """Hold an active compute/copy lease; blocks on ongoing transitions and rejects evicted_meta."""
         acquired = False
         released = False
+        notified = False
         release_target: int | None = None
         try:
             with self._lock:
@@ -148,16 +149,20 @@ class ModelResidencyHandle:
                                 )
                                 released = True
                             self._cond.notify_all()
+                            notified = True
                 except BaseException:
-                    if not released:
+                    if not released or not notified:
                         with self._lock:
-                            self.active_leases = (
-                                max(0, self.active_leases - 1)
-                                if release_target is None
-                                else release_target
-                            )
-                            released = True
-                            self._cond.notify_all()
+                            if not released:
+                                self.active_leases = (
+                                    max(0, self.active_leases - 1)
+                                    if release_target is None
+                                    else release_target
+                                )
+                                released = True
+                            if not notified:
+                                self._cond.notify_all()
+                                notified = True
                     raise
 
     def commit_load(
@@ -213,10 +218,12 @@ class ModelResidencyHandle:
     def cancel_evict(self) -> None:
         """Release an active eviction claim without mutating phase or byte telemetry."""
         done = False
+        notified = False
         try:
             with self._lock:
                 if not self._evicting:
                     done = True
+                    notified = True
                     return
                 try:
                     self._evicting = False
@@ -226,18 +233,22 @@ class ModelResidencyHandle:
                         self._evicting = False
                         done = True
                     self._cond.notify_all()
+                    notified = True
         except BaseException:
-            if not done:
+            if not done or not notified:
                 with self._lock:
-                    if self._evicting:
+                    if not done and self._evicting:
                         self._evicting = False
-                        self._cond.notify_all()
                     done = True
+                    if not notified:
+                        self._cond.notify_all()
+                        notified = True
             raise
 
     def commit_evict(self, *, to_meta: bool, vram_bytes: int = 0, host_bytes: int = 0) -> None:
         """Record a completed (or partial-residual) eviction to CPU or meta and wake waiters."""
         done = False
+        notified = False
         try:
             with self._lock:
                 try:
@@ -254,23 +265,29 @@ class ModelResidencyHandle:
                         self._evicting = False
                         done = True
                     self._cond.notify_all()
+                    notified = True
         except BaseException:
-            if not done:
+            if not done or not notified:
                 with self._lock:
-                    self.phase = "evicted_meta" if to_meta else "unloaded"
-                    self.evict_deferred = False
-                    self._evicting = False
-                    self._cond.notify_all()
-                    done = True
+                    if not done:
+                        self.phase = "evicted_meta" if to_meta else "unloaded"
+                        self.evict_deferred = False
+                        self._evicting = False
+                        done = True
+                    if not notified:
+                        self._cond.notify_all()
+                        notified = True
             raise
 
     def fail_evict(self, *, vram_bytes: int, host_bytes: int) -> None:
         """Record a failed offload without lying to callers about freed VRAM."""
         done = False
+        notified = False
         try:
             with self._lock:
                 try:
                     self.phase = "offload_failed"
+                    self.evict_deferred = False
                     self.reported_vram_bytes = max(0, int(vram_bytes))
                     self.reported_host_bytes = max(0, int(host_bytes))
                     self._evicting = False
@@ -278,16 +295,22 @@ class ModelResidencyHandle:
                 finally:
                     if not done:
                         self.phase = "offload_failed"
+                        self.evict_deferred = False
                         self._evicting = False
                         done = True
                     self._cond.notify_all()
+                    notified = True
         except BaseException:
-            if not done:
+            if not done or not notified:
                 with self._lock:
-                    self.phase = "offload_failed"
-                    self._evicting = False
-                    self._cond.notify_all()
-                    done = True
+                    if not done:
+                        self.phase = "offload_failed"
+                        self.evict_deferred = False
+                        self._evicting = False
+                        done = True
+                    if not notified:
+                        self._cond.notify_all()
+                        notified = True
             raise
 
     def needs_rehydrate(self) -> bool:
@@ -357,13 +380,13 @@ class ModelResidencyHandle:
     def fail_rehydrate(self, *, token: int | None = None) -> None:
         """Abort the active rehydration only when the caller holds the owning token."""
         done = False
-        authorized = False
+        notified = False
         try:
             with self._lock:
                 if not self._rehydrating or token is None or token != self._rehydrate_token:
                     done = True
+                    notified = True
                     return
-                authorized = True
                 try:
                     self.phase = "evicted_meta"
                     self._rehydrating = False
@@ -376,15 +399,21 @@ class ModelResidencyHandle:
                         self._rehydrate_token = None
                         done = True
                     self._cond.notify_all()
+                    notified = True
         except BaseException:
-            if authorized and not done:
+            if not done or not notified:
                 with self._lock:
-                    if self._rehydrating and self._rehydrate_token == token:
-                        self.phase = "evicted_meta"
-                        self._rehydrating = False
-                        self._rehydrate_token = None
+                    if not done:
+                        if self._rehydrating and token is not None and token == self._rehydrate_token:
+                            self.phase = "evicted_meta"
+                            self._rehydrating = False
+                            self._rehydrate_token = None
+                        else:
+                            notified = True
+                        done = True
+                    if not notified:
                         self._cond.notify_all()
-                    done = True
+                        notified = True
             raise
 
     def __deepcopy__(self, memo: dict[int, Any]) -> "ModelResidencyHandle":

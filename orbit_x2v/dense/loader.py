@@ -998,10 +998,7 @@ class SVDQuantBypassLinear(torch.nn.Module):
                     applied_out_sigs.add(out_dsig)
             return out
 
-        def _fallback_apply_module(mod: torch.nn.Module) -> None:
-            if mod is not self and type(mod)._apply is not torch.nn.Module._apply:
-                mod._apply(_tracked_fn)
-                return
+        def _fallback_apply_slots(mod: torch.nn.Module) -> None:
             if recurse:
                 for module in mod.children():
                     _fallback_apply_module(module)
@@ -1013,29 +1010,66 @@ class SVDQuantBypassLinear(torch.nn.Module):
                     rec = applied_records.get(id(param))
                     if rec is not None and rec[1] is not param and _tensor_sig(param) == rec[0]:
                         param_applied = rec[1]
+                    elif rec is not None and rec[1] is param and isinstance(param, torch.nn.Parameter):
+                        param_applied = torch.nn.Parameter(
+                            param.detach(),
+                            requires_grad=bool(param.requires_grad),
+                        )
+                        if param.grad is not None:
+                            param_applied.grad = param.grad
                     else:
                         continue
                 else:
                     with torch.no_grad():
                         param_applied = _tracked_fn(param)
                 if isinstance(param_applied, torch.nn.Parameter):
-                    mod._parameters[key] = param_applied
+                    if param_applied is param:
+                        new_p = torch.nn.Parameter(
+                            param.detach(),
+                            requires_grad=bool(param.requires_grad),
+                        )
+                        if param.grad is not None:
+                            new_p.grad = param.grad
+                    else:
+                        new_p = param_applied
                 elif isinstance(param_applied, torch.Tensor):
                     # Preserve QuantizedTensor subclasses directly or re-wrap plain tensors as Parameter
-                    mod._parameters[key] = (
+                    new_p = (
                         param_applied
                         if type(param_applied) is not torch.Tensor
                         else torch.nn.Parameter(param_applied, requires_grad=bool(getattr(param, "requires_grad", False)))
                     )
+                else:
+                    continue
+                mod._parameters[key] = new_p
+                applied_out_ids.add(id(new_p))
             for key, buf in list(mod._buffers.items()):
                 if buf is None:
                     continue
                 if (mod_id, "buf", key) in completed_slots:
                     rec = applied_records.get(id(buf))
                     if rec is not None and rec[1] is not buf and _tensor_sig(buf) == rec[0]:
-                        mod._buffers[key] = rec[1]
+                        new_b = rec[1]
+                        mod._buffers[key] = new_b
+                        if new_b is not None:
+                            applied_out_ids.add(id(new_b))
                     continue
-                mod._buffers[key] = _tracked_fn(buf)
+                new_b = _tracked_fn(buf)
+                mod._buffers[key] = new_b
+                if new_b is not None:
+                    applied_out_ids.add(id(new_b))
+
+        def _fallback_apply_module(mod: torch.nn.Module) -> None:
+            if mod is not self and type(mod)._apply is not torch.nn.Module._apply:
+                try:
+                    mod._apply(_tracked_fn)
+                except RuntimeError as child_exc:
+                    if "swap" not in str(child_exc).lower():
+                        raise
+                    _fallback_apply_slots(mod)
+                    mod._apply(_tracked_fn)
+                return
+            _fallback_apply_slots(mod)
 
         raw_params: dict[str, torch.Tensor] = {}
         apply_ok = False
