@@ -478,3 +478,86 @@ def test_raw_tensor_to_meta_and_mid_eviction_continues_across_submodules() -> No
     assert beg_ev.active_leases == 0
     assert beg_ev.begin_evict() is True
     beg_ev.cancel_evict()
+
+    # R19 P1 #1: sys.settrace KeyboardInterrupt inside commit_evict() after writing phase still clears _evicting.
+    assert beg_ev.begin_evict() is True
+    fired_commit_ev = [False]
+    def _trace_commit_ev(frame, event, arg):
+        if frame.f_code.co_name == "commit_evict" and event == "line":
+            line = linecache.getline(frame.f_code.co_filename, frame.f_lineno).strip()
+            if line == "self.reported_vram_bytes = vram_val" and not fired_commit_ev[0]:
+                fired_commit_ev[0] = True
+                raise KeyboardInterrupt("trace commit_evict")
+        return _trace_commit_ev
+    sys.settrace(_trace_commit_ev)
+    try:
+        with pytest.raises(KeyboardInterrupt, match="trace commit_evict"):
+            beg_ev.commit_evict(to_meta=True, vram_bytes=0, host_bytes=0)
+    finally:
+        sys.settrace(None)
+    assert fired_commit_ev == [True]
+    assert beg_ev._evicting is False
+    assert beg_ev.begin_evict() is True
+    beg_ev.cancel_evict()
+
+    # R19 P1 #2: sys.settrace KeyboardInterrupt on the lease() finally decrement line still decrements active_leases.
+    beg_ev.commit_load("resident_streamed", vram_bytes=256, host_bytes=256)
+    fired_lease_dec = [False]
+    def _trace_lease_dec(frame, event, arg):
+        if frame.f_code.co_name == "lease" and event == "line":
+            line = linecache.getline(frame.f_code.co_filename, frame.f_lineno).strip()
+            if line == "self.active_leases = max(0, self.active_leases - 1)" and not fired_lease_dec[0]:
+                fired_lease_dec[0] = True
+                raise KeyboardInterrupt("trace lease decrement")
+        return _trace_lease_dec
+    sys.settrace(_trace_lease_dec)
+    try:
+        with pytest.raises(KeyboardInterrupt, match="trace lease decrement"):
+            with beg_ev.lease():
+                pass
+    finally:
+        sys.settrace(None)
+    assert fired_lease_dec == [True]
+    assert beg_ev.active_leases == 0
+    assert beg_ev.begin_evict() is True
+    beg_ev.cancel_evict()
+
+
+def test_nested_svdquant_bypass_fallback_apply_syncs_and_releases_old_storage() -> None:
+    """R19 P2 #3: unvisited nested SVDQuantBypassLinear child runs _apply and syncs _base_mod during fallback."""
+    from orbit_x2v.dense.loader import SVDQuantBypassLinear
+
+    class _FailOnceSwapChild(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.failed_once = False
+
+        def _apply(self, fn, recurse: bool = True):
+            if not self.failed_once:
+                self.failed_once = True
+                raise RuntimeError("simulated swap error")
+            return super()._apply(fn, recurse=recurse)
+
+    outer = SVDQuantBypassLinear(torch.nn.Linear(4, 4, bias=False))
+    outer.first_swap = _FailOnceSwapChild()
+    outer.second_bypass = SVDQuantBypassLinear(torch.nn.Linear(4, 4, bias=False))
+    old_child_stor = weakref.ref(outer.second_bypass.weight.untyped_storage())
+
+    prev_overwrite = torch.__future__.get_overwrite_module_params_on_conversion()
+    has_swap_future = hasattr(torch.__future__, "get_swap_module_params_on_conversion")
+    prev_swap = torch.__future__.get_swap_module_params_on_conversion() if has_swap_future else False
+    torch.__future__.set_overwrite_module_params_on_conversion(True)
+    if has_swap_future:
+        torch.__future__.set_swap_module_params_on_conversion(False)
+    try:
+        outer.to(dtype=torch.float64)
+    finally:
+        torch.__future__.set_overwrite_module_params_on_conversion(prev_overwrite)
+        if has_swap_future:
+            torch.__future__.set_swap_module_params_on_conversion(prev_swap)
+
+    gc.collect()
+    assert outer.first_swap.failed_once is True
+    assert outer.second_bypass.weight.dtype == torch.float64
+    assert outer.second_bypass.base.weight is outer.second_bypass.weight
+    assert old_child_stor() is None
