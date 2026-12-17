@@ -958,40 +958,8 @@ class SVDQuantBypassLinear(torch.nn.Module):
                 pass
             return (type(t), ptr, qptr, shape, stride, storage_offset, dtype, dev, ver)
 
-        def _tensor_data_sig(t: Any) -> tuple[Any, ...] | None:
-            ptr, qptr = _tensor_ptrs(t)
-            if not ptr and not qptr:
-                return None
-            shape = None
-            stride = None
-            storage_offset = None
-            dtype = None
-            dev = ""
-            try:
-                shape = tuple(t.shape)
-            except Exception:
-                pass
-            try:
-                stride = tuple(t.stride())
-            except Exception:
-                pass
-            try:
-                storage_offset = int(t.storage_offset())
-            except Exception:
-                pass
-            try:
-                dtype = getattr(t, "dtype", None)
-            except Exception:
-                pass
-            try:
-                dev = str(getattr(t, "device", ""))
-            except Exception:
-                pass
-            return (ptr, qptr, shape, stride, storage_offset, dtype, dev)
-
         applied_records: dict[int, tuple[tuple[Any, ...], Any]] = {}
         applied_out_ids: set[int] = set()
-        applied_out_sigs: set[tuple[Any, ...]] = set()
         slot_keys_by_id: dict[int, list[tuple[int, str, str]]] = {}
         completed_slots: set[tuple[int, str, str]] = set()
         fallback_mode = False
@@ -1000,9 +968,6 @@ class SVDQuantBypassLinear(torch.nn.Module):
             tid = id(tensor)
             if fallback_mode:
                 if tid in applied_out_ids:
-                    return tensor
-                cur_dsig = _tensor_data_sig(tensor)
-                if cur_dsig is not None and cur_dsig in applied_out_sigs:
                     return tensor
                 rec = applied_records.get(tid)
                 if rec is not None:
@@ -1017,9 +982,6 @@ class SVDQuantBypassLinear(torch.nn.Module):
                 completed_slots.add(slot)
             if out is not None:
                 applied_out_ids.add(id(out))
-                out_dsig = _tensor_data_sig(out)
-                if out_dsig is not None:
-                    applied_out_sigs.add(out_dsig)
             return out
 
         def _fallback_apply_slots(mod: torch.nn.Module) -> None:
@@ -1143,7 +1105,6 @@ class SVDQuantBypassLinear(torch.nn.Module):
         finally:
             applied_records.clear()
             applied_out_ids.clear()
-            applied_out_sigs.clear()
             slot_keys_by_id.clear()
             completed_slots.clear()
             for pname, pval in raw_params.items():

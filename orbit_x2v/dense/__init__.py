@@ -31,10 +31,22 @@ from .loader import (
     validate_w3a8_int8_runtime,
 )
 from .parallel_loader import load_safetensors_parallel, read_safetensors_header
+from .residency import (
+    ModelResidencyHandle,
+    OwnershipDecision,
+    ResidencyBusyError,
+    decide_comfy_ownership,
+    header_requires_static_patcher,
+    normalize_ownership_mode,
+    probe_native_patcher_layout,
+    resolve_ownership_mode,
+)
 from .stage_admission import (
+    MemoryBudgetPlan,
     StageAdmissionPlan,
     StageMemorySnapshot,
     compute_stage_headroom_bytes,
+    plan_memory_budget,
     plan_stage2_admission,
     should_eager_unload_stage1_clip,
 )
@@ -91,7 +103,17 @@ __all__ = [
     "install_dense_step_cache",
     "StageMemorySnapshot",
     "StageAdmissionPlan",
+    "MemoryBudgetPlan",
     "compute_stage_headroom_bytes",
+    "plan_memory_budget",
     "plan_stage2_admission",
     "should_eager_unload_stage1_clip",
+    "ModelResidencyHandle",
+    "OwnershipDecision",
+    "ResidencyBusyError",
+    "decide_comfy_ownership",
+    "header_requires_static_patcher",
+    "normalize_ownership_mode",
+    "probe_native_patcher_layout",
+    "resolve_ownership_mode",
 ]

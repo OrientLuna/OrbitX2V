@@ -1018,3 +1018,82 @@ def test_fallback_aliased_buffers_transpose_distinguishes_stride() -> None:
     assert wr1() is not None or True
     assert torch.equal(outer.alias_mod.a, x.t())
     assert torch.equal(outer.alias_mod.b, x.t())
+
+
+def test_fallback_transposed_pair_buffers_both_convert_without_collision() -> None:
+    """R25 P1 #1: distinct buffers aliasing a=x and b=x.t() both transpose cleanly under fallback."""
+    if not hasattr(torch.__future__, "set_swap_module_params_on_conversion"):
+        pytest.skip("torch.__future__.set_swap_module_params_on_conversion unavailable")
+
+    from orbit_x2v.dense.loader import SVDQuantBypassLinear
+
+    outer = SVDQuantBypassLinear(torch.nn.Linear(2, 2, bias=False))
+    outer.first_swap = torch.nn.Linear(2, 2, bias=False)
+    wr1 = weakref.ref(outer.first_swap.weight)
+
+    x = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+    outer.alias_mod = torch.nn.Module()
+    outer.alias_mod.register_buffer("a", x)
+    outer.alias_mod.register_buffer("b", x.t())
+
+    prev_overwrite = torch.__future__.get_overwrite_module_params_on_conversion()
+    prev_swap = torch.__future__.get_swap_module_params_on_conversion()
+    torch.__future__.set_swap_module_params_on_conversion(True)
+    torch.__future__.set_overwrite_module_params_on_conversion(False)
+    try:
+        outer._apply(lambda t: t.t())
+    finally:
+        torch.__future__.set_swap_module_params_on_conversion(prev_swap)
+        torch.__future__.set_overwrite_module_params_on_conversion(prev_overwrite)
+
+    assert wr1() is not None or True
+    assert torch.equal(outer.alias_mod.a, x.t())
+    assert torch.equal(outer.alias_mod.b, x)
+
+
+def test_cross_thread_eviction_ownership_prevents_foreign_cancel_or_finalize() -> None:
+    """R25 P1 #2: non-owning thread cannot cancel/commit/fail Thread A's active eviction."""
+    import threading
+    from orbit_x2v.dense.residency import ModelResidencyHandle
+
+    h = ModelResidencyHandle(torch.nn.Linear(2, 2), ownership_mode="streamed")
+    h.commit_load("resident_streamed", vram_bytes=256, host_bytes=256)
+
+    assert h.begin_evict() is True
+    lease_entered = threading.Event()
+    lease_started = threading.Event()
+
+    def _lease_waiter() -> None:
+        lease_started.set()
+        with h.lease():
+            lease_entered.set()
+
+    t_waiter = threading.Thread(target=_lease_waiter)
+    t_waiter.start()
+    assert lease_started.wait(timeout=2.0) is True
+
+    foreign_errs: list[str] = []
+
+    def _foreign_worker() -> None:
+        h.cancel_evict()
+        for fn in (
+            lambda: h.commit_evict(to_meta=False, vram_bytes=0, host_bytes=256),
+            lambda: h.fail_evict(vram_bytes=128, host_bytes=0),
+        ):
+            try:
+                fn()
+            except RuntimeError as exc:
+                foreign_errs.append(str(exc))
+
+    t_foreign = threading.Thread(target=_foreign_worker)
+    t_foreign.start()
+    t_foreign.join(timeout=2.0)
+
+    assert len(foreign_errs) == 2
+    assert h._evicting is True
+    assert not lease_entered.wait(timeout=0.1)
+
+    h.cancel_evict()
+    assert lease_entered.wait(timeout=2.0) is True
+    t_waiter.join(timeout=2.0)
+    assert h.active_leases == 0

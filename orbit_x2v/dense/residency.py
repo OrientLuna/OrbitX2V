@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import threading
 import weakref
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from typing import Any, Iterator, Literal
+from dataclasses import dataclass
+from typing import Any, Literal
 
 OwnershipMode = Literal["auto", "native", "streamed"]
 ResolvedOwnershipMode = Literal["native", "streamed"]
@@ -225,12 +227,13 @@ class ModelResidencyHandle:
                 raise
 
     def cancel_evict(self) -> None:
-        """Release an active eviction claim without mutating phase or byte telemetry."""
+        """Release an active eviction claim only when called by its owning thread."""
+        caller_tid = threading.get_ident()
         done = False
         notified = False
         try:
             with self._lock:
-                if not self._evicting:
+                if not self._evicting or (self._evict_owner_tid is not None and self._evict_owner_tid != caller_tid):
                     done = True
                     notified = True
                     return
@@ -248,10 +251,13 @@ class ModelResidencyHandle:
         except BaseException:
             if not done or not notified:
                 with self._lock:
-                    if not done and self._evicting:
-                        self._evicting = False
-                        self._evict_owner_tid = None
-                    done = True
+                    if not done:
+                        if self._evicting and (self._evict_owner_tid is None or self._evict_owner_tid == caller_tid):
+                            self._evicting = False
+                            self._evict_owner_tid = None
+                        else:
+                            notified = True
+                        done = True
                     if not notified:
                         self._cond.notify_all()
                         notified = True
@@ -259,10 +265,15 @@ class ModelResidencyHandle:
 
     def commit_evict(self, *, to_meta: bool, vram_bytes: int = 0, host_bytes: int = 0) -> None:
         """Record a completed (or partial-residual) eviction to CPU or meta and wake waiters."""
+        caller_tid = threading.get_ident()
         done = False
         notified = False
         try:
             with self._lock:
+                if self._evicting and self._evict_owner_tid is not None and self._evict_owner_tid != caller_tid:
+                    done = True
+                    notified = True
+                    raise RuntimeError("Cannot finalize eviction owned by another thread")
                 try:
                     self.phase = "evicted_meta" if to_meta else "unloaded"
                     self.evict_deferred = False
@@ -289,15 +300,18 @@ class ModelResidencyHandle:
             if not done or not notified:
                 with self._lock:
                     if not done:
-                        self.phase = "evicted_meta" if to_meta else "unloaded"
-                        self.evict_deferred = False
-                        self._evicting = False
-                        self._evict_owner_tid = None
-                        try:
-                            self.reported_vram_bytes = max(0, int(vram_bytes))
-                            self.reported_host_bytes = max(0, int(host_bytes))
-                        except (TypeError, ValueError):
-                            pass
+                        if self._evicting and self._evict_owner_tid is not None and self._evict_owner_tid != caller_tid:
+                            notified = True
+                        else:
+                            self.phase = "evicted_meta" if to_meta else "unloaded"
+                            self.evict_deferred = False
+                            self._evicting = False
+                            self._evict_owner_tid = None
+                            try:
+                                self.reported_vram_bytes = max(0, int(vram_bytes))
+                                self.reported_host_bytes = max(0, int(host_bytes))
+                            except (TypeError, ValueError):
+                                pass
                         done = True
                     if not notified:
                         self._cond.notify_all()
@@ -306,10 +320,15 @@ class ModelResidencyHandle:
 
     def fail_evict(self, *, vram_bytes: int, host_bytes: int) -> None:
         """Record a failed offload without lying to callers about freed VRAM."""
+        caller_tid = threading.get_ident()
         done = False
         notified = False
         try:
             with self._lock:
+                if self._evicting and self._evict_owner_tid is not None and self._evict_owner_tid != caller_tid:
+                    done = True
+                    notified = True
+                    raise RuntimeError("Cannot finalize eviction owned by another thread")
                 try:
                     self.phase = "offload_failed"
                     self.evict_deferred = False
@@ -336,15 +355,18 @@ class ModelResidencyHandle:
             if not done or not notified:
                 with self._lock:
                     if not done:
-                        self.phase = "offload_failed"
-                        self.evict_deferred = False
-                        self._evicting = False
-                        self._evict_owner_tid = None
-                        try:
-                            self.reported_vram_bytes = max(0, int(vram_bytes))
-                            self.reported_host_bytes = max(0, int(host_bytes))
-                        except (TypeError, ValueError):
-                            pass
+                        if self._evicting and self._evict_owner_tid is not None and self._evict_owner_tid != caller_tid:
+                            notified = True
+                        else:
+                            self.phase = "offload_failed"
+                            self.evict_deferred = False
+                            self._evicting = False
+                            self._evict_owner_tid = None
+                            try:
+                                self.reported_vram_bytes = max(0, int(vram_bytes))
+                                self.reported_host_bytes = max(0, int(host_bytes))
+                            except (TypeError, ValueError):
+                                pass
                         done = True
                     if not notified:
                         self._cond.notify_all()
@@ -475,3 +497,233 @@ class ModelResidencyHandle:
             cloned.reported_host_bytes = self.reported_host_bytes
             memo[id(self)] = cloned
             return cloned
+
+
+@dataclass(frozen=True)
+class OwnershipDecision:
+    """Resolved ComfyUI vs OrbitX2V residency ownership decision for one model load."""
+
+    requested_mode: OwnershipMode
+    resolved_mode: ResolvedOwnershipMode
+    attach_streamer: bool
+    delegate_aimdo: bool
+    reason: str
+
+
+def decide_comfy_ownership(
+    requested_mode: str | None = "auto",
+    *,
+    is_quantized: bool,
+    will_stream_by_budget: bool,
+    aimdo_active: bool = False,
+    aimdo_verified: bool = False,
+    has_blocks: bool = True,
+    policy_offload: bool = True,
+    is_unified_memory: bool = False,
+) -> OwnershipDecision:
+    """Decide whether a model delegates to ComfyUI ModelPatcher/aimdo or uses 2-slot FixedSlotBlockStreamer."""
+    norm = normalize_ownership_mode(requested_mode)
+    if norm == "streamed":
+        if has_blocks and policy_offload and not is_unified_memory:
+            return OwnershipDecision("streamed", "streamed", attach_streamer=True, delegate_aimdo=False, reason="explicit_streamed")
+        return OwnershipDecision("streamed", "native", attach_streamer=False, delegate_aimdo=False, reason="explicit_streamed_no_offload_blocks")
+    if norm == "native":
+        use_aimdo = bool(aimdo_active and not is_unified_memory)
+        return OwnershipDecision(
+            "native",
+            "native",
+            attach_streamer=False,
+            delegate_aimdo=use_aimdo,
+            reason="explicit_native_aimdo" if use_aimdo else "explicit_native_model_patcher",
+        )
+    if aimdo_active and not is_quantized and aimdo_verified and policy_offload and not is_unified_memory:
+        return OwnershipDecision("auto", "native", attach_streamer=False, delegate_aimdo=True, reason="auto_native_aimdo_verified")
+    if has_blocks and policy_offload and not is_unified_memory and will_stream_by_budget:
+        return OwnershipDecision("auto", "streamed", attach_streamer=True, delegate_aimdo=False, reason="auto_streamed_budget")
+    return OwnershipDecision("auto", "native", attach_streamer=False, delegate_aimdo=False, reason="auto_native_resident")
+
+
+_STATIC_PATCHER_QUANT_TOKENS: tuple[str, ...] = (
+    "w4a8",
+    "w3a8",
+    "w6a8",
+    "nvfp4",
+    "svdq",
+    "svdquant",
+    "mixed_w6_w4",
+    "int8",
+    "int4",
+    "convrot",
+)
+
+
+def _iter_quant_tokens(obj: Any) -> Iterator[str]:
+    if isinstance(obj, str):
+        yield obj.strip().lower()
+    elif isinstance(obj, Mapping):
+        for k, v in obj.items():
+            if k == "layer_counts" and isinstance(v, Mapping):
+                for fmt, cnt in v.items():
+                    try:
+                        if int(cnt) > 0:
+                            yield str(fmt).strip().lower()
+                    except Exception:
+                        pass
+                continue
+            if isinstance(k, str) and k in ("format", "formats", "scheme", "quant_type", "summary", "dtypes", "layouts", "legacy_quant_formats"):
+                yield from _iter_quant_tokens(v)
+    elif isinstance(obj, (list, tuple, set, frozenset)):
+        for item in obj:
+            yield from _iter_quant_tokens(item)
+
+
+def header_requires_static_patcher(
+    quant_dict: Mapping[str, Any] | None,
+    *,
+    requested_mode: str | None = "auto",
+    policy_offload: bool = True,
+    explicit_keep_or_paradigm: bool = False,
+) -> bool:
+    """Return True when header-time signals require disable_dynamic=True before the first checkpoint load."""
+    norm = normalize_ownership_mode(requested_mode)
+    if not policy_offload:
+        return False
+    if norm == "streamed":
+        return True
+    if norm == "native":
+        return False
+    if explicit_keep_or_paradigm:
+        return True
+    if isinstance(quant_dict, Mapping):
+        for token in _iter_quant_tokens(quant_dict):
+            if any(qtok in token for qtok in _STATIC_PATCHER_QUANT_TOKENS):
+                return True
+    return False
+
+
+def probe_native_patcher_layout(
+    module_factory: Callable[[], Any],
+    sample_input_factory: Callable[[], Any],
+    *,
+    device: str | torch.device = "cpu",
+    rtol: float = 1e-3,
+    atol: float = 1e-3,
+    use_comfy_patcher: bool = False,
+) -> dict[str, Any]:
+    """Run an isolated single-block capability probe for native offload/reload numerical & memory parity."""
+    import torch
+
+    target_dev = torch.device(device)
+    is_cuda = target_dev.type == "cuda" and torch.cuda.is_available()
+    dev_idx = target_dev.index if target_dev.index is not None else 0
+    base_alloc = int(torch.cuda.memory_allocated(dev_idx)) if is_cuda else 0
+    if is_cuda:
+        torch.cuda.reset_peak_memory_stats(dev_idx)
+
+    def _run_forward(mod: Any, sample: Any) -> Any:
+        with torch.no_grad():
+            if isinstance(sample, tuple):
+                return mod(*sample)
+            if isinstance(sample, dict):
+                return mod(**sample)
+            return mod(sample)
+
+    def _move_sample(sample: Any, dev: torch.device) -> Any:
+        if torch.is_tensor(sample):
+            return sample.to(dev)
+        if isinstance(sample, tuple):
+            return tuple(_move_sample(x, dev) for x in sample)
+        if isinstance(sample, list):
+            return [_move_sample(x, dev) for x in sample]
+        if isinstance(sample, dict):
+            return {k: _move_sample(v, dev) for k, v in sample.items()}
+        return sample
+
+    def _first_tensor(out: Any) -> torch.Tensor:
+        if torch.is_tensor(out):
+            return out
+        if isinstance(out, (tuple, list)):
+            for item in out:
+                if torch.is_tensor(item):
+                    return item
+        if isinstance(out, Mapping):
+            for item in out.values():
+                if torch.is_tensor(item):
+                    return item
+        raise TypeError(f"Probe forward output is not a tensor: {type(out)!r}")
+
+    patcher_used = "direct_module"
+    try:
+        ref_mod = module_factory()
+        ref_sample = sample_input_factory()
+        ref_out = _first_tensor(_run_forward(ref_mod.to(target_dev), _move_sample(ref_sample, target_dev))).detach().float().cpu()
+        del ref_mod, ref_sample
+        if is_cuda:
+            torch.cuda.empty_cache()
+
+        cand_mod = module_factory()
+        sample1 = _move_sample(sample_input_factory(), target_dev)
+        sample2 = _move_sample(sample_input_factory(), target_dev)
+        if use_comfy_patcher:
+            try:
+                import comfy.model_management as mm  # type: ignore
+                import comfy.model_patcher as mp_mod  # type: ignore
+
+                mp = mp_mod.ModelPatcher(cand_mod, load_device=target_dev, offload_device=torch.device("cpu"))
+                patcher_used = type(mp).__name__
+                mm.load_models_gpu([mp])
+                _ = _run_forward(mp.model, sample1)
+                mp.unpatch_model(device_to=torch.device("cpu"), unpatch_weights=True)
+                mm.load_models_gpu([mp])
+                out2 = _first_tensor(_run_forward(mp.model, sample2)).detach().float().cpu()
+                mp.unpatch_model(device_to=torch.device("cpu"), unpatch_weights=True)
+                del mp
+            except ImportError:
+                patcher_used = "direct_module_fallback"
+                cand_mod.to(target_dev)
+                _ = _run_forward(cand_mod, sample1)
+                cand_mod.to("cpu")
+                cand_mod.to(target_dev)
+                out2 = _first_tensor(_run_forward(cand_mod, sample2)).detach().float().cpu()
+                cand_mod.to("cpu")
+        else:
+            cand_mod.to(target_dev)
+            _ = _run_forward(cand_mod, sample1)
+            cand_mod.to("cpu")
+            cand_mod.to(target_dev)
+            out2 = _first_tensor(_run_forward(cand_mod, sample2)).detach().float().cpu()
+            cand_mod.to("cpu")
+
+        del cand_mod, sample1, sample2
+        if is_cuda:
+            torch.cuda.synchronize(dev_idx)
+            torch.cuda.empty_cache()
+
+        max_diff = float((ref_out - out2).abs().max().item()) if ref_out.numel() > 0 else 0.0
+        ok = bool(torch.allclose(ref_out, out2, rtol=float(rtol), atol=float(atol)))
+        peak_alloc = int(torch.cuda.max_memory_allocated(dev_idx)) if is_cuda else 0
+        post_delta = (int(torch.cuda.memory_allocated(dev_idx)) - base_alloc) if is_cuda else 0
+        return {
+            "ok": ok,
+            "max_diff": max_diff,
+            "error": None if ok else f"allclose_failed(max_diff={max_diff:.6g})",
+            "device": str(target_dev),
+            "patcher": patcher_used,
+            "peak_alloc_bytes": peak_alloc,
+            "post_unload_alloc_delta_bytes": post_delta,
+        }
+    except Exception as exc:
+        if is_cuda:
+            try:
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
+        return {
+            "ok": False,
+            "max_diff": None,
+            "error": f"{type(exc).__name__}: {exc}",
+            "device": str(target_dev),
+            "patcher": patcher_used,
+            "peak_alloc_bytes": int(torch.cuda.max_memory_allocated(dev_idx)) if is_cuda else 0,
+            "post_unload_alloc_delta_bytes": (int(torch.cuda.memory_allocated(dev_idx)) - base_alloc) if is_cuda else 0,
+        }

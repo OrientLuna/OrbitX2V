@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 MIB = 1024 * 1024
@@ -168,3 +169,111 @@ def should_eager_unload_stage1_clip(
     if vram_b > 0 and clip_b > 0 and (clip_b + vae_headroom) > vram_b:
         return True, "clip_plus_stage1_vae_exceeds_vram"
     return False, "deferred_to_stage2_admission"
+
+
+@dataclass(frozen=True)
+class MemoryBudgetPlan:
+    """Separate device VRAM and host RAM budget plan for block residency and pinned staging."""
+
+    recommended_keep_gpu_blocks: int
+    estimated_vram_peak_bytes: int
+    estimated_host_peak_bytes: int
+    vram_budget_bytes: int
+    host_available_bytes: int
+    host_tight_evict_on_unload: bool
+    allow_pinned_staging: bool
+    reason: str
+
+
+def plan_memory_budget(
+    *,
+    fixed_bytes: int,
+    block_bytes: Sequence[int],
+    vram_available_bytes: int,
+    host_available_bytes: int,
+    activation_reserve_bytes: int,
+    workspace_reserve_bytes: int = 512 * MIB,
+    overlap_reserve_bytes: int = 0,
+    vram_cap_bytes: int | None = None,
+    host_headroom_bytes: int = 4 * GIB,
+    pinned_staging_bytes: int | None = None,
+    dual_expert_overlap_bytes: int = 0,
+    is_unified_memory: bool = False,
+    requested_keep_gpu_blocks: int | None = None,
+) -> MemoryBudgetPlan:
+    """Compute separate device VRAM keep-blocks and host RAM peak/staging decisions."""
+    fx = max(0, int(fixed_bytes))
+    blk_b = [max(0, int(x)) for x in block_bytes]
+    n_blocks = len(blk_b)
+    vram_avail = max(0, int(vram_available_bytes))
+    host_avail = max(0, int(host_available_bytes))
+    act_b = max(0, int(activation_reserve_bytes))
+    ws_b = max(0, int(workspace_reserve_bytes))
+    ov_b = max(0, int(overlap_reserve_bytes))
+    host_hr = max(0, int(host_headroom_bytes))
+    dual_ov = max(0, int(dual_expert_overlap_bytes))
+
+    if is_unified_memory:
+        eff_budget = host_avail
+    else:
+        eff_budget = vram_avail
+    if vram_cap_bytes is not None and int(vram_cap_bytes) > 0:
+        cap = int(vram_cap_bytes)
+        eff_budget = min(eff_budget, cap) if eff_budget > 0 else cap
+
+    weight_budget = max(0, eff_budget - act_b - ws_b - ov_b)
+    total_model_bytes = fx + sum(blk_b)
+
+    if n_blocks == 0:
+        rec_k = 0
+        est_vram = fx + act_b + ws_b + ov_b
+        offloaded = 0
+        eff_pinned = 0
+        reason = "no_partitioned_blocks"
+    else:
+        if requested_keep_gpu_blocks is not None:
+            rec_k = max(0, min(int(requested_keep_gpu_blocks), n_blocks))
+            reason = "explicit_keep_gpu_blocks"
+        elif is_unified_memory:
+            rec_k = n_blocks
+            reason = "uma_resident"
+        elif total_model_bytes <= weight_budget:
+            rec_k = n_blocks
+            reason = "resident_fits_vram"
+        else:
+            best_k = 0
+            fits_any = False
+            prefix_sum = 0
+            for k in range(n_blocks):
+                max_tail = max(blk_b[k:])
+                needed = fx + prefix_sum + 2 * max_tail
+                if needed <= weight_budget:
+                    best_k = k
+                    fits_any = True
+                prefix_sum += blk_b[k]
+            rec_k = best_k
+            reason = "streamed_budget_fit" if fits_any else "minimal_keep_exceeds_vram"
+
+        is_streaming = rec_k < n_blocks
+        max_stream_blk = max(blk_b[rec_k:]) if is_streaming else 0
+        resident_weights = fx + sum(blk_b[:rec_k]) + (2 * max_stream_blk if is_streaming else 0)
+        est_vram = resident_weights + act_b + ws_b + ov_b
+        offloaded = sum(blk_b[rec_k:]) if is_streaming else 0
+        if pinned_staging_bytes is not None:
+            eff_pinned = max(0, int(pinned_staging_bytes))
+        else:
+            eff_pinned = (2 * max_stream_blk) if is_streaming else 0
+
+    est_host = offloaded + eff_pinned + dual_ov
+    allow_pinned = (host_avail <= 0) or (host_avail >= (est_host + host_hr // 2))
+    host_tight = (not is_unified_memory) and (host_avail > 0) and ((total_model_bytes + host_hr) > host_avail)
+    return MemoryBudgetPlan(
+        recommended_keep_gpu_blocks=int(rec_k),
+        estimated_vram_peak_bytes=int(est_vram),
+        estimated_host_peak_bytes=int(est_host),
+        vram_budget_bytes=int(eff_budget),
+        host_available_bytes=int(host_avail),
+        host_tight_evict_on_unload=bool(host_tight),
+        allow_pinned_staging=bool(allow_pinned),
+        reason=reason,
+    )
