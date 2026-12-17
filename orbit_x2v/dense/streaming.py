@@ -682,6 +682,16 @@ def measure_module_device_bytes(mod: torch.nn.Module) -> dict[str, int]:
         if w_ov is not None and id(w_ov) not in seen_objs:
             seen_objs.add(id(w_ov))
             _add_tensor(w_ov)
+        base_mod = getattr(sub, "__dict__", {}).get("_base_mod")
+        if isinstance(base_mod, torch.nn.Module):
+            for p in base_mod._parameters.values():
+                if p is not None and id(p) not in seen_objs:
+                    seen_objs.add(id(p))
+                    _add_tensor(getattr(p, "data", p))
+            for b in base_mod._buffers.values():
+                if b is not None and id(b) not in seen_objs:
+                    seen_objs.add(id(b))
+                    _add_tensor(b)
     return totals
 
 

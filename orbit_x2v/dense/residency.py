@@ -72,6 +72,8 @@ class ModelResidencyHandle:
         self.evict_deferred: bool = False
         self._evicting: bool = False
         self._rehydrating: bool = False
+        self._rehydrate_token: int | None = None
+        self._next_token: int = 1
         self._dm_ref: weakref.ReferenceType[Any] | Any | None = None
         if dm is not None:
             self._set_dm_ref_locked(dm)
@@ -103,10 +105,12 @@ class ModelResidencyHandle:
 
     @contextmanager
     def lease(self) -> Iterator["ModelResidencyHandle"]:
-        """Hold an active compute/copy lease; blocks until ongoing eviction or rehydration completes."""
+        """Hold an active compute/copy lease; blocks on ongoing transitions and rejects evicted_meta."""
         with self._lock:
             while self._evicting or self._rehydrating:
                 self._cond.wait()
+            if self.phase == "evicted_meta":
+                raise RuntimeError("Cannot lease evicted_meta model before re-hydration")
             self.active_leases += 1
         try:
             yield self
@@ -152,11 +156,11 @@ class ModelResidencyHandle:
             self.evict_deferred = False
             return True
 
-    def commit_evict(self, *, to_meta: bool, host_bytes: int = 0) -> None:
-        """Record a completed unload/eviction to CPU or meta and release waiting leaseholders."""
+    def commit_evict(self, *, to_meta: bool, vram_bytes: int = 0, host_bytes: int = 0) -> None:
+        """Record a completed (or partial-residual) eviction to CPU or meta and wake waiters."""
         with self._lock:
             self.phase = "evicted_meta" if to_meta else "unloaded"
-            self.reported_vram_bytes = 0
+            self.reported_vram_bytes = max(0, int(vram_bytes))
             self.reported_host_bytes = max(0, int(host_bytes))
             self.evict_deferred = False
             self._evicting = False
@@ -177,20 +181,22 @@ class ModelResidencyHandle:
             return self.phase == "evicted_meta"
 
     def begin_rehydrate(self) -> int | None:
-        """Atomically claim single-winner rehydration rights and return the current generation token."""
+        """Atomically claim exclusive rehydration rights if no leases or transitions are active."""
         with self._lock:
-            if self.phase != "evicted_meta" or self._rehydrating or self._evicting:
+            if self.phase != "evicted_meta" or self._rehydrating or self._evicting or self.active_leases > 0:
                 return None
             self._rehydrating = True
-            return self.generation
+            tok = self._next_token
+            self._next_token += 1
+            self._rehydrate_token = tok
+            return tok
 
     def commit_rehydrate(self, new_dm: Any, *, host_bytes: int = 0, token: int | None = None) -> int:
-        """Publish a newly re-hydrated model instance, bump generation, and wake waiters."""
+        """Publish a newly re-hydrated model instance using the exclusive active token."""
         with self._lock:
-            if token is not None and token != self.generation:
-                self._rehydrating = False
-                self._cond.notify_all()
-                return self.generation
+            if self._rehydrating:
+                if token is None or token != self._rehydrate_token:
+                    raise RuntimeError("Invalid or stale rehydration token")
             self._set_dm_ref_locked(new_dm)
             self.generation += 1
             self.phase = "unloaded"
@@ -198,18 +204,20 @@ class ModelResidencyHandle:
             self.reported_host_bytes = max(0, int(host_bytes))
             self.evict_deferred = False
             self._rehydrating = False
+            self._rehydrate_token = None
             self._cond.notify_all()
             return self.generation
 
     def fail_rehydrate(self, *, token: int | None = None) -> None:
-        """Leave residency cleanly retryable in evicted_meta unless superseded by a newer generation."""
+        """Abort the active rehydration only when the caller holds the owning token."""
         with self._lock:
-            if token is not None and token != self.generation:
+            if not self._rehydrating or token is None or token != self._rehydrate_token:
                 return
             self.phase = "evicted_meta"
             self.reported_vram_bytes = 0
             self.reported_host_bytes = 0
             self._rehydrating = False
+            self._rehydrate_token = None
             self._cond.notify_all()
 
     def __deepcopy__(self, memo: dict[int, Any]) -> "ModelResidencyHandle":

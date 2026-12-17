@@ -110,16 +110,29 @@ def test_model_residency_handle_state_machine_and_leases() -> None:
     assert dm1_ref() is None
     assert handle.needs_rehydrate() is True
 
-    # Failed rehydration leaves retryable evicted_meta state.
+    # Failed rehydration leaves retryable evicted_meta state and lease() is rejected while evicted.
+    with pytest.raises(RuntimeError, match="evicted_meta"):
+        with handle.lease():
+            pass
+
     tok = handle.begin_rehydrate()
-    assert tok == 0
+    assert tok is not None
     assert handle.begin_rehydrate() is None  # single-winner exclusive token
+
+    # Non-owner / None token cannot cancel or hijack active rehydration.
+    handle.fail_rehydrate(token=None)
+    handle.fail_rehydrate(token=tok + 99)
+    with pytest.raises(RuntimeError, match="rehydration token"):
+        handle.commit_rehydrate(_DummyDM(), token=None)
+    assert handle._rehydrating is True
+
     handle.fail_rehydrate(token=tok)
     assert handle.phase == "evicted_meta"
+    assert handle._rehydrating is False
     assert handle.needs_rehydrate() is True
 
     tok2 = handle.begin_rehydrate()
-    assert tok2 == 0
+    assert tok2 is not None and tok2 != tok
     dm2 = _DummyDM()
     gen = handle.commit_rehydrate(dm2, host_bytes=512 * (1024**2), token=tok2)
     assert gen == 1
@@ -141,7 +154,7 @@ def test_model_residency_handle_state_machine_and_leases() -> None:
     th = threading.Thread(target=_wait_lease, daemon=True)
     th.start()
     assert lease_acquired.wait(timeout=0.05) is False
-    handle.commit_evict(to_meta=True)
+    handle.commit_evict(to_meta=False, host_bytes=1024)
     assert lease_acquired.wait(timeout=1.0) is True
 
     # Ownership routing decisions.
@@ -199,3 +212,7 @@ def test_raw_tensor_to_meta_and_mid_eviction_continues_across_submodules() -> No
     assert getattr(root, "_orbit_weights_evicted", False) is True
     assert b_late.weight.device.type == "meta"
     assert late_stor() is None
+    # Unsynced base module still pins b_early's tensor, so residual bytes must remain nonzero.
+    from orbit_x2v.dense.streaming import measure_module_device_bytes
+    residual = measure_module_device_bytes(root)
+    assert residual.get("cpu", 0) == 4 * 4 * 4
