@@ -914,7 +914,8 @@ class SVDQuantBypassLinear(torch.nn.Module):
             for pname in list(self._parameters.keys()):
                 pval = self._parameters.get(pname)
                 if pval is not None and not isinstance(pval, torch.nn.Parameter):
-                    raw_params[pname] = self._parameters.pop(pname)
+                    raw_params[pname] = pval
+                    self._parameters.pop(pname, None)
             try:
                 super()._apply(fn, recurse=recurse)
                 with torch.no_grad():
