@@ -910,6 +910,7 @@ class SVDQuantBypassLinear(torch.nn.Module):
         # PyTorch nn.Module._apply asserts non-Parameter tensors in _parameters fail on device/meta moves;
         # detach and transform raw entries (e.g. raw Tensor or QuantizedTensor) explicitly around super()._apply.
         raw_params: dict[str, torch.Tensor] = {}
+        apply_ok = False
         try:
             for pname in list(self._parameters.keys()):
                 pval = self._parameters.get(pname)
@@ -946,9 +947,16 @@ class SVDQuantBypassLinear(torch.nn.Module):
                 for key, buf in list(self._buffers.items()):
                     if buf is not None:
                         self._buffers[key] = fn(buf)
+            apply_ok = True
         finally:
             for pname, pval in raw_params.items():
                 self._parameters.setdefault(pname, pval)
+            if not apply_ok:
+                try:
+                    self._sync_base_tensors()
+                except Exception:
+                    pass
+                self._invalidate_bypass_caches()
         self._sync_base_tensors()
         if self._lora_adapters:
             self._lora_adapters = [

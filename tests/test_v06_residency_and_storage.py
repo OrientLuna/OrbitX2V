@@ -287,3 +287,21 @@ def test_raw_tensor_to_meta_and_mid_eviction_continues_across_submodules() -> No
     assert wrap_kb._parameters.get("weight") is raw_kb
     wrap_kb.to("meta")
     assert wrap_kb._parameters["weight"].device.type == "meta"
+
+    # Partial raw transform (weight transformed, bias raises) must keep base module synced cleanly.
+    wrap_part = SVDQuantBypassLinear(torch.nn.Linear(4, 4, bias=True))
+    raw_w = torch.full((4, 4), 1.0, dtype=torch.float32)
+    raw_b = torch.full((4,), 2.0, dtype=torch.float32)
+    wrap_part._parameters["weight"] = raw_w
+    wrap_part._parameters["bias"] = raw_b
+    wrap_part._sync_base_tensors()
+    def _bias_boom(t: torch.Tensor) -> torch.Tensor:
+        if t is raw_b:
+            raise RuntimeError("bias apply boom")
+        return t.to(dtype=torch.float64)
+    with pytest.raises(RuntimeError, match="bias apply boom"):
+        wrap_part._apply(_bias_boom)
+    assert wrap_part._parameters["bias"] is raw_b
+    assert wrap_part._parameters["weight"].dtype == torch.float64
+    assert wrap_part.base._parameters["weight"] is wrap_part._parameters["weight"]
+    assert wrap_part.base._parameters["bias"] is raw_b
