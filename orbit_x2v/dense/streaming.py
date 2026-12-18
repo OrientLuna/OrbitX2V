@@ -886,6 +886,10 @@ class FixedSlotBlockStreamer:
         self.auto_rebind = bool(auto_rebind)
         self.strict_residency = bool(strict_residency)
         self._rebind_count = 0
+        self.h2d_bytes_committed = 0
+        self.h2d_bytes_suppressed = 0
+        self.streamed_blocks_executed = 0
+        self.streamed_blocks_suppressed = 0
         self._residency_hook_handle: Any = None
         self._adapter: BlockSequenceProtocol = resolve_block_sequence_adapter(dm)
         self._block_container_attrs = self._adapter.child_container_attrs()
@@ -1182,6 +1186,7 @@ class FixedSlotBlockStreamer:
 
     def _fill_group_slot(self, gid: int, slot: int) -> None:
         nb = self.group_nbytes[gid]
+        self.h2d_bytes_committed += int(nb)
         src = self.group_host_packed[gid]
         dst = self.slot_arenas[slot][:nb]
         if self.has_streams:
@@ -1273,6 +1278,50 @@ class FixedSlotBlockStreamer:
             "pinned_host": bool(getattr(self, "pinned_host", False)),
             "rebind_count": int(getattr(self, "_rebind_count", 0)),
         }
+
+    def reset_transfer_stats(self) -> None:
+        """Reset committed/suppressed H2D byte and streamed-block counters."""
+        self.h2d_bytes_committed = 0
+        self.h2d_bytes_suppressed = 0
+        self.streamed_blocks_executed = 0
+        self.streamed_blocks_suppressed = 0
+
+    def transfer_stats(self) -> dict[str, int]:
+        """Return cumulative H2D bytes and streamed block counts for this streamer."""
+        return {
+            "h2d_bytes_committed": int(self.h2d_bytes_committed),
+            "h2d_bytes_suppressed": int(self.h2d_bytes_suppressed),
+            "streamed_blocks_executed": int(self.streamed_blocks_executed),
+            "streamed_blocks_suppressed": int(self.streamed_blocks_suppressed),
+        }
+
+    def record_suppressed_tail(self, *, start_idx: int = 1) -> tuple[int, int]:
+        """Record tail block streaming & H2D transfers suppressed by an active step cache hit."""
+        first = max(int(self.keep), max(0, int(start_idx)))
+        if first >= self.n_blocks:
+            return 0, 0
+        if self.granularity != StreamingGranularity.BLOCK:
+            saved_bytes = 0
+            saved_blocks = 0
+            seen_gids: set[int] = set()
+            for idx in range(first, self.n_blocks):
+                saved_blocks += 1
+                blk = self._blocks[idx]
+                for gid, grp_mods in self._stream_groups:
+                    if gid not in seen_gids and any(m is blk or m in blk.modules() for m in grp_mods):
+                        seen_gids.add(gid)
+                        saved_bytes += int(self.group_nbytes.get(gid, 0))
+            self.h2d_bytes_suppressed += saved_bytes
+            self.streamed_blocks_suppressed += saved_blocks
+            return saved_bytes, saved_blocks
+        saved_bytes = 0
+        saved_blocks = 0
+        for idx in range(first, self.n_blocks):
+            saved_bytes += int(self.block_nbytes.get(idx, 0))
+            saved_blocks += 1
+        self.h2d_bytes_suppressed += saved_bytes
+        self.streamed_blocks_suppressed += saved_blocks
+        return saved_bytes, saved_blocks
 
     def _same_device(self, dev: torch.device | None) -> bool:
         if dev is None:
@@ -1857,6 +1906,7 @@ class FixedSlotBlockStreamer:
 
     def _fill_slot(self, blk_idx: int, slot: int) -> None:
         nb = self.block_nbytes[blk_idx]
+        self.h2d_bytes_committed += int(nb)
         src = self.host_packed[blk_idx]
         dst = self.slot_arenas[slot][:nb]
         if self.has_streams:
@@ -1895,6 +1945,7 @@ class FixedSlotBlockStreamer:
             if self.has_streams and compute_stream is not None:
                 compute_stream.wait_event(self.ev_h2d_done[slot])
             self._bind_slot(blk_idx, slot)
+            self.streamed_blocks_executed += 1
             try:
                 return run_fn(blk_idx, block)
             finally:
@@ -1936,6 +1987,7 @@ class FixedSlotBlockStreamer:
                         if i + 1 < self.n_blocks:
                             self._fill_slot(i + 1, (i + 1) % 2)
                         self._bind_slot(i, slot)
+                        self.streamed_blocks_executed += 1
                         try:
                             run_fn(i, block)
                         finally:

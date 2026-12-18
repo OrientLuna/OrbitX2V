@@ -6,6 +6,7 @@ import hashlib
 import struct
 import sys
 import threading
+import time
 import types
 import weakref
 from dataclasses import dataclass
@@ -193,6 +194,16 @@ def _ensure_comfy_hook_epoch_bump() -> None:
 class StepCacheStats:
     steps_total: int = 0
     steps_cached: int = 0
+    skip_hits: int = 0
+    skip_misses: int = 0
+    audio_veto_misses: int = 0
+    streamed_blocks: int = 0
+    streamed_blocks_suppressed: int = 0
+    h2d_bytes_committed: int = 0
+    h2d_bytes_suppressed: int = 0
+    miss_sync_ms: float = 0.0
+    fallback_reason: str = "none"
+    perf_line: str = ""
 
     @property
     def skip_rate(self) -> float:
@@ -227,6 +238,10 @@ class DenseStepCache:
         offload_cache_to_cpu: bool | None = None,
         video_damping: float = 0.5,
         audio_damping: float = 0.25,
+        audio_thresh: float | None = None,
+        audio_denom_floor: float = 1e-3,
+        distilled_min_steps_guard: int = 8,
+        auto_distilled_guard: bool = False,
     ) -> None:
         self.dm = model_patcher.model.diffusion_model if hasattr(model_patcher, "model") else model_patcher
         self._adapter: BlockSequenceProtocol = resolve_block_sequence_adapter(self.dm)
@@ -253,6 +268,13 @@ class DenseStepCache:
         self.offload_cache_to_cpu = None if offload_cache_to_cpu is None else bool(offload_cache_to_cpu)
         self.video_damping = float(video_damping)
         self.audio_damping = float(audio_damping)
+        self.audio_thresh = None if audio_thresh is None else float(audio_thresh)
+        self.audio_denom_floor = max(1e-6, float(audio_denom_floor))
+        self.distilled_min_steps_guard = max(0, int(distilled_min_steps_guard))
+        self.auto_distilled_guard = bool(auto_distilled_guard)
+        self._run_t0: float | None = None
+        self._last_device: torch.device | None = None
+        self._perf_emitted: bool = False
 
         model_obj = getattr(model_patcher, "model", None)
         try:
@@ -272,7 +294,7 @@ class DenseStepCache:
         )
         self._tls = threading.local()
         self._stats = StepCacheStats()
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._installed = False
 
     def _current_weight_sig(self, dm_self: Any) -> tuple[Any, ...]:
@@ -373,6 +395,7 @@ class DenseStepCache:
             inf_sig_parts.append((dk, int(h1.item()), int(h2.item())))
         inf_sig = tuple(inf_sig_parts)
         return (
+            id(dm_self),
             int(getattr(dm_self, "_orbit_weight_epoch", 0)),
             getattr(m_obj, "current_weight_patches_uuid", None) if m_obj is not None else None,
             tuple(tail_versions),
@@ -447,10 +470,89 @@ class DenseStepCache:
         self._tls.same_sigma_counts = {}
         self._tls.last_weight_sig = None
 
+    def reset_stats(self) -> None:
+        with self._lock:
+            self._stats = StepCacheStats()
+            self._run_t0 = None
+            self._perf_emitted = False
+
     @property
     def stats(self) -> StepCacheStats:
         with self._lock:
-            return StepCacheStats(steps_total=self._stats.steps_total, steps_cached=self._stats.steps_cached)
+            return StepCacheStats(
+                steps_total=self._stats.steps_total,
+                steps_cached=self._stats.steps_cached,
+                skip_hits=self._stats.skip_hits,
+                skip_misses=self._stats.skip_misses,
+                audio_veto_misses=self._stats.audio_veto_misses,
+                streamed_blocks=self._stats.streamed_blocks,
+                streamed_blocks_suppressed=self._stats.streamed_blocks_suppressed,
+                h2d_bytes_committed=self._stats.h2d_bytes_committed,
+                h2d_bytes_suppressed=self._stats.h2d_bytes_suppressed,
+                miss_sync_ms=self._stats.miss_sync_ms,
+                fallback_reason=self._stats.fallback_reason,
+                perf_line=self._stats.perf_line,
+            )
+
+    def emit_perf_summary(self, *, stdout: bool | None = None) -> str:
+        from ..perf_telemetry import emit_perf_line
+
+        with self._lock:
+            s = StepCacheStats(
+                steps_total=self._stats.steps_total,
+                steps_cached=self._stats.steps_cached,
+                skip_hits=self._stats.skip_hits,
+                skip_misses=self._stats.skip_misses,
+                audio_veto_misses=self._stats.audio_veto_misses,
+                streamed_blocks=self._stats.streamed_blocks,
+                streamed_blocks_suppressed=self._stats.streamed_blocks_suppressed,
+                h2d_bytes_committed=self._stats.h2d_bytes_committed,
+                h2d_bytes_suppressed=self._stats.h2d_bytes_suppressed,
+                miss_sync_ms=self._stats.miss_sync_ms,
+                fallback_reason=self._stats.fallback_reason,
+                perf_line=self._stats.perf_line,
+            )
+            elapsed_s = round(max(0.0, time.perf_counter() - self._run_t0), 3) if self._run_t0 is not None else 0.0
+            fast_path = s.steps_cached > 0 and s.fallback_reason not in ("distilled_short_step_guard", "disabled_thresh")
+            if s.fallback_reason != "none":
+                fb = f"partial:{s.fallback_reason}" if (s.steps_cached > 0 and s.fallback_reason == "audio_drift_guard") else s.fallback_reason
+            elif s.audio_veto_misses > 0:
+                fb = "partial:audio_drift_guard" if s.steps_cached > 0 else "audio_drift_guard"
+            elif s.steps_cached == 0:
+                fb = "threshold_no_hits"
+            else:
+                fb = "none"
+            dev = self._last_device
+            peak_gib = 0.0
+            if torch.cuda.is_available() and dev is not None and getattr(dev, "type", None) == "cuda":
+                try:
+                    peak_gib = round(
+                        max(torch.cuda.max_memory_allocated(dev), torch.cuda.memory_allocated(dev)) / float(1024**3),
+                        3,
+                    )
+                except Exception:
+                    peak_gib = 0.0
+            line = emit_perf_line(
+                "step_cache",
+                fast_path=fast_path,
+                backend=self.mode,
+                fallback=fb,
+                steps_total=s.steps_total,
+                steps_cached=s.steps_cached,
+                skip_rate=round(s.skip_rate * 100.0, 1),
+                audio_vetoes=s.audio_veto_misses,
+                streamed_blocks=s.streamed_blocks,
+                blocks_suppressed=s.streamed_blocks_suppressed,
+                h2d_committed_mib=round(s.h2d_bytes_committed / float(1024**2), 2),
+                h2d_saved_mib=round(s.h2d_bytes_suppressed / float(1024**2), 2),
+                miss_sync_ms=round(s.miss_sync_ms, 3),
+                peak_vram_gib=peak_gib,
+                elapsed_s=elapsed_s,
+                stdout=stdout,
+            )
+            self._stats.perf_line = line
+            self._perf_emitted = True
+            return line
 
     @staticmethod
     def _resolve_step_progress(
@@ -814,6 +916,9 @@ class DenseStepCache:
         step_idx: int,
         in_tail: bool,
         cur_weight_sig: tuple[Any, ...],
+        *,
+        layout: Any = None,
+        mod_segments: Any = None,
     ) -> torch.Tensor | None:
         can_skip = (
             step_idx >= self.warmup_steps
@@ -825,17 +930,61 @@ class DenseStepCache:
             and st["prev_b0"].shape == b0_snap.shape
         )
         if not can_skip:
+            with self._lock:
+                self._stats.skip_misses += 1
             return None
+
+        t_probe0 = time.perf_counter()
         prev_b0 = st["prev_b0"].to(device=b0_snap.device, dtype=b0_snap.dtype)
-        diff = (b0_snap - prev_b0).float().abs().mean()
-        denom = b0_snap.float().abs().mean().clamp(min=1e-6)
-        rel_diff = float((diff / denom).item())
-        if rel_diff >= self.thresh:
-            return None
+        seq_axis = 0 if b0_snap.ndim == 2 else 1
+        spans: dict[str, tuple[int, int]] = {}
+        if b0_snap.ndim >= 2 and (layout is not None or mod_segments is not None):
+            spans, _ = self._extract_stream_meta(layout, mod_segments, int(b0_snap.shape[seq_axis]))
+
+        if "video" in spans and "audio" in spans:
+            va, vb = spans["video"]
+            aa, ab = spans["audio"]
+            v_slc = (slice(va, vb),) if seq_axis == 0 else (slice(None), slice(va, vb))
+            a_slc = (slice(aa, ab),) if seq_axis == 0 else (slice(None), slice(aa, ab))
+            b0_v = b0_snap[v_slc].float()
+            prev_v = prev_b0[v_slc].float()
+            b0_a = b0_snap[a_slc].float()
+            prev_a = prev_b0[a_slc].float()
+            rel_v_t = (b0_v - prev_v).abs().mean() / b0_v.abs().mean().clamp(min=1e-6)
+            rel_a_t = (b0_a - prev_a).abs().mean() / b0_a.abs().mean().clamp(min=self.audio_denom_floor)
+            rel_v = float(rel_v_t.item())
+            rel_a = float(rel_a_t.item())
+            probe_ms = (time.perf_counter() - t_probe0) * 1000.0
+            eff_a_thresh = self.audio_thresh if self.audio_thresh is not None else self.thresh
+            if not (rel_v < self.thresh):
+                with self._lock:
+                    self._stats.skip_misses += 1
+                    self._stats.miss_sync_ms += probe_ms
+                return None
+            if not (rel_a < eff_a_thresh):
+                with self._lock:
+                    self._stats.skip_misses += 1
+                    self._stats.audio_veto_misses += 1
+                    self._stats.miss_sync_ms += probe_ms
+                    if self._stats.fallback_reason == "none":
+                        self._stats.fallback_reason = "audio_drift_guard"
+                return None
+        else:
+            diff = (b0_snap - prev_b0).float().abs().mean()
+            denom = b0_snap.float().abs().mean().clamp(min=1e-6)
+            rel_diff = float((diff / denom).item())
+            probe_ms = (time.perf_counter() - t_probe0) * 1000.0
+            if not (rel_diff < self.thresh):
+                with self._lock:
+                    self._stats.skip_misses += 1
+                    self._stats.miss_sync_ms += probe_ms
+                return None
+
         st["consec_skips"] += 1
         with self._lock:
             self._stats.steps_total += 1
             self._stats.steps_cached += 1
+            self._stats.skip_hits += 1
         base_res = st["cached_residual"].to(device=b0_snap.device, dtype=b0_snap.dtype)
         if self.mode == "liteca_experimental":
             return self._apply_liteca_correction(st, b0_snap, base_res)
@@ -944,21 +1093,66 @@ class DenseStepCache:
         """Generic DiT step-cache entry point usable by Wan2.2, HunyuanVideo, LTX-2.5, or custom pipelines."""
         opts = transformer_options if transformer_options is not None else {}
         if self.thresh <= 0.0 or self._adapter.block_count() <= 1:
+            with self._lock:
+                self._stats.fallback_reason = "disabled_thresh" if self.thresh <= 0.0 else "insufficient_blocks"
             b0 = run_block0_fn(h)
             return run_tail_fn(b0)
 
         st, step_idx, total_steps, in_tail, cur_weight_sig = self._prepare_step_state(self.dm, opts)
+        if step_idx == 0 and self._perf_emitted:
+            self.reset_stats()
+        if self._run_t0 is None:
+            self._run_t0 = time.perf_counter()
+        if isinstance(h, torch.Tensor) and h.device.type == "cuda":
+            self._last_device = h.device
+        if self.auto_distilled_guard and total_steps is not None and total_steps <= self.distilled_min_steps_guard:
+            with self._lock:
+                self._stats.fallback_reason = "distilled_short_step_guard"
+                self._stats.steps_total += 1
+            b0 = run_block0_fn(h)
+            out = run_tail_fn(b0)
+            if step_idx >= max(0, total_steps - 1):
+                self.emit_perf_summary()
+            return out
+
         b0_out = run_block0_fn(h)
         b0_snap = b0_out.detach().clone()
-        cached_out = self._try_reuse_cached(st, b0_snap, step_idx, in_tail, cur_weight_sig)
+        cached_out = self._try_reuse_cached(
+            st,
+            b0_snap,
+            step_idx,
+            in_tail,
+            cur_weight_sig,
+            layout=opts.get("minimax_h3_layout"),
+        )
         if cached_out is not None:
+            if total_steps is not None and step_idx >= max(0, total_steps - 1):
+                st["prev_b0"] = None
+                st["cached_residual"] = None
+                st["weight_sig"] = None
+                st["liteca"] = None
+                st["taylor"] = None
+                self.emit_perf_summary()
             return cached_out
         h_tail = run_tail_fn(b0_out)
-        return self._commit_step(st, b0_snap, h_tail, step_idx, total_steps, cur_weight_sig)
+        res = self._commit_step(
+            st,
+            b0_snap,
+            h_tail,
+            step_idx,
+            total_steps,
+            cur_weight_sig,
+            offload_to_cpu=self._should_offload_cache_to_cpu(self.dm),
+        )
+        if total_steps is not None and step_idx >= max(0, total_steps - 1):
+            self.emit_perf_summary()
+        return res
 
     def _wrapped_run_blocks(self, dm_self: Any, h: Any, t_emb: Any, mod_segments: Any, layout: Any, transformer_options: dict[str, Any]):
         blocks_list = self._adapter.all_blocks() if dm_self is self.dm else find_block_containers(dm_self)[1]
         if self.thresh <= 0.0 or len(blocks_list) <= 1:
+            with self._lock:
+                self._stats.fallback_reason = "disabled_thresh" if self.thresh <= 0.0 else "insufficient_blocks"
             orig_fn = getattr(dm_self, "_orbit_step_cache_orig_run_blocks", self._orig_run_blocks)
             return orig_fn(h, t_emb, mod_segments, layout, transformer_options)
 
@@ -966,8 +1160,34 @@ class DenseStepCache:
         from .streaming import _cuda_device_ctx
 
         st, step_idx, total_steps, in_tail, cur_weight_sig = self._prepare_step_state(dm_self, transformer_options)
+        if step_idx == 0 and self._perf_emitted:
+            self.reset_stats()
+        if self._run_t0 is None:
+            self._run_t0 = time.perf_counter()
+        if isinstance(h, torch.Tensor) and h.device.type == "cuda":
+            self._last_device = h.device
 
         streamer = getattr(dm_self, "_orbit_block_streamer", None)
+        if streamer is not None and step_idx == 0 and not getattr(self, "_streamer_reset_at_step0", False) and callable(getattr(streamer, "reset_transfer_stats", None)):
+            streamer.reset_transfer_stats()
+            self._streamer_reset_at_step0 = True
+        if step_idx > 0:
+            self._streamer_reset_at_step0 = False
+
+        if self.auto_distilled_guard and total_steps is not None and total_steps <= self.distilled_min_steps_guard:
+            with self._lock:
+                self._stats.fallback_reason = "distilled_short_step_guard"
+                self._stats.steps_total += 1
+            orig_fn = getattr(dm_self, "_orbit_step_cache_orig_run_blocks", self._orig_run_blocks)
+            out = orig_fn(h, t_emb, mod_segments, layout, transformer_options)
+            if streamer is not None and callable(getattr(streamer, "transfer_stats", None)):
+                tstats = streamer.transfer_stats()
+                with self._lock:
+                    self._stats.h2d_bytes_committed = max(self._stats.h2d_bytes_committed, tstats["h2d_bytes_committed"])
+                    self._stats.streamed_blocks = max(self._stats.streamed_blocks, tstats["streamed_blocks_executed"])
+            if step_idx >= max(0, total_steps - 1):
+                self.emit_perf_summary()
+            return out
         dev_ctx = (
             _cuda_device_ctx(streamer.device if getattr(streamer, "is_cuda", False) else None)
             if streamer is not None
@@ -1008,7 +1228,15 @@ class DenseStepCache:
 
             # CRITICAL: `_mod_gate` mutates `h` in place across blocks[1:]. Clone b0_out NOW before tail executes!
             b0_snap = b0_out.detach().clone()
-            cached_out = self._try_reuse_cached(st, b0_snap, step_idx, in_tail, cur_weight_sig)
+            cached_out = self._try_reuse_cached(
+                st,
+                b0_snap,
+                step_idx,
+                in_tail,
+                cur_weight_sig,
+                layout=layout,
+                mod_segments=mod_segments,
+            )
             if cached_out is not None:
                 if streamer is None:
                     import comfy.model_prefetch
@@ -1016,6 +1244,16 @@ class DenseStepCache:
                     if isinstance(prefetch_queue, list) and len(prefetch_queue) > 1:
                         prefetch_queue[:] = [prefetch_queue[0], None]
                     comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, None, malloc_scope="block")
+                else:
+                    if callable(getattr(streamer, "record_suppressed_tail", None)):
+                        streamer.record_suppressed_tail(start_idx=1)
+                    if callable(getattr(streamer, "transfer_stats", None)):
+                        tstats = streamer.transfer_stats()
+                        with self._lock:
+                            self._stats.h2d_bytes_committed = max(self._stats.h2d_bytes_committed, tstats["h2d_bytes_committed"])
+                            self._stats.h2d_bytes_suppressed = max(self._stats.h2d_bytes_suppressed, tstats["h2d_bytes_suppressed"])
+                            self._stats.streamed_blocks = max(self._stats.streamed_blocks, tstats["streamed_blocks_executed"])
+                            self._stats.streamed_blocks_suppressed = max(self._stats.streamed_blocks_suppressed, tstats["streamed_blocks_suppressed"])
                 return cached_out
 
             # Cache miss / warmup / tail: run blocks[1:] cleanly (streamed when active) and store fresh residual
@@ -1028,6 +1266,13 @@ class DenseStepCache:
                     )
 
                 streamer.step_blocks(_run_tail, start_idx=1)
+                if callable(getattr(streamer, "transfer_stats", None)):
+                    tstats = streamer.transfer_stats()
+                    with self._lock:
+                        self._stats.h2d_bytes_committed = max(self._stats.h2d_bytes_committed, tstats["h2d_bytes_committed"])
+                        self._stats.h2d_bytes_suppressed = max(self._stats.h2d_bytes_suppressed, tstats["h2d_bytes_suppressed"])
+                        self._stats.streamed_blocks = max(self._stats.streamed_blocks, tstats["streamed_blocks_executed"])
+                        self._stats.streamed_blocks_suppressed = max(self._stats.streamed_blocks_suppressed, tstats["streamed_blocks_suppressed"])
             else:
                 import comfy.model_prefetch
 
@@ -1039,7 +1284,7 @@ class DenseStepCache:
                     )
                 comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, None, malloc_scope="block")
 
-            return self._commit_step(
+            out_final = self._commit_step(
                 st,
                 b0_snap,
                 h_tail,
@@ -1051,6 +1296,9 @@ class DenseStepCache:
                 gate_sink=gate_sink,
                 offload_to_cpu=self._should_offload_cache_to_cpu(dm_self),
             )
+            if total_steps is not None and step_idx >= max(0, total_steps - 1):
+                self.emit_perf_summary()
+            return out_final
 
     def install(self) -> "DenseStepCache":
         if not self._installed:
@@ -1069,14 +1317,18 @@ class DenseStepCache:
 
     def uninstall(self) -> None:
         if self._installed:
-            if self._adapter.uses_run_blocks_hook:
-                restore_fn = getattr(self.dm, "_orbit_step_cache_orig_run_blocks", self._orig_run_blocks)
-                if hasattr(self.dm, "_orbit_step_cache_orig_run_blocks"):
-                    delattr(self.dm, "_orbit_step_cache_orig_run_blocks")
-                if restore_fn is not None:
-                    self.dm._run_blocks = restore_fn
-            self.reset()
-            self._installed = False
+            try:
+                if not self._perf_emitted and (self._stats.steps_total > 0 or self._stats.fallback_reason != "none"):
+                    self.emit_perf_summary()
+            finally:
+                if self._adapter.uses_run_blocks_hook:
+                    restore_fn = getattr(self.dm, "_orbit_step_cache_orig_run_blocks", self._orig_run_blocks)
+                    if hasattr(self.dm, "_orbit_step_cache_orig_run_blocks"):
+                        delattr(self.dm, "_orbit_step_cache_orig_run_blocks")
+                    if restore_fn is not None:
+                        self.dm._run_blocks = restore_fn
+                self.reset()
+                self._installed = False
 
     def __enter__(self) -> "DenseStepCache":
         return self.install()
@@ -1101,6 +1353,10 @@ def install_dense_step_cache(
     offload_cache_to_cpu: bool | None = None,
     video_damping: float = 0.5,
     audio_damping: float = 0.25,
+    audio_thresh: float | None = None,
+    audio_denom_floor: float = 1e-3,
+    distilled_min_steps_guard: int = 8,
+    auto_distilled_guard: bool = False,
 ) -> DenseStepCache:
     """Install and return an active `DenseStepCache` handle on `model_patcher`."""
     return DenseStepCache(
@@ -1118,4 +1374,8 @@ def install_dense_step_cache(
         offload_cache_to_cpu=offload_cache_to_cpu,
         video_damping=video_damping,
         audio_damping=audio_damping,
+        audio_thresh=audio_thresh,
+        audio_denom_floor=audio_denom_floor,
+        distilled_min_steps_guard=distilled_min_steps_guard,
+        auto_distilled_guard=auto_distilled_guard,
     ).install()

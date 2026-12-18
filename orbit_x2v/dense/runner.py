@@ -1053,6 +1053,7 @@ class MiniMaxH3Runner:
                         video_damping=float(step_cache_video_damping),
                         audio_damping=float(step_cache_audio_damping),
                         offload_cache_to_cpu=eff_offload,
+                        auto_distilled_guard=True,
                     )
                     leases.callback(cache_handle.uninstall)
 
@@ -1749,6 +1750,7 @@ class MiniMaxH3Runner:
                     video_damping=float(step_cache_video_damping),
                     audio_damping=float(step_cache_audio_damping),
                     offload_cache_to_cpu=eff_offload,
+                    auto_distilled_guard=True,
                 )
                 leases.callback(cache_handle.uninstall)
             sigmas = BasicScheduler.execute(sampling_mp, scheduler_name, int(steps), 1.0)[0]
