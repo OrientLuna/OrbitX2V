@@ -116,6 +116,12 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "resolve_encoder_quant_mode": (".encoder_runtime", "resolve_encoder_quant_mode"),
     "quantize_module_int8_weight_only": (".encoder_runtime", "quantize_module_int8_weight_only"),
     "recommend_stage1_encoder": (".dense.text_encoder", "recommend_stage1_encoder"),
+    # Unified structured telemetry
+    "format_perf_line": (".perf_telemetry", "format_perf_line"),
+    "emit_perf_line": (".perf_telemetry", "emit_perf_line"),
+    "get_last_perf_line": (".perf_telemetry", "get_last_perf_line"),
+    "get_all_last_perf_lines": (".perf_telemetry", "get_all_last_perf_lines"),
+    "clear_perf_history": (".perf_telemetry", "clear_perf_history"),
 }
 
 

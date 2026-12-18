@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sys
+
 import pytest
 import torch
 
@@ -241,7 +243,9 @@ def test_plan_memory_budget_scenarios_and_defensive_inputs() -> None:
     assert p_unknown.host_tight_evict_on_unload is False
 
 
-def test_probe_native_patcher_layout_cpu_parity_and_failure() -> None:
+def test_probe_native_patcher_layout_cpu_parity_and_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Verify isolated single-block native capability probe detects parity, handles random factories, and rejects unavailable Comfy."""
     ok_res = probe_native_patcher_layout(
         lambda: torch.nn.Linear(8, 8),
@@ -252,12 +256,15 @@ def test_probe_native_patcher_layout_cpu_parity_and_failure() -> None:
     assert ok_res["max_diff"] == 0.0
     assert ok_res["error"] is None
 
-    unavail_res = probe_native_patcher_layout(
-        lambda: torch.nn.Linear(4, 4),
-        lambda: torch.randn(1, 4),
-        device="cpu",
-        use_comfy_patcher=True,
-    )
+    with monkeypatch.context() as mp:
+        mp.setitem(sys.modules, "comfy", None)
+        mp.setitem(sys.modules, "comfy.model_patcher", None)
+        unavail_res = probe_native_patcher_layout(
+            lambda: torch.nn.Linear(4, 4),
+            lambda: torch.randn(1, 4),
+            device="cpu",
+            use_comfy_patcher=True,
+        )
     assert unavail_res["ok"] is False
     assert unavail_res["patcher"] == "unavailable"
     assert "ImportError" in str(unavail_res["error"])
