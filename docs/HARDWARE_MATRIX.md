@@ -1,4 +1,4 @@
-# OrbitX2V Model & Hardware Support Matrix (`v0.5.0`)
+# OrbitX2V Model & Hardware Support Matrix (`v0.7.0`)
 
 **English** | [简体中文](HARDWARE_MATRIX_zh.md)
 
@@ -15,8 +15,10 @@ This matrix summarizes verified **complete single-machine end-to-end generation 
 | **`MiniMini-H3-FL2VA SVDQ`** + **`pi-H3 4-Step DWD`** | `640×384 × 22f` (`0.9s` T2V A+V short clip, 4 steps + `Qwen3-VL-8B` NF4/INT8 encoder) | `keep=-1` auto-rebalanced **`18 → 9/50`** (deducted DWD head); skips Video VAE (`0.020s` DWD decode) | Stage-1 **`5.47–6.33 GiB`**<br>Stage-2 **`8.40 GiB`** | `21.9 GiB` RSS peak, `50.73s` total (`38.43s` sample), `[22,384,640,3]` + 32 kHz stereo *(full 5s / I2V needs `16 GB+`)* | **E2E Verified** |
 | **`Wan2.2 A14B Dual-Expert FP8`** (`high_noise` + `low_noise`) | `832×480 × 33f`, 20 steps (`CFG 3.5`, `shift 8.0`, 16-ch `wan_2.1_vae`) | Auto `keep=12/40` (`orbit_x2v_2slot_streamer`), stage-isolated sequential experts (`0→10` / `10→20`) | Stage-2 **`7.02 GiB`**<br>S1 `7.48` / S3 `4.48 GiB` | `14.04 GiB` `VmHWM`, `477.1s` total (`4.81s` untiled VAE); supports `keep=0` zero-swap streaming (`2.17 GiB`) | **E2E Verified** |
 | **`HunyuanVideo 1.5 480p T2V FP8`** (`7.8 GiB`, `54` blocks) | `832×480 × 33f`, 30 steps (`CFG 1.0`, `shift 7.0`, `qwen_2.5_vl_7b_fp8` + `byt5`) | Auto `keep=32/54` (`orbit_x2v_2slot_streamer`), stage-isolated | Stage-2 **`6.33 GiB`**<br>S1 `9.32` / S3 `9.44 GiB` | `16.50 GiB` `VmHWM`, `159.8s` total (`113.8s` sample); S1/S3 leave ~`576–700 MiB` margin on `10 GB` | **E2E Verified** |
+| **`HunyuanVideo 1.5 480p T2V FP8`** (`v0.7.0` `FastVAEDecode`, `CMP 90HX`) | `832×480 × 33f`, 12 steps (`qwen_2.5_vl_7b_fp8` + `byt5`) | Auto `keep=32/54` (`orbit_streamer`) + `OrbitX2VFastVAEDecode` auto-tiling (`512px`, `temporal=64`, `0` OOM retries) | Stage-2 **`5.57 GiB`**<br>Stage-3 VAE **`6.71 GiB`** | `83.02s` total (`-2.73 GiB` VAE vs untiled `9.44 GiB`); post-unload `9.12 MiB` CUDA alloc / `2.05 GiB` RSS | **v0.7.0 Verified** |
+| **`MiniMini-H3-FL2VA SVDQ v1.0`** (`v0.7.0` Streamed 20-Step + Handoff, `CMP 90HX`) | `832×480 × 56f` A+V, 20 steps (`Plato's Key` `Qwen3-VL-8B INT8`) | Auto `keep=24/50` (`orbit_streamer`) + `step_cache_thresh=0.10` + `sage_fp8_attention=True` (`sm_86` safe fallback `unsupported_device_or_dtype`) | Stage-2 **`7.46 GiB`**<br>Video VAE **`5.40 GiB`** | Skips `7/20` steps (`2` audio vetoes), saving **`34,211 MiB` (`33.41 GiB`) H2D transfer** (`182` blocks suppressed), `241.13s` total; same-process handoff to `HunyuanVideo 1.5` (`5.30 GiB`, clean `9.67 MiB` release) | **v0.7.0 Verified** |
 
-> On `10 GB` GPUs, `MiniMini-H3` uses the `Qwen3-VL-8B` NF4/INT8 lightweight encoder for full E2E execution; requesting the heavy `32B` encoder with strict fidelity fails fast (`OrbitBudgetExceededError`) instead of silently downgrading output quality.
+> On `10 GB` discrete GPUs, `Plato's Key` lightweight encoder is recommended; `fidelity_32b` with `preserve_fidelity=True` refuses silent downgrade and raises `OrbitBudgetExceededError` when combined VRAM + available host RAM cannot satisfy Stage-1 admission (hosts with ample free host RAM such as `27 GiB+` are admitted via CPU offload by `enforce_stage1_mode_policy`).
 
 ### 12 GB Simulated VRAM Tier (`*`)
 
@@ -38,6 +40,8 @@ This matrix summarizes verified **complete single-machine end-to-end generation 
 | **`LingBot-30B`** (`lingbot_lossless_16g.json`) | `832×480 × 73f`, 20 steps | `12.5 GiB` | Strict 3-stage isolation, `0` swap on tight RAM | **100% lossless** vs upstream |
 | **`LingBot-30B`** (`lingbot_fastcache_16g.json`) | `832×480 × 73f`, 20 steps (`sage_fp8`) | `14.6 GiB` | `13.5 GiB` host peak | **`1.62×`** faster |
 | **`LingBot-30B`** (3-Shot Storyboard) | `832×480 × 219f` | `13.7 GiB` | `17.5 GiB` host peak (`44/120` skipped) | **E2E Verified** |
+| **`MiniMini-H3-FL2VA / Ref2VA NVFP4`** (`v0.7.0`, `RTX 5060 Ti`) | `832×480 × 124f`, 20 steps (`SageFP8 + AV StepCache + FastVAEDecode INT8-ConvRot`) | DiT `12.60–12.67 GiB`<br>VAE `2.47 GiB` | `0` `SageFP8` fallbacks; `Ref2VA` triggers `6` audio drift vetoes (English dialogue `RMS 0.1442`) | **`1.72×`** E2E (`161.28s`, `28.42 dB` PSNR) / **`1.67×`** `Ref2VA` (`166.07s`) |
+| **`LTX-2.5 22B Mixed-W6W4`** (`v0.7.0`, `RTX 5060 Ti`) | `1536×896 × 97f` 2-stage A+V | VAE **`8.63 GiB`** (`-41.6%`) | `SageFP8` Stage-2b `-19.6%` (`28.36 dB` PSNR); `FastVAEDecode` slashes decode peak VRAM | **`111.42s`** E2E (`v0.7.0 Verified`) |
 
 > \* Measured under simulated VRAM caps.
 > - **LoRA Bypass**: Native ComfyUI `LoraLoaderModelOnly` + `OrbitX2VLoRALoader` support zero-repack dynamic `LoRA / LoCon / LoHa / LoKr / DoRA` bypasses (`0` dropped layers across 4-way clone/remove/reload regressions on `MiniMini-H3 SVDQ`).
@@ -52,6 +56,7 @@ This matrix summarizes verified **complete single-machine end-to-end generation 
 | Model & Preset | Complete E2E Workload | Strategy & Auto Decision | Peak NVML VRAM | Timing & Notes | Status |
 | :--- | :--- | :--- | :---: | :--- | :---: |
 | **`MiniMini-H3-FL2VA SVDQ`** + **`pi-H3 4-Step DWD`** | `1024×576 × 124f` A+V, 4 steps (`32B` encoder + stock `MiniMaxH3ImageToVideo`) | Stage-1 auto CLIP unload (`16.86 → 0.73 GiB`) before `7.77 GiB` VAE; live `comfy_kitchen` probe + DWD rebalance **`50 → 26/50`** | **`16.86 GiB`** (Stage-1)<br>**`15.52 GiB`** (Stage-2) | `sample=178.70s`, `dwd_decode=0.066s`, `total=250.71s`, `4.48 GiB` Stage-2 margin | **E2E Verified** |
+| **`MiniMini-H3-FL2VA SVDQ v1.0`** (`v0.7.0` 20-Step + 3-Round Lifecycle, `RTX 3080`) | `832×480 × 124f` A+V, 20 steps (`32B` FL2VA) | `sage_fp8_attention=True` safe SM86 fallback to `exact_sdpa` (`0` fast / `657` fallback) + `step_cache_thresh=0.10` (`7/20` skipped, `2` audio vetoes) + `OrbitX2VFastVAEDecode` | DiT **`13.11 GiB`**<br>VAE **`5.40 GiB`** | **`1.505×` DiT / `1.462×` E2E** (`575.83s → 393.75s`), **`41.59 dB` PSNR** (`MAE 0.0037`), audio corr **`0.984`**; 3-round cross-family lifecycle (`H3 → Hy1.5 → H3`) verified `100%` `weakref` GC and `0.0 MiB` CUDA alloc drift (`9.67 MiB`) | **v0.7.0 Verified** |
 
 > All `10 GB` and `16 GB` workflows above (`MiniMini-H3`, `Wan2.2 A14B`, `HunyuanVideo 1.5`, `LingBot-30B`) also execute cleanly on `20 GB` GPUs with larger block residency (`Wan2.2` / `HunyuanVideo 1.5` automatically hand off to `comfy_aimdo` or run resident).
 
@@ -98,9 +103,9 @@ This matrix summarizes verified **complete single-machine end-to-end generation 
 
 ## 5. Planned Support & Platform Boundaries
 
-| Backend / Subsystem / Model | Status in `v0.5.0` | Scope & Notes |
+| Backend / Subsystem / Model | Status in `v0.7.0` | Scope & Notes |
 | :--- | :---: | :--- |
 | **CUDA (`sm_80+` / `sm_86` / `sm_89` / `sm_120` / `sm_121`)** | **Supported (Primary)** | Full E2E execution, `comfy_kitchen` live backend probing, CUDA OOM adaptive block backoff, and `comfy_aimdo` collaboration |
-| **`LTX-2.5-22B INT8-ConvRot`** (`ltx2` plugin) | **`48 GB` E2E Verified / `20 GB` Planned** | Full `768×512×49f` A+V E2E verified on `48 GB` (`20.29 GiB`, `3.47 it/s`); `20 GB` DiT `32/48` streamed load/unload (`15.64 GiB`) verified, `20 GB` E2E pending |
+| **`LTX-2.5-22B`** (`Mixed-W6W4` / `INT8-ConvRot`) | **`16 GB` & `48 GB` E2E Verified** | `Mixed-W6W4` `1536×896×97f` 2-stage A+V E2E verified on `16 GB` (`111.42s`, VAE `8.63 GiB`); `INT8-ConvRot` `768×512×49f` A+V E2E verified on `48 GB` (`20.29 GiB`, `3.47 it/s`) + `20 GB` streamed load/unload (`15.64 GiB`) |
 | **Non-CUDA (`ROCm` / `NPU` / `MPS` / `XPU`)** | **Unavailable (Roadmap)** | Standardized `DeviceRuntime` / `HostMemoryManager` / `KernelDispatcher` contracts only; live execution targets CUDA |
 | **`UlyssesSP` (`SP=2`, physical 2× `48 GB`)** | **2-GPU NCCL Verified** | Exact parity (`max_abs_diff=0.0`, incl. non-divisible seq); non-P2P PCIe scaling: **`1.125×`** (`32k`), **`1.431×`** (`65k`), **`1.671×`** (`131k` tokens); `StageRPC` `cuda:1↔cuda:0` `0.0` diff |

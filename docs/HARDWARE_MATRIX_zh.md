@@ -1,4 +1,4 @@
-# OrbitX2V 模型与硬件支持矩阵（`v0.5.0`）
+# OrbitX2V 模型与硬件支持矩阵（`v0.7.0`）
 
 [English](HARDWARE_MATRIX.md) | **简体中文**
 
@@ -15,8 +15,10 @@
 | **`MiniMini-H3-FL2VA SVDQ`** + **`pi-H3 4 步 DWD`** | `640×384 × 22f`（`0.9s` 文生音画短片，4 步 + `Qwen3-VL-8B` NF4/INT8 编码） | `keep=-1` 自动扣减 DWD 头重平衡 **`18 → 9/50`**；跳过 Video VAE（DWD 解码 `0.020s`） | Stage-1 **`5.47–6.33 GiB`**<br>Stage-2 **`8.40 GiB`** | 进程 RSS 峰 `21.9 GiB`，总计 `50.73s`（采样 `38.43s`），输出 32 kHz 立体声 *（完整 5 秒或图生/首尾帧建议 `16 GB+`）* | **端到端已验** |
 | **`Wan2.2 A14B 双专家 FP8`**（`high_noise` + `low_noise`） | `832×480 × 33f`，20 步（`CFG 3.5`，`shift 8.0`，16 通道 `wan_2.1_vae`） | 自动 `keep=12/40`（`orbit_x2v_2slot_streamer`），阶段隔离双专家接力（`0→10` / `10→20`） | Stage-2 **`7.02 GiB`**<br>S1 `7.48` / S3 `4.48 GiB` | **`VmHWM=14.04 GiB`**，总 `477.1s`（未分块 VAE `4.81s`）；另支持 `keep=0` 零 Swap（`2.17 GiB`） | **端到端已验** |
 | **`HunyuanVideo 1.5 480p T2V FP8`**（`7.8 GiB`，`54` 块） | `832×480 × 33f`，30 步（`CFG 1.0`，`shift 7.0`，`qwen_2.5_vl_7b_fp8` + `byt5`） | 自动 `keep=32/54`（`orbit_x2v_2slot_streamer`），三阶段进程隔离 | Stage-2 **`6.33 GiB`**<br>S1 `9.32` / S3 `9.44 GiB` | **`VmHWM=16.50 GiB`**，总 `159.8s`（采样 `113.8s`）；S1/S3 在 10G 卡剩余约 `576–700 MiB` 余量 | **端到端已验** |
+| **`HunyuanVideo 1.5 480p T2V FP8`**（`v0.7.0` `FastVAEDecode` · `CMP 90HX`） | `832×480 × 33f`，12 步（`qwen_2.5_vl_7b_fp8` + `byt5`） | 自动 `keep=32/54`（`orbit_streamer`）+ `OrbitX2VFastVAEDecode` 自动分块（`512px`，`temporal=64`，`0` 次 OOM 重试） | Stage-2 **`5.57 GiB`**<br>Stage-3 VAE **`6.71 GiB`** | 总计 `83.02s`（Stage-3 较未分块 `9.44 GiB` 下降 `2.73 GiB`）；卸载后 `9.12 MiB` CUDA / `2.05 GiB` RSS | **v0.7.0 已验** |
+| **`MiniMini-H3-FL2VA SVDQ v1.0`**（`v0.7.0` 流式 20 步 + 跨模型切换 · `CMP 90HX`） | `832×480 × 56f` 音画，20 步（`Plato's Key` `Qwen3-VL-8B INT8`） | 自动 `keep=24/50`（`orbit_streamer`）+ `step_cache_thresh=0.10` + `sage_fp8_attention=True`（`sm_86` 安全回退 `unsupported_device_or_dtype`） | Stage-2 **`7.46 GiB`**<br>Video VAE **`5.40 GiB`** | 跳过 `7/20` 步（`2` 次音频否决），**省去 `34,211 MiB`（`33.41 GiB`）H2D 传输**（抑制 `182` 块），总 `241.13s`；同进程接力 `HunyuanVideo 1.5`（`5.30 GiB`，卸载归位 `9.67 MiB`） | **v0.7.0 已验** |
 
-> 提示：`10 GB` 显存下 `MiniMini-H3` 需配合 `Qwen3-VL-8B` 轻量编码器跑完整工作流；若强行要求保留重型 `32B` 编码器，系统会快速报错（`OrbitBudgetExceededError`）而非静默降低画质。
+> 提示：`10 GB` 独显下推荐配合 `Plato's Key` 轻量编码器跑完整工作流；启用 `fidelity_32b` 且 `preserve_fidelity=True` 时，引擎拒绝静默降级画质，仅当 `VRAM + 可用宿主 RAM` 联合不足以满足 Stage-1 准入时抛出 `OrbitBudgetExceededError`（若主机可用内存充裕如 `27 GiB+`，`enforce_stage1_mode_policy` 允许通过 CPU offload 准入）。
 
 ### 12 GB 模拟显存上限档（`*`）
 
@@ -38,6 +40,8 @@
 | **`LingBot-30B`**（`lingbot_lossless_16g.json`） | `832×480 × 73f`，20 步 | `12.5 GiB` | 严格三阶段释放，兼容紧内存 `0` Swap | 相对原版 **100% 无损** |
 | **`LingBot-30B`**（`lingbot_fastcache_16g.json`） | `832×480 × 73f`，20 步（`sage_fp8`） | `14.6 GiB` | `13.5 GiB` 宿主峰值 | **`1.62×`** 提速 |
 | **`LingBot-30B`**（连续 3 镜头） | `832×480 × 219f` | `13.7 GiB` | `17.5 GiB` 宿主峰值（跳过 `44/120` 步） | **端到端已验** |
+| **`MiniMini-H3-FL2VA / Ref2VA NVFP4`**（`v0.7.0` · `RTX 5060 Ti`） | `832×480 × 124f`，20 步（`SageFP8 + AV StepCache + FastVAEDecode INT8-ConvRot`） | DiT `12.60–12.67 GiB`<br>VAE `2.47 GiB` | `SageFP8` 全程 `0` 回退；`Ref2VA` 触发 `6` 次音频否决（英文对白 `RMS 0.1442`） | **`1.72×`** 端到端（`161.28s`，`28.42 dB` PSNR）/ **`1.67×`** `Ref2VA`（`166.07s`） |
+| **`LTX-2.5 22B Mixed-W6W4`**（`v0.7.0` · `RTX 5060 Ti`） | `1536×896 × 97f` 两阶段音画 | VAE **`8.63 GiB`**（`−41.6%`） | `Stage-2b` 开启 `SageFP8` 提速 `−19.6%`（`28.36 dB` PSNR）；`FastVAEDecode` 较 `v0.6.x` 显著降显存 | **`111.42s`** 端到端（`v0.7.0 已验`） |
 
 > \* 标记档位在模拟显存上限条件下测得。
 > - **原生 LoRA 旁路**：ComfyUI 原生 `LoraLoaderModelOnly` 与 `OrbitX2VLoRALoader` 支持 `LoRA / LoCon / LoHa / LoKr / DoRA` 零重打包动态挂载，四组克隆/卸载/重载回归 `0` 丢键。
@@ -52,6 +56,7 @@
 | 模型与负载 | 完整端到端工作流 | 调度策略与自动决策 | NVML 峰值显存 | 实测耗时与备注 | 状态 |
 | :--- | :--- | :--- | :---: | :--- | :---: |
 | **`MiniMini-H3-FL2VA SVDQ`** + **`pi-H3 4 步 DWD`** | `1024×576 × 124f` 音画，4 步（全量 `32B` 编码 + 原生 `MiniMaxH3ImageToVideo`） | Stage-1 自动卸载 CLIP（`16.86 → 0.73 GiB`）后再编 `7.77 GiB` VAE；实时 `comfy_kitchen` 探针 + DWD 重平衡 **`50 → 26/50`** | Stage-1 **`16.86 GiB`**<br>Stage-2 **`15.52 GiB`** | 采样 `178.70s`、DWD 解码 `0.066s`、总计 `250.71s`，Stage-2 余量 `4.48 GiB` | **端到端已验** |
+| **`MiniMini-H3-FL2VA SVDQ v1.0`**（`v0.7.0` 20 步 + 3 轮跨家族生命周期 · `RTX 3080`） | `832×480 × 124f` 音画，20 步（全量 `32B` FL2VA） | `sage_fp8_attention=True` 在 `sm_86` 安全回退至 `exact_sdpa`（`0` fast / `657` fallback）+ `step_cache_thresh=0.10`（跳过 `7/20` 步、`2` 次音频否决）+ `OrbitX2VFastVAEDecode` | DiT **`13.11 GiB`**<br>VAE **`5.40 GiB`** | **`1.505×`** DiT / **`1.462×`** 端到端（`575.83s → 393.75s`），**`41.59 dB` PSNR**（`MAE 0.0037`），音频相关性 **`0.984`**；同进程 3 轮切换（`H3 → Hy1.5 → H3`）全部 `weakref` `100%` GC 回收且 CUDA 已分配归位恒定 `9.67 MiB`（`0.0 MiB` 漂移） | **v0.7.0 已验** |
 
 > 说明：上方 `10 GB` 与 `16 GB` 档的全部完整端到端工作流（`MiniMini-H3`、`Wan2.2 A14B`、`HunyuanVideo 1.5`、`LingBot-30B`）同样可在 `20 GB` 显卡上更宽松运行。
 
@@ -94,9 +99,9 @@
 
 ## 5. 支持计划与能力边界
 
-| 模块 / 后端 / 模型 | `v0.5.0` 状态 | 说明与边界 |
+| 模块 / 后端 / 模型 | `v0.7.0` 状态 | 说明与边界 |
 | :--- | :---: | :--- |
 | **CUDA（`sm_80+` / `sm_86` / `sm_89` / `sm_120` / `sm_121`）** | **主支持（生产可用）** | 完整端到端推理、`comfy_kitchen` 实时后端探测、CUDA OOM 自适应降块、与 `comfy_aimdo` 自动协同 |
-| **`LTX-2.5-22B INT8-ConvRot`**（`ltx2` 插件） | **`48 GB` 端到端已验 / `20 GB` 支持计划** | 已在 `48 GB` 通过 `768×512×49f` 音画端到端出图（`20.29 GiB`，`3.47 it/s`）；`20 GB` 卡已完成 `32/48` 块 2 槽流式加卸载（`15.64 GiB`），端到端出图待补 |
+| **`LTX-2.5-22B`**（`Mixed-W6W4` / `INT8-ConvRot`） | **`16 GB` 与 `48 GB` 端到端已验** | `Mixed-W6W4` 已在 `16 GB` RTX 5060 Ti 通过 `1536×896 × 97f` 两阶段端到端（`111.42s`，VAE `8.63 GiB`）；`INT8-ConvRot` 已在 `48 GB` 通过 `768×512×49f` 音画端到端（`20.29 GiB`，`3.47 it/s`）与 `20 GB` 流式加卸载（`15.64 GiB`） |
 | **非 CUDA 加速卡（`ROCm` / `NPU` / `MPS` / `XPU`）** | **暂不可用（远期路线图）** | 仅保留 `DeviceRuntime` / `HostMemoryManager` / `KernelDispatcher` 抽象接口与探针 |
 | **`UlyssesSP`（`SP=2`，物理双 `48 GB`）** | **物理双卡 NCCL 已验** | 可整除与非整除序列数值误差均 `0.0`；无 P2P PCIe 实测加速 **`1.125×`**（`32k`）、**`1.431×`**（`65k`）、**`1.671×`**（`131k` tokens）；`StageRPC` `cuda:1↔cuda:0` 误差 `0.0` |
