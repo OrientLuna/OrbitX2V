@@ -38,6 +38,9 @@
 
 ## 2. 关键帧对比拼图（`assets/grids/`）与循环动图（`assets/gifs/`）
 
+- **`v0.7.0` 末班车列车员后续剧情与 `SageFP8 + StepCache + FastVAE` 实测（`RTX 5060 Ti · 16 GB`）**：
+  - `assets/gifs/`：[`v070_scene_d_dawn_bridge.gif`](../assets/gifs/v070_scene_d_dawn_bridge.gif)（`MiniMini-H3-FL2VA NVFP4`，`832×480 × 124 帧`，`161.28 s` / **`1.72×`**，`28.42 dB` PSNR）、[`v070_scene_e_sunrise_terminal.gif`](../assets/gifs/v070_scene_e_sunrise_terminal.gif)（`MiniMini-H3-Ref2VA NVFP4` 英文对话音画，`166.07 s` / **`1.67×`**，`6` 次音频否决，`RMS 0.1442`）
+  - `assets/grids/`：[`v070_scene_d_base.jpg`](../assets/grids/v070_scene_d_base.jpg) vs [`v070_scene_d_v070.jpg`](../assets/grids/v070_scene_d_v070.jpg)（`28.42 dB` PSNR）、[`v070_scene_e_base.jpg`](../assets/grids/v070_scene_e_base.jpg) vs [`v070_scene_e_v070.jpg`](../assets/grids/v070_scene_e_v070.jpg)
 - **`v0.6.1` 动态循环展示与分栏对照图**：
   - `assets/gifs/`：[`v061_h3_nvfp4_base.gif`](../assets/gifs/v061_h3_nvfp4_base.gif)、[`v061_h3_nvfp4_2lora.gif`](../assets/gifs/v061_h3_nvfp4_2lora.gif)、[`v061_ltx25_16g_1536p.gif`](../assets/gifs/v061_ltx25_16g_1536p.gif)、[`v061_h3_blacksmith_16g.gif`](../assets/gifs/v061_h3_blacksmith_16g.gif)
   - `assets/grids/`（分栏图 + 拼接条）：[`v061_vae_fp16.jpg`](../assets/grids/v061_vae_fp16.jpg)、[`v061_vae_fast24l.jpg`](../assets/grids/v061_vae_fast24l.jpg)、[`v061_vae_int8.jpg`](../assets/grids/v061_vae_int8.jpg)、[`v061_lora_0.jpg`](../assets/grids/v061_lora_0.jpg)、[`v061_lora_1.jpg`](../assets/grids/v061_lora_1.jpg)、[`v061_lora_2.jpg`](../assets/grids/v061_lora_2.jpg)、[`v061_fast_vae_decode_compare.jpg`](../assets/grids/v061_fast_vae_decode_compare.jpg)、[`v061_multilora_nvfp4_zero_repack.jpg`](../assets/grids/v061_multilora_nvfp4_zero_repack.jpg)

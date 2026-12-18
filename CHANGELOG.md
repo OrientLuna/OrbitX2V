@@ -2,6 +2,15 @@
 
 All notable changes to **OrbitX2V (`orbit-x2v`)** are documented in this file.
 
+## [0.7.0] - 2026-12-18
+
+### Added & Improved
+- **Cross-Family SM120 `SageFP8` & Opt-In Block-Sparse Attention (`orbit_x2v/dense/fast_attention.py`)**: Added native Blackwell (`sm_120`) FP8 attention override across `ModelPatcher` (`optimized_attention_override`) and `dm.blocks[i].attn` paths with automatic `vsa_gate_active`, `cross_attn`, `short_seq`, and dtype/head-dim fallback telemetry (`[orbit:perf] stage=attention`). Kept `block_sparse` strictly opt-in (`19.73 dB` fine edge degradation when forced at 50% sparsity).
+- **Prefetch-Coupled, Dual-Stream AV `StepCache` (`orbit_x2v/dense/step_cache.py`, `orbit_x2v/dense/streaming.py`)**: Coupled StepCache skip probes directly with `BlockStreamer._run_block()` to suppress H2D block streaming on cache hits (`2.40×` speedup / `42.65 GiB` H2D saved under streamed `keep=16/50`), added independent audio-stream drift protection (`audio_drift_guard`), and enforced automatic short-step distilled model gating (`distilled_short_step_guard`) on ComfyUI loader paths.
+- **Full RTX 5060 Ti `v0.7.0` End-to-End Verification & Last Train Scene D/E Showcases**: Combined `SageFP8 + AV-Guarded StepCache + OrbitX2VFastVAEDecode` cuts `MiniMini-H3-FL2VA NVFP4` (`832×480×124f`) E2E latency by **41.8%** (`276.89 s → 161.28 s`, **`1.72×`**, `PSNR 28.42 dB`) and `Ref2VA` spoken A+V (`Scene E`) by **`1.67×`** (`276.93 s → 166.07 s`, `6 audio_vetoes`); verified both `vsa_gate_active` and `distilled_short_step_guard` (`0` skipped steps) on `FastH3-Omni`, and documented honest cross-family `LTX-2.5 22B` findings (`Stage 2b -19.6%`, `1.13×` DiT overall, conservative ComfyUI default).
+
+[Release notes](docs/RELEASE_NOTES_v0.7.0.md) · [中文说明](docs/RELEASE_NOTES_v0.7.0_zh.md)
+
 ## [0.6.1] - 2026-12-18
 
 ### Added & Improved

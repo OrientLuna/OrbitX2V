@@ -38,6 +38,9 @@ All archived demo videos (`assets/demos/`) and keyframe contact-sheet grids (`as
 
 ## 2. Keyframe Contact Sheets (`assets/grids/`) &amp; Looping Previews (`assets/gifs/`)
 
+- **`v0.7.0` Last Train Conductor Continuations &amp; `SageFP8 + StepCache + FastVAE` Stack (`RTX 5060 Ti · 16 GB`)**:
+  - `assets/gifs/`: [`v070_scene_d_dawn_bridge.gif`](../assets/gifs/v070_scene_d_dawn_bridge.gif) (`MiniMini-H3-FL2VA NVFP4`, `832×480 × 124f`, `161.28 s` / **`1.72×`**, `28.42 dB` PSNR), [`v070_scene_e_sunrise_terminal.gif`](../assets/gifs/v070_scene_e_sunrise_terminal.gif) (`MiniMini-H3-Ref2VA NVFP4` English dialogue A+V, `166.07 s` / **`1.67×`**, `6 audio_vetoes`, `RMS 0.1442`)
+  - `assets/grids/`: [`v070_scene_d_base.jpg`](../assets/grids/v070_scene_d_base.jpg) vs [`v070_scene_d_v070.jpg`](../assets/grids/v070_scene_d_v070.jpg) (`28.42 dB` PSNR), [`v070_scene_e_base.jpg`](../assets/grids/v070_scene_e_base.jpg) vs [`v070_scene_e_v070.jpg`](../assets/grids/v070_scene_e_v070.jpg)
 - **`v0.6.1` Animated Previews &amp; Per-Column Verification Panels**:
   - `assets/gifs/`: [`v061_h3_nvfp4_base.gif`](../assets/gifs/v061_h3_nvfp4_base.gif), [`v061_h3_nvfp4_2lora.gif`](../assets/gifs/v061_h3_nvfp4_2lora.gif), [`v061_ltx25_16g_1536p.gif`](../assets/gifs/v061_ltx25_16g_1536p.gif), [`v061_h3_blacksmith_16g.gif`](../assets/gifs/v061_h3_blacksmith_16g.gif)
   - `assets/grids/` (`v061_vae_*` / `v061_lora_*` per-column panels + strips): [`v061_vae_fp16.jpg`](../assets/grids/v061_vae_fp16.jpg), [`v061_vae_fast24l.jpg`](../assets/grids/v061_vae_fast24l.jpg), [`v061_vae_int8.jpg`](../assets/grids/v061_vae_int8.jpg), [`v061_lora_0.jpg`](../assets/grids/v061_lora_0.jpg), [`v061_lora_1.jpg`](../assets/grids/v061_lora_1.jpg), [`v061_lora_2.jpg`](../assets/grids/v061_lora_2.jpg), [`v061_fast_vae_decode_compare.jpg`](../assets/grids/v061_fast_vae_decode_compare.jpg), [`v061_multilora_nvfp4_zero_repack.jpg`](../assets/grids/v061_multilora_nvfp4_zero_repack.jpg)
