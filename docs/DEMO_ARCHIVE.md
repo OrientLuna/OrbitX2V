@@ -36,8 +36,11 @@ All archived demo videos (`assets/demos/`) and keyframe contact-sheet grids (`as
 
 ---
 
-## 2. Keyframe Contact Sheets (`assets/grids/`, 13 sheets)
+## 2. Keyframe Contact Sheets (`assets/grids/`) &amp; Looping Previews (`assets/gifs/`)
 
+- **`v0.6.1` Animated Previews &amp; Per-Column Verification Panels**:
+  - `assets/gifs/`: [`v061_h3_nvfp4_base.gif`](../assets/gifs/v061_h3_nvfp4_base.gif), [`v061_h3_nvfp4_2lora.gif`](../assets/gifs/v061_h3_nvfp4_2lora.gif), [`v061_ltx25_16g_1536p.gif`](../assets/gifs/v061_ltx25_16g_1536p.gif), [`v061_h3_blacksmith_16g.gif`](../assets/gifs/v061_h3_blacksmith_16g.gif)
+  - `assets/grids/` (`v061_vae_*` / `v061_lora_*` per-column panels + strips): [`v061_vae_fp16.jpg`](../assets/grids/v061_vae_fp16.jpg), [`v061_vae_fast24l.jpg`](../assets/grids/v061_vae_fast24l.jpg), [`v061_vae_int8.jpg`](../assets/grids/v061_vae_int8.jpg), [`v061_lora_0.jpg`](../assets/grids/v061_lora_0.jpg), [`v061_lora_1.jpg`](../assets/grids/v061_lora_1.jpg), [`v061_lora_2.jpg`](../assets/grids/v061_lora_2.jpg), [`v061_fast_vae_decode_compare.jpg`](../assets/grids/v061_fast_vae_decode_compare.jpg), [`v061_multilora_nvfp4_zero_repack.jpg`](../assets/grids/v061_multilora_nvfp4_zero_repack.jpg)
 - **`v0.6.0` Lightweight Additions (videos on public model cards / Release assets)**:
   - [`minimini_h3_nvfp4_2shot_strip.jpg`](../assets/grids/minimini_h3_nvfp4_2shot_strip.jpg) (`153 KB`) — Blackwell native NVFP4 FL2VA 2-Shot vs Official INT8-ConvRot (`12.00–12.27 GiB` on `16 GB` RTX 5060 Ti; [HF `OrientLuna/MiniMini-H3-NVFP4`](https://huggingface.co/OrientLuna/MiniMini-H3-NVFP4))
   - [`ltx25_22b_16g_1024p_strip.jpg`](../assets/grids/ltx25_22b_16g_1024p_strip.jpg) (`171 KB`) — `LTX-2.5 22B` 2-stage `x2` (`1536×896`) on `16 GB` RTX 5060 Ti (`keep=22/48`, `12G*` budget)
