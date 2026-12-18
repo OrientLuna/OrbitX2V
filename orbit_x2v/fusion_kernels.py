@@ -288,6 +288,63 @@ if HAS_TRITON:
         out_offs = ((b * S + offs_m[:, None]) * H + h) * D + offs_d[None, :]
         tl.store(out_ptr + out_offs, out, mask=m_mask[:, None])
 
+    @triton.jit
+    def _block_sparse_bf16_fwd_kernel(
+        q_ptr,          # [B, H, S, D] bf16
+        k_ptr,          # [B, H, S, D] bf16
+        v_ptr,          # [B, H, S, D] bf16
+        blk_idx_ptr,    # [B*H, M_BLK, K_TOP] int32
+        out_ptr,        # [B, S, H, D] bf16
+        S: tl.int32,
+        sm_scale_log2e: tl.constexpr,
+        H: tl.constexpr,
+        D: tl.constexpr,
+        K_TOP: tl.constexpr,
+        BLOCK_M: tl.constexpr = 64,
+        BLOCK_N: tl.constexpr = 64,
+    ):
+        m_blk = tl.program_id(0).to(tl.int64)
+        bh = tl.program_id(1).to(tl.int64)
+        b = bh // H
+        h = bh % H
+
+        offs_m = m_blk * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_n = tl.arange(0, BLOCK_N)
+        offs_d = tl.arange(0, D)
+
+        q_base = q_ptr + bh * S * D
+        k_base = k_ptr + bh * S * D
+        v_base = v_ptr + bh * S * D
+
+        m_mask = offs_m < S
+        q = tl.load(q_base + offs_m[:, None] * D + offs_d[None, :], mask=m_mask[:, None], other=0.0)
+        m_i = tl.full((BLOCK_M,), -float("inf"), dtype=tl.float32)
+        l_i = tl.zeros((BLOCK_M,), dtype=tl.float32)
+        acc = tl.zeros((BLOCK_M, D), dtype=tl.float32)
+
+        idx_base = blk_idx_ptr + (bh * tl.num_programs(0) + m_blk) * K_TOP
+        for k_pos in range(K_TOP):
+            n_blk = tl.load(idx_base + k_pos).to(tl.int64)
+            if n_blk >= 0:
+                start_n = n_blk * BLOCK_N
+                n_offs = start_n + offs_n
+                n_mask = n_offs < S
+                k_t = tl.load(k_base + n_offs[None, :] * D + offs_d[:, None], mask=n_mask[None, :], other=0.0)
+                qk = tl.dot(q, k_t, out_dtype=tl.float32) * sm_scale_log2e
+                qk = tl.where(n_mask[None, :], qk, -1.0e9)
+                m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
+                p = tl.math.exp2(qk - m_ij[:, None])
+                alpha = tl.math.exp2(m_i - m_ij)
+                acc = acc * alpha[:, None]
+                l_i = l_i * alpha + tl.sum(p, axis=1)
+                m_i = m_ij
+                v_tile = tl.load(v_base + n_offs[:, None] * D + offs_d[None, :], mask=n_mask[:, None], other=0.0)
+                acc = tl.dot(p.to(tl.bfloat16), v_tile, acc)
+
+        out = (acc / tl.maximum(l_i[:, None], 1.0e-9)).to(tl.bfloat16)
+        out_offs = ((b * S + offs_m[:, None]) * H + h) * D + offs_d[None, :]
+        tl.store(out_ptr + out_offs, out, mask=m_mask[:, None])
+
 
 def triton_rmsnorm_adaln_to_bf16(
     x: torch.Tensor,
@@ -439,5 +496,72 @@ def triton_sage_fp8_full_attn(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor)
     grid = lambda meta: (triton.cdiv(s, meta["BLOCK_M"]), b * h)
     _sage_fp8_full_fwd_kernel[grid](
         q_fp8, q_sc, k_fp8, k_sc, v_fp8, v_sc, v_mean, out, s, s_pad, S_bucket=s_bucket, H=h, D=d,
+    )
+    return out
+
+
+def triton_block_sparse_bf16_attn(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    keep_ratio: float = 0.5,
+    block_m: int = 64,
+    block_n: int = 64,
+) -> torch.Tensor:
+    """Block-mean top-k sparse BF16 attention kernel for `(B, S, H, D)` tensors."""
+    import torch.nn.functional as F
+
+    b, s, h, d = (int(x) for x in q.shape)
+    _check_pow2(d, "head_dim")
+    if not (0.0 < float(keep_ratio) <= 1.0):
+        raise ValueError(f"keep_ratio must be in (0, 1], got {keep_ratio}")
+    bm = int(block_m)
+    bn = int(block_n)
+    _check_pow2(bm, "block_m")
+    _check_pow2(bn, "block_n")
+    if s == 0:
+        return torch.empty_like(q)
+    _require_triton()
+    m_blks = (s + bm - 1) // bm
+    n_blks = (s + bn - 1) // bn
+    k_top = max(1, min(n_blks, int(round(n_blks * float(keep_ratio)))))
+
+    qb = q.transpose(1, 2).contiguous()
+    kb = k.transpose(1, 2).contiguous()
+    vb = v.transpose(1, 2).contiguous()
+
+    q_pad = m_blks * bm - s
+    k_pad = n_blks * bn - s
+    qm_sum = (F.pad(qb, (0, 0, 0, q_pad)) if q_pad else qb).view(b * h, m_blks, bm, d).sum(dim=2)
+    km_sum = (F.pad(kb, (0, 0, 0, k_pad)) if k_pad else kb).view(b * h, n_blks, bn, d).sum(dim=2)
+    q_cnt = torch.full((m_blks,), float(bm), device=q.device, dtype=qm_sum.dtype)
+    k_cnt = torch.full((n_blks,), float(bn), device=q.device, dtype=km_sum.dtype)
+    if q_pad:
+        q_cnt[-1] = float(bm - q_pad)
+    if k_pad:
+        k_cnt[-1] = float(bn - k_pad)
+    qm = qm_sum / q_cnt[None, :, None]
+    km = km_sum / k_cnt[None, :, None]
+    scores = torch.bmm(qm, km.transpose(1, 2))
+    topk_idx = torch.topk(scores, k=k_top, dim=-1).indices.to(torch.int32).contiguous()
+
+    out = torch.empty((b, s, h, d), dtype=q.dtype, device=q.device)
+    sm_scale_log2e = float((d**-0.5) * 1.4426950408889634)
+    _block_sparse_bf16_fwd_kernel[(m_blks, b * h)](
+        qb,
+        kb,
+        vb,
+        topk_idx,
+        out,
+        s,
+        sm_scale_log2e=sm_scale_log2e,
+        H=h,
+        D=d,
+        K_TOP=k_top,
+        BLOCK_M=bm,
+        BLOCK_N=bn,
+        num_warps=4,
+        num_stages=2,
     )
     return out

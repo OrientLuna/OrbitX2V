@@ -85,14 +85,33 @@ def resolve_fasth3_attention_backend(
 
     vsa_available = any(
         _module_spec_exists(mod)
-        for mod in ("fastvideo_kernel", "vsa", "fastvideo.attention.vsa", "orbit_x2v.kernels_vsa")
+        for mod in ("fastvideo_kernel", "vsa", "fastvideo.attention.vsa")
     )
-    if req == "vsa" or (req == "auto" and has_vsa_gates):
+    if not vsa_available:
+        try:
+            from ..kernels_vsa import is_vsa_block_sparse_available
+
+            vsa_available = bool(is_vsa_block_sparse_available())
+        except Exception:
+            vsa_available = False
+    if req == "vsa":
         if vsa_available:
             return "vsa", ""
         return (
             "dense",
-            "VSA-H3 sparse attention requested/detected, but no VSA kernel package is installed; "
+            "VSA-H3 sparse attention requested, but no VSA kernel package is installed; "
+            "falling back cleanly to dense attention.",
+        )
+    if req == "auto" and has_vsa_gates:
+        if vsa_available:
+            return (
+                "dense",
+                "VSA gates detected; defaulting auto mode to exact/FP8 dense attention "
+                "(pass attention_backend='vsa' to opt in to block-sparse VSA).",
+            )
+        return (
+            "dense",
+            "VSA gates detected, but no VSA kernel package is installed; "
             "falling back cleanly to dense attention.",
         )
     return "dense", ""

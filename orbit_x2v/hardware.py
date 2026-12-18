@@ -358,11 +358,11 @@ def _resolve_attn_backend(
         return attn_backend
 
     # fast mode
+    speedup_ok = hw.attn_fp8_speedup is None or float(hw.attn_fp8_speedup) >= 1.15
     if attn_backend == "auto":
-        if is_nvidia_cuda and hw.best_fast_attn_backend == "sage_fp8" and (cc == (0, 0) or cc >= (8, 9)):
+        if is_nvidia_cuda and hw.best_fast_attn_backend == "sage_fp8" and speedup_ok and (cc == (0, 0) or cc >= (8, 9)):
             return "sage_fp8"
-        if is_nvidia_cuda and cc >= (8, 9) and hw.best_fast_attn_backend == "native":
-            return "sage_fp8"
+        # Require an explicit attention probe win before enabling sage_fp8 over native/cudnn/flash SDPA.
         return hw.best_exact_attn_backend
     if attn_backend == "sage_fp8" and ((not is_nvidia_cuda) or (cc != (0, 0) and cc < (8, 9))):
         return hw.best_exact_attn_backend
