@@ -148,8 +148,9 @@ class DenseSageFP8Handle:
                 self._override_fn = None
             self._prev_override = None
             self._device = None
-            for blk_mod, orig_blk_fwd in self._block_index_hooks:
-                blk_mod.forward = orig_blk_fwd
+            for blk_mod, orig_blk_fwd, tracked_blk_fwd in self._block_index_hooks:
+                if getattr(blk_mod, "forward", None) is tracked_blk_fwd:
+                    blk_mod.forward = orig_blk_fwd
             self._block_index_hooks.clear()
             for attn_mod, orig_forward in self._patched:
                 if hasattr(attn_mod, "_orbit_sage_orig_forward"):
@@ -296,7 +297,7 @@ def install_dense_sage_fp8(
     min_s = max(0, int(min_seq_len))
     kr = float(keep_ratio)
     dense_set = {int(i) for i in (dense_blocks or ())}
-    is_sparse_backend = backend in ("sol_attn", "sla", "block_sparse")
+    is_sparse_backend = backend in ("sol_attn", "sla", "block_sparse", "vsa2")
     dm = model_patcher.model.diffusion_model if hasattr(model_patcher, "model") else model_patcher
     n_blocks = _count_attention_blocks(dm)
 
@@ -350,14 +351,16 @@ def install_dense_sage_fp8(
 
         # Track block index reliably for sparse dense_blocks guard even when ComfyUI omits block_index.
         if is_sparse_backend and dense_set:
-            blocks_seq = getattr(dm, "blocks", None)
-            if blocks_seq is not None:
+            for attr in ("blocks", "transformer_blocks", "double_blocks", "single_blocks"):
+                blocks_seq = getattr(dm, attr, None)
+                if blocks_seq is None:
+                    continue
                 for b_idx, blk in enumerate(blocks_seq):
                     if not hasattr(blk, "forward"):
                         continue
                     orig_blk_fwd = blk.forward
 
-                    def _make_blk_tracker(idx: int, orig_f: Any):
+                    def _make_blk_tracker(idx: int, orig_f: Any, target_blk: Any):
                         def _tracked_blk_fwd(self_blk: Any, *args: Any, **kwargs: Any):
                             prev_idx = active_block_idx[0]
                             active_block_idx[0] = idx
@@ -366,10 +369,11 @@ def install_dense_sage_fp8(
                             finally:
                                 active_block_idx[0] = prev_idx
 
-                        return types.MethodType(_tracked_blk_fwd, self_blk := blk)
+                        return types.MethodType(_tracked_blk_fwd, target_blk)
 
-                    blk.forward = _make_blk_tracker(b_idx, orig_blk_fwd)
-                    block_index_hooks.append((blk, orig_blk_fwd))
+                    tracked_fwd = _make_blk_tracker(b_idx, orig_blk_fwd, blk)
+                    blk.forward = tracked_fwd
+                    block_index_hooks.append((blk, orig_blk_fwd, tracked_fwd))
 
         def _orbit_attn_override(
             orig_func: Any,
@@ -423,7 +427,9 @@ def install_dense_sage_fp8(
                     raw_bi = topts.get("block_index")
                     if isinstance(raw_bi, int):
                         cur_bidx = raw_bi
-                if cur_bidx is not None and cur_bidx in dense_set:
+                if cur_bidx is None:
+                    return _delegate("unknown_block_index_guard")
+                if cur_bidx in dense_set:
                     return _delegate("dense_block_guard")
             if mask is not None:
                 return _delegate("masked_attn")
@@ -437,6 +443,8 @@ def install_dense_sage_fp8(
                 return _delegate("non_tensor_qkv")
             if q.shape != k.shape or q.shape != v.shape:
                 return _delegate("cross_attn")
+            if q.dtype != k.dtype or q.dtype != v.dtype or q.device != k.device or q.device != v.device:
+                return _delegate("qkv_mismatch")
 
             h_int = int(heads)
             if skip_reshape:

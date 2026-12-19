@@ -127,7 +127,14 @@ def test_vsa2_routing_and_guards(monkeypatch) -> None:
         "orbit_x2v.kernels_vsa.run_vsa2_attn",
         lambda q, k, v, **kw: (seen.append(kw), q + 3.0)[1],
     )
-    with fa.install_dense_fast_attention(mp_vsa, min_seq_len=64, backend="vsa2", vsa_thw=(2, 8, 8), vsa_text_len=0, vsa_topk=12) as h_vsa2:
+    with fa.install_dense_fast_attention(mp_vsa, min_seq_len=64, backend="vsa2", vsa_thw=(2, 8, 8), vsa_text_len=0, vsa_topk=12) as h_vsa2_guard:
+        ov_g = mp_vsa.model_options["transformer_options"]["optimized_attention_override"]
+        q = torch.zeros((1, 2, 128, 128), dtype=torch.bfloat16)
+        out_g = ov_g(lambda *a, **kw: q, q, q, q, heads=2, skip_reshape=True, skip_output_reshape=True)
+        assert torch.equal(out_g, q)
+        assert h_vsa2_guard.fallback_reasons.get("unknown_block_index_guard") == 1
+
+    with fa.install_dense_fast_attention(mp_vsa, min_seq_len=64, backend="vsa2", vsa_thw=(2, 8, 8), vsa_text_len=0, vsa_topk=12, dense_blocks=()) as h_vsa2:
         ov = mp_vsa.model_options["transformer_options"]["optimized_attention_override"]
         q = torch.zeros((1, 2, 128, 128), dtype=torch.bfloat16)
         out = ov(lambda *a, **kw: q, q, q, q, heads=2, skip_reshape=True, skip_output_reshape=True)

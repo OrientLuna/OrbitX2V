@@ -82,9 +82,11 @@ def test_apply_mixed_adapter_replaces_packed_tail_and_attaches_lora():
     assert rep.lora_report.unmatched_keys == []
     assert int(getattr(dm, "_orbit_weight_epoch", 0)) >= 1
 
-    # Verify replaced tail linear actually runs forward cleanly
+    # Verify replaced tail linear actually runs forward cleanly including dtype cast
     y = dm.blocks[1].attn.out_proj(torch.randn(2, 16, dtype=torch.bfloat16))
     assert y.shape == (2, 16)
+    y_fp32 = dm.blocks[1].attn.out_proj(torch.randn(2, 16, dtype=torch.float32))
+    assert y_fp32.shape == (2, 16) and y_fp32.dtype == torch.float32
 
 
 def test_apply_mixed_adapter_rejects_bad_replacement_shape():
@@ -95,4 +97,45 @@ def test_apply_mixed_adapter_rejects_bad_replacement_shape():
         "blocks.1.attn.out_proj.weight": torch.zeros((8, 16), dtype=torch.float32),
     }
     with pytest.raises(ValueError, match="shape mismatch"):
+        apply_mixed_adapter_to_svdquant_model(
+            mp,
+            full_sd=full_sd,
+            dequantize_full_fn=lambda _n, b, _o: b["weight"],
+        )
+
+
+def test_apply_mixed_adapter_requires_decoder_for_quantized_bundle():
+    dm = _FakeMiniH3()
+    mp = types.SimpleNamespace(model=types.SimpleNamespace(diffusion_model=dm))
+    full_sd = {
+        "blocks.1.attn.out_proj.comfy_quant": torch.tensor([123, 125], dtype=torch.uint8),
+        "blocks.1.attn.out_proj.weight": torch.zeros((16, 16), dtype=torch.int8),
+    }
+    with pytest.raises(ValueError, match="requires dequantize_full_fn"):
         apply_mixed_adapter_to_svdquant_model(mp, full_sd=full_sd)
+
+
+def test_apply_mixed_adapter_is_atomic_on_bad_lora():
+    dm = _FakeMiniH3()
+    orig_tail = dm.blocks[1].attn.out_proj
+    orig_adaln_w = dm.blocks[0].adaln_proj.linear.weight.clone()
+    mp = types.SimpleNamespace(model=types.SimpleNamespace(diffusion_model=dm))
+    full_sd = {
+        "blocks.1.attn.out_proj.comfy_quant": torch.tensor([123, 125], dtype=torch.uint8),
+        "blocks.1.attn.out_proj.weight": torch.zeros((16, 16), dtype=torch.int8),
+        "blocks.0.adaln_proj.linear.weight": torch.full((16, 4), 9.0, dtype=torch.float16),
+    }
+    bad_lora_sd = {
+        "blocks.0.attn.out_proj.lora_A.weight": torch.zeros((4, 8), dtype=torch.float32),
+        "blocks.0.attn.out_proj.lora_B.weight": torch.zeros((16, 4), dtype=torch.float32),
+    }
+    with pytest.raises(ValueError, match="shape mismatch"):
+        apply_mixed_adapter_to_svdquant_model(
+            mp,
+            full_sd=full_sd,
+            lora_sd=bad_lora_sd,
+            dequantize_full_fn=lambda _n, _b, _o: torch.ones((16, 16), dtype=torch.float32),
+        )
+    # Neither tail replacement nor adaln copy should have occurred!
+    assert dm.blocks[1].attn.out_proj is orig_tail
+    assert torch.equal(dm.blocks[0].adaln_proj.linear.weight, orig_adaln_w)

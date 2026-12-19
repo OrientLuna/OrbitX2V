@@ -2760,6 +2760,19 @@ def _set_submodule_by_path(root: torch.nn.Module, dotted: str, new_mod: torch.nn
     setattr(parent, parts[-1], new_mod)
 
 
+class _AutoDeviceLinear(torch.nn.Linear):
+    """Plain ``nn.Linear`` that follows input device/dtype when offloaded/streamed on tight-VRAM hosts."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        w = self.weight
+        b = self.bias
+        if w.device != x.device or w.dtype != x.dtype:
+            w = w.to(device=x.device, dtype=x.dtype, non_blocking=False)
+        if b is not None and (b.device != x.device or b.dtype != x.dtype):
+            b = b.to(device=x.device, dtype=x.dtype, non_blocking=False)
+        return torch.nn.functional.linear(x, w, b)
+
+
 @_adapter_edit
 def apply_mixed_adapter_to_svdquant_model(
     model_patcher_or_dm: Any,
@@ -2774,22 +2787,22 @@ def apply_mixed_adapter_to_svdquant_model(
 ) -> MixedAdapterReport:
     """Apply a mixed adapter (full/quantized layer overrides + LoRA deltas) onto an SVDQuant/packed model.
 
-    Unlike naive state-dict patching, this helper avoids comparing unquantized tensor shapes against
-    packed 4-bit weight buffers: targeted quantized linear layers (e.g. tail blocks replaced in FP16/BF16)
-    are swapped in-place with plain ``torch.nn.Linear``, matching unquantized parameters/buffers are
-    updated in-place with dtype/device preservation, and remaining LoRA deltas attach zero-repack via
-    ``apply_lora_to_svdquant_model``.
+    Validates all replacement bundles, parameter/buffer shapes, and LoRA pairs before mutating the
+    model so invalid adapters fail cleanly without partial state corruption. Quantized bundles keyed
+    by ``<layer>.comfy_quant`` require ``dequantize_full_fn`` so packed/scaled weights are never
+    silently treated as dense tensors. Replaced linears follow input device/dtype when streamed.
     """
     dm = getattr(getattr(model_patcher_or_dm, "model", model_patcher_or_dm), "diffusion_model", model_patcher_or_dm)
     if hasattr(dm, "diffusion_model"):
         dm = dm.diffusion_model
 
     pending_full = dict(full_sd or {})
-    replaced_layers: list[str] = []
-    updated_full = 0
+    dm_params = dict(dm.named_parameters())
+    dm_buffers = dict(dm.named_buffers())
     skipped_full: list[str] = []
 
-    # 1. Handle quantized layer replacement bundles keyed by `<layer>.comfy_quant`.
+    # Phase 1: Validate all quantized replacement bundles without mutating dm.
+    planned_replacements: list[tuple[str, torch.nn.Module]] = []
     quant_layers = sorted({k[: -len(".comfy_quant")] for k in pending_full if k.endswith(".comfy_quant")})
     for layer_name in quant_layers:
         bundle: dict[str, torch.Tensor] = {}
@@ -2803,61 +2816,67 @@ def apply_mixed_adapter_to_svdquant_model(
             skipped_full.extend(f"{prefix}{sub_k}" for sub_k in sorted(bundle))
             continue
 
-        if dequantize_full_fn is not None:
-            w_dense = dequantize_full_fn(layer_name, bundle, old_mod)
-        else:
-            raw_w = bundle.get("weight")
-            if raw_w is None:
-                skipped_full.extend(f"{prefix}{sub_k}" for sub_k in sorted(bundle))
-                continue
-            w_dense = raw_w
+        if not (hasattr(old_mod, "in_features") and hasattr(old_mod, "out_features")):
+            raise ValueError(
+                f"Cannot replace non-Linear module '{layer_name}' ({type(old_mod).__name__}) with dense Linear"
+            )
+        if dequantize_full_fn is None:
+            raise ValueError(
+                f"Quantized bundle '{layer_name}.comfy_quant' requires dequantize_full_fn; "
+                "refusing to treat packed/scaled weight as dense."
+            )
+        w_dense = dequantize_full_fn(layer_name, bundle, old_mod)
         if w_dense.ndim != 2:
             raise ValueError(
                 f"Expected 2D replacement weight for '{layer_name}', got shape {tuple(w_dense.shape)}"
             )
-        w_out = w_dense.to(dtype=target_dtype).contiguous()
-        bias_t = bundle.get("bias")
-        in_f = int(getattr(old_mod, "in_features", w_out.shape[1]))
-        out_f = int(getattr(old_mod, "out_features", w_out.shape[0]))
-        if w_out.shape != (out_f, in_f):
+        in_f = int(old_mod.in_features)
+        out_f = int(old_mod.out_features)
+        if tuple(w_dense.shape) != (out_f, in_f):
             raise ValueError(
-                f"Replacement weight shape mismatch for '{layer_name}': got {tuple(w_out.shape)}, "
+                f"Replacement weight shape mismatch for '{layer_name}': got {tuple(w_dense.shape)}, "
                 f"expected ({out_f}, {in_f})"
             )
-        has_bias = bias_t is not None or getattr(old_mod, "bias", None) is not None
-        new_lin = torch.nn.Linear(in_f, out_f, bias=has_bias, dtype=target_dtype)
-        new_lin.weight = torch.nn.Parameter(w_out, requires_grad=False)
+        old_w = getattr(old_mod, "weight", None)
+        old_dev = old_w.device if isinstance(old_w, torch.Tensor) else torch.device("cpu")
+        w_out = w_dense.to(device=old_dev, dtype=target_dtype).contiguous()
+        bias_t = bundle.get("bias")
+        old_b = getattr(old_mod, "bias", None)
+        has_bias = bias_t is not None or old_b is not None
+        b_out: torch.Tensor | None = None
         if has_bias:
-            if bias_t is not None:
-                new_lin.bias = torch.nn.Parameter(bias_t.to(dtype=target_dtype).contiguous(), requires_grad=False)
-            elif getattr(old_mod, "bias", None) is not None:
-                new_lin.bias = torch.nn.Parameter(
-                    old_mod.bias.detach().to(dtype=target_dtype).contiguous(), requires_grad=False
+            src_b = bias_t if bias_t is not None else old_b
+            assert isinstance(src_b, torch.Tensor)
+            if tuple(src_b.shape) != (out_f,):
+                raise ValueError(
+                    f"Replacement bias shape mismatch for '{layer_name}': got {tuple(src_b.shape)}, expected ({out_f},)"
                 )
-        _set_submodule_by_path(dm, layer_name, new_lin)
-        replaced_layers.append(layer_name)
+            b_out = src_b.detach().to(device=old_dev, dtype=target_dtype).contiguous()
+        new_lin = _AutoDeviceLinear(in_f, out_f, bias=has_bias, dtype=target_dtype, device=old_dev)
+        new_lin.weight = torch.nn.Parameter(w_out, requires_grad=False)
+        if b_out is not None:
+            new_lin.bias = torch.nn.Parameter(b_out, requires_grad=False)
+        planned_replacements.append((layer_name, new_lin))
 
-    # 2. Update remaining unquantized full parameters & buffers in-place (preserving target dtype/device).
-    dm_params = dict(dm.named_parameters())
-    dm_buffers = dict(dm.named_buffers())
+    # Phase 2: Validate all remaining unquantized full parameters & buffers before mutating.
+    planned_copies: list[tuple[torch.Tensor, torch.Tensor]] = []
     for k in sorted(pending_full.keys()):
         v = pending_full[k]
         if k in dm_params:
             p = dm_params[k]
             if tuple(v.shape) != tuple(p.shape):
                 raise ValueError(f"Full parameter shape mismatch for '{k}': got {tuple(v.shape)}, expected {tuple(p.shape)}")
-            p.data = v.to(dtype=p.dtype, device=p.device).contiguous()
-            updated_full += 1
+            planned_copies.append((p, v))
         elif k in dm_buffers:
             b = dm_buffers[k]
             if tuple(v.shape) != tuple(b.shape):
                 raise ValueError(f"Full buffer shape mismatch for '{k}': got {tuple(v.shape)}, expected {tuple(b.shape)}")
-            b.data = v.to(dtype=b.dtype, device=b.device).contiguous()
-            updated_full += 1
+            planned_copies.append((b, v))
         else:
             skipped_full.append(k)
 
-    # 3. Attach remaining LoRA deltas zero-repack.
+    # Phase 3: Apply LoRA deltas first (already internally atomic via pre-validation) so any shape error
+    # aborts cleanly before swapping tail layers or copying full params/buffers.
     lora_report: SVDQuantLoRAReport | None = None
     if lora_sd:
         lora_report = apply_lora_to_svdquant_model(
@@ -2867,6 +2886,16 @@ def apply_mixed_adapter_to_svdquant_model(
             log_unmatched=log_unmatched,
             source=source,
         )
+
+    # Phase 4: Commit validated submodule replacements and in-place tensor copies.
+    replaced_layers: list[str] = []
+    for layer_name, new_lin in planned_replacements:
+        _set_submodule_by_path(dm, layer_name, new_lin)
+        replaced_layers.append(layer_name)
+    with torch.no_grad():
+        for dst, src in planned_copies:
+            dst.copy_(src.to(device=dst.device, dtype=dst.dtype))
+    updated_full = len(planned_copies)
 
     if replaced_layers or updated_full > 0:
         dm._orbit_weight_epoch = int(getattr(dm, "_orbit_weight_epoch", 0)) + 1

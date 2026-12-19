@@ -1189,7 +1189,7 @@ class FixedSlotBlockStreamer:
         self.h2d_bytes_committed += int(nb)
         src = self.group_host_packed[gid]
         dst = self.slot_arenas[slot][:nb]
-        if self.has_streams:
+        if self.has_streams and src.is_pinned():
             if self.copy_stream is None:
                 raise RuntimeError("copy_stream is not initialized")
             self.copy_stream.wait_event(self.ev_compute_done[slot])
@@ -1198,6 +1198,8 @@ class FixedSlotBlockStreamer:
             self.ev_h2d_done[slot].record(self.copy_stream)
         else:
             dst.copy_(src)
+            if self.has_streams:
+                self.ev_h2d_done[slot].record(self.runtime.current_stream(self.device))
 
     def _activate_group(self, gid: int) -> None:
         if self._active_group_id == gid:
@@ -1909,7 +1911,7 @@ class FixedSlotBlockStreamer:
         self.h2d_bytes_committed += int(nb)
         src = self.host_packed[blk_idx]
         dst = self.slot_arenas[slot][:nb]
-        if self.has_streams:
+        if self.has_streams and src.is_pinned():
             if self.copy_stream is None:
                 raise RuntimeError("copy_stream is not initialized")
             self.copy_stream.wait_event(self.ev_compute_done[slot])
@@ -1918,6 +1920,8 @@ class FixedSlotBlockStreamer:
             self.ev_h2d_done[slot].record(self.copy_stream)
         else:
             dst.copy_(src)
+            if self.has_streams:
+                self.ev_h2d_done[slot].record(self.runtime.current_stream(self.device))
 
     def _bind_slot(self, blk_idx: int, slot: int) -> None:
         self._apply_bindings(self.slot_bindings[blk_idx][slot], slot_bound=True)
