@@ -76,12 +76,26 @@ def resolve_fasth3_attention_backend(
     *,
     has_vsa_gates: bool = False,
 ) -> tuple[str, str]:
-    """Select ``vsa`` or ``dense`` attention cleanly without crashing when VSA kernels are absent."""
+    """Select ``vsa``, ``vsa2``, or ``dense`` attention cleanly without crashing when sparse kernels are absent."""
     req = str(requested or "auto").strip().lower()
-    if req not in ("auto", "dense", "vsa"):
-        raise ValueError(f"Unsupported FastH3 attention_backend={requested!r}; expected auto|dense|vsa")
+    if req not in ("auto", "dense", "vsa", "vsa2"):
+        raise ValueError(f"Unsupported FastH3 attention_backend={requested!r}; expected auto|dense|vsa|vsa2")
     if req == "dense":
         return "dense", ""
+
+    if req == "vsa2":
+        try:
+            from ..kernels_vsa import is_vsa2_attn_available
+
+            if is_vsa2_attn_available():
+                return "vsa2", ""
+        except Exception:
+            pass
+        return (
+            "dense",
+            "VSA2 sparse attention requested, but comfy_kitchen.vsa2_attn is unavailable; "
+            "falling back cleanly to dense attention.",
+        )
 
     vsa_available = any(
         _module_spec_exists(mod)

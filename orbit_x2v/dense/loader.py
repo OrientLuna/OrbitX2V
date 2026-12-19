@@ -2733,3 +2733,147 @@ def compile_model_multilora(
         max_rank=max_rank,
         source=source,
     )
+
+
+@dataclass
+class MixedAdapterReport:
+    """Summary of applying a mixed full-weight + LoRA adapter onto a quantized/SVDQuant model."""
+
+    replaced_layers: list[str]
+    updated_full_tensors: int
+    skipped_full_tensors: list[str]
+    lora_report: SVDQuantLoRAReport | None
+
+
+def _get_submodule_by_path(root: torch.nn.Module, dotted: str) -> torch.nn.Module:
+    cur: Any = root
+    for part in dotted.split("."):
+        cur = getattr(cur, part)
+    return cur
+
+
+def _set_submodule_by_path(root: torch.nn.Module, dotted: str, new_mod: torch.nn.Module) -> None:
+    parts = dotted.split(".")
+    parent: Any = root
+    for part in parts[:-1]:
+        parent = getattr(parent, part)
+    setattr(parent, parts[-1], new_mod)
+
+
+@_adapter_edit
+def apply_mixed_adapter_to_svdquant_model(
+    model_patcher_or_dm: Any,
+    *,
+    full_sd: Mapping[str, torch.Tensor] | None = None,
+    lora_sd: Mapping[str, torch.Tensor] | None = None,
+    strength_model: float = 1.0,
+    dequantize_full_fn: Callable[[str, dict[str, torch.Tensor], torch.nn.Module], torch.Tensor] | None = None,
+    target_dtype: torch.dtype = torch.bfloat16,
+    log_unmatched: bool = False,
+    source: str = "orbit",
+) -> MixedAdapterReport:
+    """Apply a mixed adapter (full/quantized layer overrides + LoRA deltas) onto an SVDQuant/packed model.
+
+    Unlike naive state-dict patching, this helper avoids comparing unquantized tensor shapes against
+    packed 4-bit weight buffers: targeted quantized linear layers (e.g. tail blocks replaced in FP16/BF16)
+    are swapped in-place with plain ``torch.nn.Linear``, matching unquantized parameters/buffers are
+    updated in-place with dtype/device preservation, and remaining LoRA deltas attach zero-repack via
+    ``apply_lora_to_svdquant_model``.
+    """
+    dm = getattr(getattr(model_patcher_or_dm, "model", model_patcher_or_dm), "diffusion_model", model_patcher_or_dm)
+    if hasattr(dm, "diffusion_model"):
+        dm = dm.diffusion_model
+
+    pending_full = dict(full_sd or {})
+    replaced_layers: list[str] = []
+    updated_full = 0
+    skipped_full: list[str] = []
+
+    # 1. Handle quantized layer replacement bundles keyed by `<layer>.comfy_quant`.
+    quant_layers = sorted({k[: -len(".comfy_quant")] for k in pending_full if k.endswith(".comfy_quant")})
+    for layer_name in quant_layers:
+        bundle: dict[str, torch.Tensor] = {}
+        prefix = f"{layer_name}."
+        for k in list(pending_full.keys()):
+            if k.startswith(prefix):
+                bundle[k[len(prefix) :]] = pending_full.pop(k)
+        try:
+            old_mod = _get_submodule_by_path(dm, layer_name)
+        except AttributeError:
+            skipped_full.extend(f"{prefix}{sub_k}" for sub_k in sorted(bundle))
+            continue
+
+        if dequantize_full_fn is not None:
+            w_dense = dequantize_full_fn(layer_name, bundle, old_mod)
+        else:
+            raw_w = bundle.get("weight")
+            if raw_w is None:
+                skipped_full.extend(f"{prefix}{sub_k}" for sub_k in sorted(bundle))
+                continue
+            w_dense = raw_w
+        if w_dense.ndim != 2:
+            raise ValueError(
+                f"Expected 2D replacement weight for '{layer_name}', got shape {tuple(w_dense.shape)}"
+            )
+        w_out = w_dense.to(dtype=target_dtype).contiguous()
+        bias_t = bundle.get("bias")
+        in_f = int(getattr(old_mod, "in_features", w_out.shape[1]))
+        out_f = int(getattr(old_mod, "out_features", w_out.shape[0]))
+        if w_out.shape != (out_f, in_f):
+            raise ValueError(
+                f"Replacement weight shape mismatch for '{layer_name}': got {tuple(w_out.shape)}, "
+                f"expected ({out_f}, {in_f})"
+            )
+        has_bias = bias_t is not None or getattr(old_mod, "bias", None) is not None
+        new_lin = torch.nn.Linear(in_f, out_f, bias=has_bias, dtype=target_dtype)
+        new_lin.weight = torch.nn.Parameter(w_out, requires_grad=False)
+        if has_bias:
+            if bias_t is not None:
+                new_lin.bias = torch.nn.Parameter(bias_t.to(dtype=target_dtype).contiguous(), requires_grad=False)
+            elif getattr(old_mod, "bias", None) is not None:
+                new_lin.bias = torch.nn.Parameter(
+                    old_mod.bias.detach().to(dtype=target_dtype).contiguous(), requires_grad=False
+                )
+        _set_submodule_by_path(dm, layer_name, new_lin)
+        replaced_layers.append(layer_name)
+
+    # 2. Update remaining unquantized full parameters & buffers in-place (preserving target dtype/device).
+    dm_params = dict(dm.named_parameters())
+    dm_buffers = dict(dm.named_buffers())
+    for k in sorted(pending_full.keys()):
+        v = pending_full[k]
+        if k in dm_params:
+            p = dm_params[k]
+            if tuple(v.shape) != tuple(p.shape):
+                raise ValueError(f"Full parameter shape mismatch for '{k}': got {tuple(v.shape)}, expected {tuple(p.shape)}")
+            p.data = v.to(dtype=p.dtype, device=p.device).contiguous()
+            updated_full += 1
+        elif k in dm_buffers:
+            b = dm_buffers[k]
+            if tuple(v.shape) != tuple(b.shape):
+                raise ValueError(f"Full buffer shape mismatch for '{k}': got {tuple(v.shape)}, expected {tuple(b.shape)}")
+            b.data = v.to(dtype=b.dtype, device=b.device).contiguous()
+            updated_full += 1
+        else:
+            skipped_full.append(k)
+
+    # 3. Attach remaining LoRA deltas zero-repack.
+    lora_report: SVDQuantLoRAReport | None = None
+    if lora_sd:
+        lora_report = apply_lora_to_svdquant_model(
+            model_patcher_or_dm,
+            dict(lora_sd),
+            strength_model=strength_model,
+            log_unmatched=log_unmatched,
+            source=source,
+        )
+
+    if replaced_layers or updated_full > 0:
+        dm._orbit_weight_epoch = int(getattr(dm, "_orbit_weight_epoch", 0)) + 1
+
+    return MixedAdapterReport(
+        replaced_layers=replaced_layers,
+        updated_full_tensors=updated_full,
+        skipped_full_tensors=skipped_full,
+        lora_report=lora_report,
+    )

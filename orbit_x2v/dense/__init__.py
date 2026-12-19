@@ -8,7 +8,7 @@ from .block_protocol import (
     find_block_containers,
     resolve_block_sequence_adapter,
 )
-from .fast_attention import DenseSageFP8Handle, install_dense_sage_fp8
+from .fast_attention import DenseSageFP8Handle, install_dense_fast_attention, install_dense_sage_fp8
 from .fasth3 import (
     FastH3Contract,
     FastH3Variant,
@@ -17,10 +17,12 @@ from .fasth3 import (
     resolve_fasth3_attention_backend,
 )
 from .loader import (
+    MixedAdapterReport,
     MultiLoRACompileReport,
     StrictLoadAudit,
     SVDQuantBypassLinear,
     SVDQuantFusionReport,
+    apply_mixed_adapter_to_svdquant_model,
     audit_h3_state_dict_compatibility,
     clear_svdquant_lora_adapters,
     clear_svdquant_workspace,
@@ -74,10 +76,12 @@ __all__ = [
     "build_fasth3_sigmas",
     "detect_fasth3_checkpoint",
     "resolve_fasth3_attention_backend",
+    "MixedAdapterReport",
     "MultiLoRACompileReport",
     "StrictLoadAudit",
     "SVDQuantBypassLinear",
     "SVDQuantFusionReport",
+    "apply_mixed_adapter_to_svdquant_model",
     "audit_h3_state_dict_compatibility",
     "clear_svdquant_lora_adapters",
     "clear_svdquant_workspace",
@@ -97,6 +101,7 @@ __all__ = [
     "MmapHostPinnedRegion",
     "FixedSlotBlockStreamer",
     "DenseSageFP8Handle",
+    "install_dense_fast_attention",
     "install_dense_sage_fp8",
     "DenseStepCache",
     "StepCacheStats",

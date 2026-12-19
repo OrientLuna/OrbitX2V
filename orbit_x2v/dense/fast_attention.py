@@ -1,4 +1,4 @@
-"""Cross-family Triton SageAttention-FP8 & Block-Sparse attention hook with structured telemetry."""
+"""Cross-family fast attention hooks (SageFP8, Block-Sparse, Sol-Attn, SLA, VSA2) with structured telemetry."""
 
 from __future__ import annotations
 
@@ -7,6 +7,8 @@ import types
 from typing import Any
 
 import torch
+
+SUPPORTED_FAST_ATTN_BACKENDS = ("sage_fp8", "block_sparse", "sol_attn", "sla", "vsa2")
 
 
 def _cuda_peak_gib_for(device: torch.device | None) -> float:
@@ -26,6 +28,22 @@ def _supports_sage_fp8(device: torch.device, dtype: torch.dtype, head_dim: int) 
     return KernelDispatcher.supports_sage_fp8(device)
 
 
+def _supports_sol_attn(device: torch.device, dtype: torch.dtype, head_dim: int) -> bool:
+    if dtype not in (torch.bfloat16, torch.float16) or head_dim not in (64, 128):
+        return False
+    from ..kernels_vsa import is_sol_attn_available
+
+    return is_sol_attn_available(device, head_dim=head_dim)
+
+
+def _supports_vsa2(device: torch.device, dtype: torch.dtype, head_dim: int) -> bool:
+    if dtype not in (torch.bfloat16, torch.float16) or head_dim != 128:
+        return False
+    from ..kernels_vsa import is_vsa2_attn_available
+
+    return is_vsa2_attn_available(device)
+
+
 class DenseSageFP8Handle:
     """Reversible handle for fast attention patches (`optimized_attention_override` or `dm.blocks.attn`)."""
 
@@ -41,8 +59,10 @@ class DenseSageFP8Handle:
         override_fn: Any = None,
         patched_block_count: int = 0,
         static_fallback: str = "none",
+        block_index_hooks: list[tuple[Any, Any]] | None = None,
     ) -> None:
         self._patched = patched if patched is not None else []
+        self._block_index_hooks = block_index_hooks if block_index_hooks is not None else []
         self.min_seq_len = int(min_seq_len)
         self.backend = str(backend)
         self.keep_ratio = float(keep_ratio)
@@ -128,6 +148,9 @@ class DenseSageFP8Handle:
                 self._override_fn = None
             self._prev_override = None
             self._device = None
+            for blk_mod, orig_blk_fwd in self._block_index_hooks:
+                blk_mod.forward = orig_blk_fwd
+            self._block_index_hooks.clear()
             for attn_mod, orig_forward in self._patched:
                 if hasattr(attn_mod, "_orbit_sage_orig_forward"):
                     delattr(attn_mod, "_orbit_sage_orig_forward")
@@ -190,7 +213,57 @@ def _run_fast_attn_op(
     *,
     backend: str,
     keep_ratio: float,
+    sol_tau: float = 1.0,
+    sol_topk_ratio: float = 0.0,
+    sla_topk_ratio: float = 0.25,
+    key_order_from: int | None = None,
+    vsa_gate: torch.Tensor | None = None,
+    vsa_thw: tuple[int, int, int] | None = None,
+    vsa_text_len: int = 0,
+    vsa_topk: int = 16,
+    scale: float | None = None,
 ) -> torch.Tensor:
+    if backend == "sol_attn":
+        from ..kernels_vsa import run_sol_attn
+
+        return run_sol_attn(
+            q_bshd,
+            k_bshd,
+            v_bshd,
+            tau=sol_tau,
+            topk_ratio=sol_topk_ratio,
+            scale=scale,
+            key_order_from=key_order_from,
+        )
+    if backend == "sla":
+        from ..kernels_vsa import run_sol_attn
+
+        eff_topk = float(sol_topk_ratio) if float(sol_topk_ratio) > 0.0 else float(sla_topk_ratio)
+        return run_sol_attn(
+            q_bshd,
+            k_bshd,
+            v_bshd,
+            tau=0.0,
+            topk_ratio=eff_topk,
+            scale=scale,
+            key_order_from=key_order_from,
+        )
+    if backend == "vsa2":
+        from ..kernels_vsa import run_vsa2_attn
+
+        if vsa_thw is None:
+            raise ValueError("vsa2 backend requires vsa_thw=(T, H, W)")
+        return run_vsa2_attn(
+            q_bshd,
+            k_bshd,
+            v_bshd,
+            gate=vsa_gate,
+            thw=vsa_thw,
+            text_len=vsa_text_len,
+            topk=vsa_topk,
+            scale=scale,
+        )
+
     from ..fusion_kernels import triton_block_sparse_bf16_attn, triton_sage_fp8_full_attn
 
     if backend == "block_sparse":
@@ -205,13 +278,25 @@ def install_dense_sage_fp8(
     backend: str = "sage_fp8",
     keep_ratio: float = 0.5,
     skip_vsa_distilled: bool = True,
+    sol_tau: float = 1.0,
+    sol_topk_ratio: float = 0.0,
+    sla_topk_ratio: float = 0.25,
+    key_order_from: int | None = None,
+    dense_blocks: tuple[int, ...] = (0, 1),
+    vsa_thw: tuple[int, int, int] | None = None,
+    vsa_text_len: int = 0,
+    vsa_topk: int = 16,
 ) -> DenseSageFP8Handle:
-    """Install cross-family Triton fast attention (`sage_fp8` or opt-in `block_sparse`) on ComfyUI models."""
-    if backend not in ("sage_fp8", "block_sparse"):
-        raise ValueError(f"Unsupported attention backend {backend!r}; expected 'sage_fp8' or 'block_sparse'")
+    """Install cross-family fast attention on ComfyUI models (`sage_fp8`, `block_sparse`, `sol_attn`, `sla`, `vsa2`)."""
+    if backend not in SUPPORTED_FAST_ATTN_BACKENDS:
+        raise ValueError(
+            f"Unsupported attention backend {backend!r}; expected one of {SUPPORTED_FAST_ATTN_BACKENDS}"
+        )
 
     min_s = max(0, int(min_seq_len))
     kr = float(keep_ratio)
+    dense_set = {int(i) for i in (dense_blocks or ())}
+    is_sparse_backend = backend in ("sol_attn", "sla", "block_sparse")
     dm = model_patcher.model.diffusion_model if hasattr(model_patcher, "model") else model_patcher
     n_blocks = _count_attention_blocks(dm)
 
@@ -221,7 +306,7 @@ def install_dense_sage_fp8(
         prior_handle = getattr(model_patcher, "_orbit_sage_handle", None)
         if prior_handle is not None and callable(getattr(prior_handle, "uninstall", None)):
             prior_handle.uninstall()
-        if skip_vsa_distilled and backend == "sage_fp8" and _has_vsa_gate_compress(dm):
+        if skip_vsa_distilled and backend in ("sage_fp8", "sol_attn", "sla") and _has_vsa_gate_compress(dm):
             h_vsa = DenseSageFP8Handle(
                 min_seq_len=min_s,
                 backend=backend,
@@ -231,6 +316,16 @@ def install_dense_sage_fp8(
             )
             model_patcher._orbit_sage_handle = h_vsa
             return h_vsa
+        if backend == "vsa2" and vsa_thw is None:
+            h_thw = DenseSageFP8Handle(
+                min_seq_len=min_s,
+                backend=backend,
+                keep_ratio=kr,
+                patched_block_count=n_blocks,
+                static_fallback="vsa2_requires_thw",
+            )
+            model_patcher._orbit_sage_handle = h_thw
+            return h_thw
         if _has_comfy_preferred_attention(dm):
             return DenseSageFP8Handle(
                 min_seq_len=min_s,
@@ -241,6 +336,8 @@ def install_dense_sage_fp8(
             )
         t_opts = model_options.setdefault("transformer_options", {})
         prev_override = t_opts.get("optimized_attention_override")
+        active_block_idx: list[int | None] = [None]
+        block_index_hooks: list[tuple[Any, Any]] = []
         handle = DenseSageFP8Handle(
             min_seq_len=min_s,
             backend=backend,
@@ -248,7 +345,31 @@ def install_dense_sage_fp8(
             override_target=t_opts,
             prev_override=prev_override,
             patched_block_count=n_blocks,
+            block_index_hooks=block_index_hooks,
         )
+
+        # Track block index reliably for sparse dense_blocks guard even when ComfyUI omits block_index.
+        if is_sparse_backend and dense_set:
+            blocks_seq = getattr(dm, "blocks", None)
+            if blocks_seq is not None:
+                for b_idx, blk in enumerate(blocks_seq):
+                    if not hasattr(blk, "forward"):
+                        continue
+                    orig_blk_fwd = blk.forward
+
+                    def _make_blk_tracker(idx: int, orig_f: Any):
+                        def _tracked_blk_fwd(self_blk: Any, *args: Any, **kwargs: Any):
+                            prev_idx = active_block_idx[0]
+                            active_block_idx[0] = idx
+                            try:
+                                return orig_f(*args, **kwargs)
+                            finally:
+                                active_block_idx[0] = prev_idx
+
+                        return types.MethodType(_tracked_blk_fwd, self_blk := blk)
+
+                    blk.forward = _make_blk_tracker(b_idx, orig_blk_fwd)
+                    block_index_hooks.append((blk, orig_blk_fwd))
 
         def _orbit_attn_override(
             orig_func: Any,
@@ -296,11 +417,21 @@ def install_dense_sage_fp8(
                 pr = topts.get("patches_replace")
                 if isinstance(pr, dict) and pr.get("attn1"):
                     return _delegate("patches_replace")
+            if is_sparse_backend and dense_set:
+                cur_bidx = active_block_idx[0]
+                if cur_bidx is None and isinstance(topts, dict):
+                    raw_bi = topts.get("block_index")
+                    if isinstance(raw_bi, int):
+                        cur_bidx = raw_bi
+                if cur_bidx is not None and cur_bidx in dense_set:
+                    return _delegate("dense_block_guard")
             if mask is not None:
                 return _delegate("masked_attn")
             if kwargs.get("is_causal", False):
                 return _delegate("causal_attn")
-            if kwargs.get("enable_gqa", False) or kwargs.get("scale") is not None:
+            if kwargs.get("enable_gqa", False):
+                return _delegate("gqa_attn")
+            if kwargs.get("scale") is not None and backend in ("sage_fp8", "block_sparse"):
                 return _delegate("custom_scale_or_gqa")
             if not isinstance(q, torch.Tensor) or not isinstance(k, torch.Tensor) or not isinstance(v, torch.Tensor):
                 return _delegate("non_tensor_qkv")
@@ -330,16 +461,40 @@ def install_dense_sage_fp8(
 
             if seq_len < min_s:
                 return _delegate("short_seq")
-            if d_int not in (64, 128):
-                return _delegate("unsupported_head_dim")
-            if q.dtype != torch.bfloat16 or not _supports_sage_fp8(q.device, q.dtype, d_int):
-                return _delegate("unsupported_device_or_dtype")
+            if backend in ("sol_attn", "sla"):
+                if not _supports_sol_attn(q.device, q.dtype, d_int):
+                    return _delegate("unsupported_device_or_dtype")
+            elif backend == "vsa2":
+                if not _supports_vsa2(q.device, q.dtype, d_int):
+                    return _delegate("unsupported_device_or_dtype")
+            else:
+                if d_int not in (64, 128):
+                    return _delegate("unsupported_head_dim")
+                if q.dtype != torch.bfloat16 or not _supports_sage_fp8(q.device, q.dtype, d_int):
+                    return _delegate("unsupported_device_or_dtype")
 
             from ..backends.runtime import get_device_runtime
 
             rt = get_device_runtime(q.device)
             with rt.device_context(q.device):
-                out_bshd = _run_fast_attn_op(q_bshd, k_bshd, v_bshd, backend=backend, keep_ratio=kr)
+                if backend in ("sage_fp8", "block_sparse"):
+                    out_bshd = _run_fast_attn_op(q_bshd, k_bshd, v_bshd, backend=backend, keep_ratio=kr)
+                else:
+                    out_bshd = _run_fast_attn_op(
+                        q_bshd,
+                        k_bshd,
+                        v_bshd,
+                        backend=backend,
+                        keep_ratio=kr,
+                        sol_tau=sol_tau,
+                        sol_topk_ratio=sol_topk_ratio,
+                        sla_topk_ratio=sla_topk_ratio,
+                        key_order_from=key_order_from,
+                        vsa_thw=vsa_thw,
+                        vsa_text_len=vsa_text_len,
+                        vsa_topk=vsa_topk,
+                        scale=kwargs.get("scale"),
+                    )
                 handle._record_fast(q.device)
             if skip_output_reshape:
                 return out_bshd.transpose(1, 2).contiguous()
@@ -371,7 +526,7 @@ def install_dense_sage_fp8(
     patched: list[tuple[Any, Any]] = []
     handle = DenseSageFP8Handle(patched, min_seq_len=min_s, backend=backend, keep_ratio=kr)
 
-    for blk in blocks:
+    for b_idx, blk in enumerate(blocks):
         attn_mod = getattr(blk, "attn", None)
         if attn_mod is None or hasattr(attn_mod, "_orbit_sage_orig_forward"):
             continue
@@ -379,15 +534,21 @@ def install_dense_sage_fp8(
             continue
         orig_forward = attn_mod.forward
 
-        def _make_forward(mod: Any, orig_fn: Any):
+        def _make_forward(mod: Any, orig_fn: Any, idx: int):
             def _sage_forward(self_attn: Any, x: torch.Tensor, rope_freqs: Any = None, transformer_options: dict[str, Any] = {}):
                 s = int(x.shape[0])
                 has_vsa_gate = (
                     getattr(self_attn, "to_gate_compress", None) is not None
                     or getattr(self_attn, "vsa_gate", None) is not None
                 )
-                if has_vsa_gate and (skip_vsa_distilled or backend == "block_sparse"):
+                if is_sparse_backend and idx in dense_set:
+                    handle._record_fallback("dense_block_guard", x.device)
+                    return orig_fn(x, rope_freqs=rope_freqs, transformer_options=transformer_options)
+                if has_vsa_gate and backend != "vsa2" and (skip_vsa_distilled or backend in ("block_sparse", "sol_attn", "sla")):
                     handle._record_fallback("vsa_gate_active", x.device)
+                    return orig_fn(x, rope_freqs=rope_freqs, transformer_options=transformer_options)
+                if backend == "vsa2" and vsa_thw is None:
+                    handle._record_fallback("vsa2_requires_thw", x.device)
                     return orig_fn(x, rope_freqs=rope_freqs, transformer_options=transformer_options)
                 if s < min_s:
                     handle._record_fallback("short_seq", x.device)
@@ -398,7 +559,15 @@ def install_dense_sage_fp8(
                 ):
                     handle._record_fallback("rope_or_training_guard", x.device)
                     return orig_fn(x, rope_freqs=rope_freqs, transformer_options=transformer_options)
-                if not _supports_sage_fp8(x.device, x.dtype, int(self_attn.head_dim)):
+                if backend in ("sol_attn", "sla"):
+                    if not _supports_sol_attn(x.device, x.dtype, int(self_attn.head_dim)):
+                        handle._record_fallback("unsupported_device_or_dtype", x.device)
+                        return orig_fn(x, rope_freqs=rope_freqs, transformer_options=transformer_options)
+                elif backend == "vsa2":
+                    if not _supports_vsa2(x.device, x.dtype, int(self_attn.head_dim)):
+                        handle._record_fallback("unsupported_device_or_dtype", x.device)
+                        return orig_fn(x, rope_freqs=rope_freqs, transformer_options=transformer_options)
+                elif not _supports_sage_fp8(x.device, x.dtype, int(self_attn.head_dim)):
                     handle._record_fallback("unsupported_device_or_dtype", x.device)
                     return orig_fn(x, rope_freqs=rope_freqs, transformer_options=transformer_options)
                 patches_replace = transformer_options.get("patches_replace", {}) if isinstance(transformer_options, dict) else {}
@@ -428,15 +597,38 @@ def install_dense_sage_fp8(
                         q_bshd = self_attn.q_norm(q.view(1, s, h, d))
                         k_bshd = self_attn.k_norm(k.view(1, s, h, d))
 
-                    out_bshd = _run_fast_attn_op(q_bshd, k_bshd, v_bshd, backend=backend, keep_ratio=kr)
+                    if backend in ("sage_fp8", "block_sparse"):
+                        out_bshd = _run_fast_attn_op(q_bshd, k_bshd, v_bshd, backend=backend, keep_ratio=kr)
+                    else:
+                        gate_t = None
+                        if backend == "vsa2" and callable(getattr(self_attn, "to_gate_compress", None)):
+                            gate_t = torch.sigmoid(self_attn.to_gate_compress(x)).view(1, s, h, d)
+                        out_bshd = _run_fast_attn_op(
+                            q_bshd,
+                            k_bshd,
+                            v_bshd,
+                            backend=backend,
+                            keep_ratio=kr,
+                            sol_tau=sol_tau,
+                            sol_topk_ratio=sol_topk_ratio,
+                            sla_topk_ratio=sla_topk_ratio,
+                            key_order_from=key_order_from,
+                            vsa_gate=gate_t,
+                            vsa_thw=vsa_thw,
+                            vsa_text_len=vsa_text_len,
+                            vsa_topk=vsa_topk,
+                        )
                     handle._record_fast(x.device)
                     return self_attn.out_proj(out_bshd.view(s, h * d))
 
             return types.MethodType(_sage_forward, mod)
 
         attn_mod._orbit_sage_orig_forward = orig_forward
-        attn_mod.forward = _make_forward(attn_mod, orig_forward)
+        attn_mod.forward = _make_forward(attn_mod, orig_forward, b_idx)
         patched.append((attn_mod, orig_forward))
 
     handle._patched_block_count = len(patched)
     return handle
+
+
+install_dense_fast_attention = install_dense_sage_fp8
