@@ -2852,30 +2852,51 @@ def apply_mixed_adapter_to_svdquant_model(
                     f"Replacement bias shape mismatch for '{layer_name}': got {tuple(src_b.shape)}, expected ({out_f},)"
                 )
             b_out = src_b.detach().to(device=old_dev, dtype=target_dtype).contiguous()
-        new_lin = _AutoDeviceLinear(in_f, out_f, bias=has_bias, dtype=target_dtype, device=old_dev)
+        new_lin = _AutoDeviceLinear(in_f, out_f, bias=has_bias, dtype=target_dtype, device="meta")
         new_lin.weight = torch.nn.Parameter(w_out, requires_grad=False)
         if b_out is not None:
             new_lin.bias = torch.nn.Parameter(b_out, requires_grad=False)
         planned_replacements.append((layer_name, new_lin))
 
-    # Phase 2: Validate all remaining unquantized full parameters & buffers before mutating.
-    planned_copies: list[tuple[torch.Tensor, torch.Tensor]] = []
+    # Phase 2: Validate all remaining unquantized full parameters & buffers and materialize
+    # converted source tensors before mutating dm (rejecting meta tensors up front).
+    prepared_copies: list[tuple[torch.Tensor, torch.Tensor]] = []
     for k in sorted(pending_full.keys()):
         v = pending_full[k]
         if k in dm_params:
-            p = dm_params[k]
-            if tuple(v.shape) != tuple(p.shape):
-                raise ValueError(f"Full parameter shape mismatch for '{k}': got {tuple(v.shape)}, expected {tuple(p.shape)}")
-            planned_copies.append((p, v))
+            dst = dm_params[k]
+            kind = "parameter"
         elif k in dm_buffers:
-            b = dm_buffers[k]
-            if tuple(v.shape) != tuple(b.shape):
-                raise ValueError(f"Full buffer shape mismatch for '{k}': got {tuple(v.shape)}, expected {tuple(b.shape)}")
-            planned_copies.append((b, v))
+            dst = dm_buffers[k]
+            kind = "buffer"
         else:
             skipped_full.append(k)
+            continue
+        if tuple(v.shape) != tuple(dst.shape):
+            raise ValueError(f"Full {kind} shape mismatch for '{k}': got {tuple(v.shape)}, expected {tuple(dst.shape)}")
+        if v.device.type == "meta" or dst.device.type == "meta":
+            raise ValueError(f"Cannot copy meta tensor for full {kind} '{k}' (src={v.device}, dst={dst.device})")
+        prepared_copies.append((dst, v.detach().to(device=dst.device, dtype=dst.dtype).contiguous()))
 
-    # Phase 3: Apply LoRA deltas first (already internally atomic via pre-validation) so any shape error
+    # Phase 2b: Reject overlaps between quantized layer replacements and LoRA target modules
+    # before mutating dm so deltas attached to replaced layers can never be silently dropped.
+    if planned_replacements and lora_sd:
+        replace_set = {layer_name for layer_name, _ in planned_replacements}
+        norm_sd, _ = _normalize_lora_state_dict(lora_sd)
+        key_map = build_svdquant_lora_key_map(dm)
+        lora_pairs = _extract_lora_pairs(norm_sd)
+        overlaps: list[str] = []
+        for lora_base in sorted(lora_pairs):
+            spec = key_map.get(lora_base)
+            if spec is not None and spec[0] in replace_set:
+                overlaps.append(spec[0])
+        if overlaps:
+            raise ValueError(
+                f"Mixed adapter conflict: module(s) {sorted(set(overlaps))} appear in both "
+                ".comfy_quant replacement and LoRA deltas; refusing to drop deltas on replaced layers."
+            )
+
+    # Phase 3: Apply LoRA deltas first (internally atomic via pre-validation) so any shape error
     # aborts cleanly before swapping tail layers or copying full params/buffers.
     lora_report: SVDQuantLoRAReport | None = None
     if lora_sd:
@@ -2887,15 +2908,28 @@ def apply_mixed_adapter_to_svdquant_model(
             source=source,
         )
 
-    # Phase 4: Commit validated submodule replacements and in-place tensor copies.
+    # Phase 4: Commit validated submodule replacements and materialized tensor copies with rollback.
+    orig_layers: list[tuple[str, torch.nn.Module]] = [
+        (layer_name, _get_submodule_by_path(dm, layer_name)) for layer_name, _ in planned_replacements
+    ]
     replaced_layers: list[str] = []
-    for layer_name, new_lin in planned_replacements:
-        _set_submodule_by_path(dm, layer_name, new_lin)
-        replaced_layers.append(layer_name)
-    with torch.no_grad():
-        for dst, src in planned_copies:
-            dst.copy_(src.to(device=dst.device, dtype=dst.dtype))
-    updated_full = len(planned_copies)
+    copy_backups: list[tuple[torch.Tensor, torch.Tensor]] = []
+    try:
+        for layer_name, new_lin in planned_replacements:
+            _set_submodule_by_path(dm, layer_name, new_lin)
+            replaced_layers.append(layer_name)
+        with torch.no_grad():
+            for dst, src_mat in prepared_copies:
+                copy_backups.append((dst, dst.detach().clone()))
+                dst.copy_(src_mat)
+    except Exception:
+        with torch.no_grad():
+            for dst, backup in reversed(copy_backups):
+                dst.copy_(backup)
+        for layer_name, old_mod in reversed(orig_layers[: len(replaced_layers)]):
+            _set_submodule_by_path(dm, layer_name, old_mod)
+        raise
+    updated_full = len(prepared_copies)
 
     if replaced_layers or updated_full > 0:
         dm._orbit_weight_epoch = int(getattr(dm, "_orbit_weight_epoch", 0)) + 1

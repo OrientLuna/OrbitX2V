@@ -84,14 +84,14 @@ def run_sol_attn(
     key_order_from: int | None = None,
 ) -> torch.Tensor:
     """Execute comfy-kitchen Sol-Attn / SLA sparse attention on `(B, T, H, D)` tensors."""
-    import comfy_kitchen as ck
-
     if q_bshd.ndim != 4 or k_bshd.ndim != 4 or v_bshd.ndim != 4:
         raise ValueError(f"Expected 4D (B, T, H, D) tensors for sol_attn, got {q_bshd.shape}")
     if float(topk_ratio) < 0.0 or float(topk_ratio) > 1.0:
         raise ValueError(f"topk_ratio must be in [0.0, 1.0], got {topk_ratio}")
     if float(tau) < 0.0:
         raise ValueError(f"tau must be >= 0.0, got {tau}")
+
+    import comfy_kitchen as ck
 
     q_c = q_bshd.contiguous()
     k_c = k_bshd.contiguous()
@@ -127,8 +127,6 @@ def run_vsa2_attn(
     token_order: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Execute comfy-kitchen VSA2 sparse attention on `(B, T, H, 128)` joint text+video tensors."""
-    import comfy_kitchen as ck
-
     if q_bshd.ndim != 4 or int(q_bshd.shape[-1]) != 128:
         raise ValueError(f"Expected 4D (B, T, H, 128) tensors for vsa2_attn, got {q_bshd.shape}")
     thw_list = [int(x) for x in thw]
@@ -141,6 +139,8 @@ def run_vsa2_attn(
         )
     if int(topk) <= 0:
         raise ValueError(f"vsa2_attn topk must be positive, got {topk}")
+
+    import comfy_kitchen as ck
 
     gate_c = gate.contiguous() if isinstance(gate, torch.Tensor) else None
     return ck.vsa2_attn(

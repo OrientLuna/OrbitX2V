@@ -1197,9 +1197,13 @@ class FixedSlotBlockStreamer:
                 dst.copy_(src, non_blocking=True)
             self.ev_h2d_done[slot].record(self.copy_stream)
         else:
-            dst.copy_(src)
             if self.has_streams:
-                self.ev_h2d_done[slot].record(self.runtime.current_stream(self.device))
+                cur_stream = self.runtime.current_stream(self.device)
+                cur_stream.wait_event(self.ev_compute_done[slot])
+                dst.copy_(src)
+                self.ev_h2d_done[slot].record(cur_stream)
+            else:
+                dst.copy_(src)
 
     def _activate_group(self, gid: int) -> None:
         if self._active_group_id == gid:
@@ -1919,9 +1923,13 @@ class FixedSlotBlockStreamer:
                 dst.copy_(src, non_blocking=True)
             self.ev_h2d_done[slot].record(self.copy_stream)
         else:
-            dst.copy_(src)
             if self.has_streams:
-                self.ev_h2d_done[slot].record(self.runtime.current_stream(self.device))
+                cur_stream = self.runtime.current_stream(self.device)
+                cur_stream.wait_event(self.ev_compute_done[slot])
+                dst.copy_(src)
+                self.ev_h2d_done[slot].record(cur_stream)
+            else:
+                dst.copy_(src)
 
     def _bind_slot(self, blk_idx: int, slot: int) -> None:
         self._apply_bindings(self.slot_bindings[blk_idx][slot], slot_bound=True)

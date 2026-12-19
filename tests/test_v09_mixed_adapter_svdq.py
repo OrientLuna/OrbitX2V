@@ -139,3 +139,54 @@ def test_apply_mixed_adapter_is_atomic_on_bad_lora():
     # Neither tail replacement nor adaln copy should have occurred!
     assert dm.blocks[1].attn.out_proj is orig_tail
     assert torch.equal(dm.blocks[0].adaln_proj.linear.weight, orig_adaln_w)
+
+
+def test_apply_mixed_adapter_rejects_overlap_between_replace_and_lora():
+    dm = _FakeMiniH3()
+    orig_tail = dm.blocks[1].attn.out_proj
+    mp = types.SimpleNamespace(model=types.SimpleNamespace(diffusion_model=dm))
+    full_sd = {
+        "blocks.1.attn.out_proj.comfy_quant": torch.tensor([123, 125], dtype=torch.uint8),
+        "blocks.1.attn.out_proj.weight": torch.zeros((16, 16), dtype=torch.int8),
+    }
+    overlap_lora_sd = {
+        "blocks.1.attn.out_proj.lora_A.weight": torch.full((4, 16), 0.1, dtype=torch.float32),
+        "blocks.1.attn.out_proj.lora_B.weight": torch.full((16, 4), 0.2, dtype=torch.float32),
+    }
+    with pytest.raises(ValueError, match="Mixed adapter conflict"):
+        apply_mixed_adapter_to_svdquant_model(
+            mp,
+            full_sd=full_sd,
+            lora_sd=overlap_lora_sd,
+            dequantize_full_fn=lambda _n, _b, _o: torch.ones((16, 16), dtype=torch.float32),
+        )
+    assert dm.blocks[1].attn.out_proj is orig_tail
+    assert int(getattr(dm, "_orbit_weight_epoch", 0)) == 0
+
+
+def test_apply_mixed_adapter_is_atomic_on_meta_source():
+    dm = _FakeMiniH3()
+    orig_tail = dm.blocks[1].attn.out_proj
+    orig_adaln_w = dm.blocks[0].adaln_proj.linear.weight.clone()
+    orig_epoch = int(getattr(dm, "_orbit_weight_epoch", 0))
+    mp = types.SimpleNamespace(model=types.SimpleNamespace(diffusion_model=dm))
+    full_sd = {
+        "blocks.1.attn.out_proj.comfy_quant": torch.tensor([123, 125], dtype=torch.uint8),
+        "blocks.1.attn.out_proj.weight": torch.zeros((16, 16), dtype=torch.int8),
+        "blocks.0.adaln_proj.linear.weight": torch.empty((16, 4), dtype=torch.float16, device="meta"),
+    }
+    lora_sd = {
+        "blocks.0.attn.out_proj.lora_A.weight": torch.full((4, 16), 0.1, dtype=torch.float32),
+        "blocks.0.attn.out_proj.lora_B.weight": torch.full((16, 4), 0.2, dtype=torch.float32),
+    }
+    with pytest.raises(ValueError, match="meta tensor"):
+        apply_mixed_adapter_to_svdquant_model(
+            mp,
+            full_sd=full_sd,
+            lora_sd=lora_sd,
+            dequantize_full_fn=lambda _n, _b, _o: torch.ones((16, 16), dtype=torch.float32),
+        )
+    assert dm.blocks[1].attn.out_proj is orig_tail
+    assert torch.equal(dm.blocks[0].adaln_proj.linear.weight, orig_adaln_w)
+    assert int(getattr(dm, "_orbit_weight_epoch", 0)) == orig_epoch
+    assert not hasattr(dm.blocks[0].attn.out_proj, "_lora_adapters")

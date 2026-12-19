@@ -148,9 +148,15 @@ class DenseSageFP8Handle:
                 self._override_fn = None
             self._prev_override = None
             self._device = None
-            for blk_mod, orig_blk_fwd, tracked_blk_fwd in self._block_index_hooks:
-                if getattr(blk_mod, "forward", None) is tracked_blk_fwd:
-                    blk_mod.forward = orig_blk_fwd
+            for blk_mod, tracker_token in self._block_index_hooks:
+                state = getattr(blk_mod, "_orbit_bidx_tracker", None)
+                if isinstance(state, dict):
+                    entries = state.get("entries")
+                    if isinstance(entries, dict):
+                        entries.pop(tracker_token, None)
+                        if not entries:
+                            blk_mod.forward = state["orig"]
+                            delattr(blk_mod, "_orbit_bidx_tracker")
             self._block_index_hooks.clear()
             for attn_mod, orig_forward in self._patched:
                 if hasattr(attn_mod, "_orbit_sage_orig_forward"):
@@ -327,6 +333,16 @@ def install_dense_sage_fp8(
             )
             model_patcher._orbit_sage_handle = h_thw
             return h_thw
+        if backend == "vsa2" and _has_vsa_gate_compress(dm):
+            h_vg = DenseSageFP8Handle(
+                min_seq_len=min_s,
+                backend=backend,
+                keep_ratio=kr,
+                patched_block_count=n_blocks,
+                static_fallback="vsa2_gate_unavailable",
+            )
+            model_patcher._orbit_sage_handle = h_vg
+            return h_vg
         if _has_comfy_preferred_attention(dm):
             return DenseSageFP8Handle(
                 min_seq_len=min_s,
@@ -349,8 +365,9 @@ def install_dense_sage_fp8(
             block_index_hooks=block_index_hooks,
         )
 
-        # Track block index reliably for sparse dense_blocks guard even when ComfyUI omits block_index.
+        # Track block index reliably across multiple handles sharing the same diffusion model.
         if is_sparse_backend and dense_set:
+            tracker_token = id(handle)
             for attr in ("blocks", "transformer_blocks", "double_blocks", "single_blocks"):
                 blocks_seq = getattr(dm, attr, None)
                 if blocks_seq is None:
@@ -358,22 +375,30 @@ def install_dense_sage_fp8(
                 for b_idx, blk in enumerate(blocks_seq):
                     if not hasattr(blk, "forward"):
                         continue
-                    orig_blk_fwd = blk.forward
+                    state = getattr(blk, "_orbit_bidx_tracker", None)
+                    if not isinstance(state, dict):
+                        orig_blk_fwd = blk.forward
+                        entries: dict[int, tuple[int, list[int | None]]] = {}
+                        state = {"orig": orig_blk_fwd, "entries": entries}
 
-                    def _make_blk_tracker(idx: int, orig_f: Any, target_blk: Any):
-                        def _tracked_blk_fwd(self_blk: Any, *args: Any, **kwargs: Any):
-                            prev_idx = active_block_idx[0]
-                            active_block_idx[0] = idx
-                            try:
-                                return orig_f(*args, **kwargs)
-                            finally:
-                                active_block_idx[0] = prev_idx
+                        def _make_shared_tracker(orig_f: Any, target_blk: Any, reg: dict[int, tuple[int, list[int | None]]]):
+                            def _tracked_blk_fwd(self_blk: Any, *args: Any, **kwargs: Any):
+                                saved: list[tuple[list[int | None], int | None]] = []
+                                for idx_val, slot in list(reg.values()):
+                                    saved.append((slot, slot[0]))
+                                    slot[0] = idx_val
+                                try:
+                                    return orig_f(*args, **kwargs)
+                                finally:
+                                    for slot, prev_val in reversed(saved):
+                                        slot[0] = prev_val
 
-                        return types.MethodType(_tracked_blk_fwd, target_blk)
+                            return types.MethodType(_tracked_blk_fwd, target_blk)
 
-                    tracked_fwd = _make_blk_tracker(b_idx, orig_blk_fwd, blk)
-                    blk.forward = tracked_fwd
-                    block_index_hooks.append((blk, orig_blk_fwd, tracked_fwd))
+                        blk.forward = _make_shared_tracker(orig_blk_fwd, blk, entries)
+                        blk._orbit_bidx_tracker = state
+                    state["entries"][tracker_token] = (b_idx, active_block_idx)
+                    block_index_hooks.append((blk, tracker_token))
 
         def _orbit_attn_override(
             orig_func: Any,
@@ -473,6 +498,13 @@ def install_dense_sage_fp8(
                 if not _supports_sol_attn(q.device, q.dtype, d_int):
                     return _delegate("unsupported_device_or_dtype")
             elif backend == "vsa2":
+                if vsa_thw is None:
+                    return _delegate("vsa2_requires_thw")
+                if len(vsa_thw) != 3 or any(int(x) <= 0 for x in vsa_thw):
+                    return _delegate("vsa2_invalid_thw")
+                expected_t = int(vsa_text_len or 0) + int(vsa_thw[0]) * int(vsa_thw[1]) * int(vsa_thw[2])
+                if seq_len != expected_t:
+                    return _delegate("vsa2_seq_mismatch")
                 if not _supports_vsa2(q.device, q.dtype, d_int):
                     return _delegate("unsupported_device_or_dtype")
             else:
