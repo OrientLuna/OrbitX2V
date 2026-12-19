@@ -1,4 +1,4 @@
-# OrbitX2V 模型与硬件支持矩阵（`v0.7.0`）
+# OrbitX2V 模型与硬件支持矩阵（`v0.8.0`）
 
 [English](HARDWARE_MATRIX.md) | **简体中文**
 
@@ -34,14 +34,14 @@
 | **`MiniMini-H3-Ref2VA v1.0`**（`minimini_h3_ref2va_svdq_16g.json`） | `1024×576 × 124f`，20 步（多图/音频参考） | **`15.19 GiB`** | 紧内存 `0` Swap 实测通过（最低余量 `12.16 GiB`） | **端到端已验** |
 | **`MiniMini-H3-FL2VA v1.0`**（SDPA 基线） | `1024×576 × 124f`，20 步 | `15.50 GiB` | 阶段隔离（`0` Swap） | **端到端已验** |
 | **`MiniMini-H3-FL2VA v1.0`**（`--step-cache-thresh 0.08`） | `1024×576 × 124f`，20 步（跳过 `7/20`） | `15.50 GiB` | 零额外显存开销 | **`1.37×`** 端到端 / **`1.42×`** Stage-2（`32.34 dB` PSNR） |
-| **`MiniMini-H3-FL2VA v1.0`**（`--sage-fp8 --step-cache-thresh 0.08`） | `1024×576 × 124f`，20 步（跳过 `7/20`） | `15.50 GiB` | `0` NaN、`0` 额外开销 | **`1.61×`** 端到端 / **`1.70×`** Stage-2（`28.73 dB` PSNR） |
+| **`MiniMini-H3-FL2VA v1.0`**（`--sage-fp8 --step-cache-thresh 0.08`） | `1024×576 × 124f`，20 步（跳过 `7/20`） | `15.50 GiB` | `0` NaN、峰值显存保持 `15.50 GiB` | **`1.61×`** 端到端 / **`1.70×`** Stage-2（`28.73 dB` PSNR） |
 | **`MiniMini-H3-FL2VA v1.0`**（+ `Fast 24L BF16 VAE`） | `1024×576` / `1080p` 解码 | **`15.18 GiB`** | 显存再省 `-318 MiB`（`1080p` 分配 `8.32 GiB`） | **端到端已验** |
 | **`MiniMini-H3-Regen2K v1.0`**（ComfyUI `keep_gpu_blocks=32`） | `1920×1088 × 124f`，3 步 | **`12.68 GiB`** | 解码前彻底释放流式缓存（解码 CUDA 峰 **`5.98 GiB`**） | **端到端已验** |
-| **`LingBot-30B`**（`lingbot_lossless_16g.json`） | `832×480 × 73f`，20 步 | `12.5 GiB` | 严格三阶段释放，兼容紧内存 `0` Swap | 相对原版 **100% 无损** |
+| **`LingBot-30B`**（`lingbot_lossless_16g.json`） | `832×480 × 73f`，20 步 | `12.5 GiB` | 严格三阶段释放，兼容紧内存 `0` Swap | 严格无损基线 |
 | **`LingBot-30B`**（`lingbot_fastcache_16g.json`） | `832×480 × 73f`，20 步（`sage_fp8`） | `14.6 GiB` | `13.5 GiB` 宿主峰值 | **`1.62×`** 提速 |
 | **`LingBot-30B`**（连续 3 镜头） | `832×480 × 219f` | `13.7 GiB` | `17.5 GiB` 宿主峰值（跳过 `44/120` 步） | **端到端已验** |
-| **`MiniMini-H3-FL2VA / Ref2VA NVFP4`**（`v0.7.0` · `RTX 5060 Ti`） | `832×480 × 124f`，20 步（`SageFP8 + AV StepCache + FastVAEDecode INT8-ConvRot`） | DiT `12.60–12.67 GiB`<br>VAE `2.47 GiB` | `SageFP8` 全程 `0` 回退；`Ref2VA` 触发 `6` 次音频否决（英文对白 `RMS 0.1442`） | **`1.72×`** 端到端（`161.28s`，`28.42 dB` PSNR）/ **`1.67×`** `Ref2VA`（`166.07s`） |
-| **`LTX-2.5 22B Mixed-W6W4`**（`v0.7.0` · `RTX 5060 Ti`） | `1536×896 × 97f` 两阶段音画 | VAE **`8.63 GiB`**（`−41.6%`） | `Stage-2b` 开启 `SageFP8` 提速 `−19.6%`（`28.36 dB` PSNR）；`FastVAEDecode` 较 `v0.6.x` 显著降显存 | **`111.42s`** 端到端（`v0.7.0 已验`） |
+| **`MiniMini-H3-FL2VA / Ref2VA NVFP4`**（`RTX 5060 Ti`） | `832×480 × 124f`，20 步（`SageFP8 + AV StepCache + FastVAEDecode INT8-ConvRot`） | DiT `12.60–12.69 GiB`<br>VAE `2.47–2.49 GiB` | `SageFP8` 全程 `0` 回退；`Ref2VA` 触发 `6` 次音频否决（英文对白 `RMS 0.1442`） | **`1.70×`** 端到端（`164.09s`，`23.83 dB` PSNR / `MAE 0.033`，窗外桥架高速位移相位差）/ **`1.67×`** `Ref2VA`（`166.07s`） |
+| **`LTX-2.5 22B Mixed-W6W4`**（`v0.7.0` · `RTX 5060 Ti`） | `1536×896 × 97f` 两阶段音画 | VAE **`8.63 GiB`**（`−41.6%`） | `Stage-2b` 开启 `SageFP8` 耗时缩短 `19.6%`（`28.36 dB` PSNR）；`FastVAEDecode` 较 `v0.6.x` 显著降显存 | **`111.42s`** 端到端（`v0.7.0 已验`） |
 
 > \* 标记档位在模拟显存上限条件下测得。
 > - **原生 LoRA 旁路**：ComfyUI 原生 `LoraLoaderModelOnly` 与 `OrbitX2VLoRALoader` 支持 `LoRA / LoCon / LoHa / LoKr / DoRA` 零重打包动态挂载，四组克隆/卸载/重载回归 `0` 丢键。
@@ -66,6 +66,10 @@
 | :--- | :--- | :--- | :---: | :--- | :--- |
 | **`24 GB` 物理独显**（`sm_89` · `RTX 4090 D`） | **`MiniMini-H3-FL2VA SVDQ v1.0`**（`v0.7.0` `SageFP8 + StepCache + FastVAEDecode`） | `832×480 × 124f` 音画，20 步（Scene D） | DiT **`13.29 GiB`**<br>VAE **`7.40 GiB`** | `VmHWM=23.33 GiB`（`31 GiB RAM / 0 Swap`）；**首次物理 `sm_89 SageFP8` `755/755` 零回退**、`StepCache 5/20`（`2` 次音频否决） | **`1.634×`** DiT / **`1.688×`** VAE / **`1.629×`** E2E（`121.84s → 74.81s`，`28.15 dB` PSNR，`aud_corr=0.979`）· **v0.7.0 已验** |
 | **`24 GB` 物理独显**（`sm_89` · `RTX 4090 D`） | **`TriPrism` 8 步** + **`Regen2K` 1080p 3 步** | `960×544 × 73f` → `1920×1088 × 73f` 音画 | TriPrism **`16.85 GiB`**<br>Regen2K **`15.77 GiB`**（VAE `10.06 GiB`） | `VmHWM=27.40 GiB`；TriPrism 命中 `distilled_short_step_guard`（`0/8` 跳步），`SageFP8 400/400` + `150/150` 零回退 | TriPrism `38.96s` / Regen2K `78.93s` + Fast24L VAE `6.53s`（`0` OOM 重试）· **v0.7.0 已验** |
+| **`24 GB` 物理独显**（`sm_89` · `RTX 4090 D`） | **`TriPrism` 8 步**（无头 CLI） | `960×544 × 65f`，8 步音画 | **`15.17 GiB`** | 独立子进程 Worker，`VmHWM≈22.5 GiB`（`recovered=true`） | **`92.89–98.77 s`** · **v0.8.0 已验** |
+| **`24 GB` 物理独显**（`sm_89` · `RTX 4090 D`） | **`HunyuanVideo 1.5` 480p 蒸馏**（Playbook） | `832×480 × 49f`，8 步 | **`9.26 GiB`** | 独立子进程 Worker（`hunyuan15_t2v.json`） | **`59.05 s`** · **v0.8.0 已验** |
+| **`24 GB` 物理独显**（`sm_89` · `RTX 4090 D`） | **`LTX-2.5 22B INT8-ConvRot`**（Playbook） | `768×448 × 65f`，8 步音画 | **`20.32 GiB`** | 独立子进程 Worker（`ltx25_av.json`） | **`83.86 s`** · **v0.8.0 已验** |
+| **`24 GB` 物理独显**（`sm_89` · `RTX 4090 D`） | **`ComfyUI` · `OrbitX2VFastVAEDecode`** | `640×384 × 22f`，`whole_clip` | **`3.50 GiB`** | 12 个公开节点注册通过，零 OOM 重试 | 解码 **`1.03–1.06 s`** · **v0.8.0 已验** |
 | **`24 GB` 物理独显**（`sm_89` · `RTX 4090 D`） | **`LTX-2.5 22B INT8-ConvRot`** | `768×448 × 65f`，8 步蒸馏（`Gemma4-12B`） | DiT **`17.65 GiB`**<br>VAE **`7.22 GiB`** | `orbit_streamer` 自动 `keep=35/48`，`VmHWM=24.19 GiB`（`0 Swap` 安全通过） | DiT `35.52s` + FastVAE `1.72s`（`0` OOM 重试）· **v0.7.0 已验** |
 | **`24 GB*` 单卡** | 官方 `MiniMax-H3` `19.5G INT8`（自动门控 StepCache） | `1024×576 × 124f`，20 步 | **`23.77 GiB`** | `25.57 GiB` | **端到端已验\*** |
 | **`48 GB` 单卡** | `LTX-2.5-22B INT8-ConvRot` + `Gemma4-12B` | `768×512 × 49f @ 24 fps` + `48 kHz` 立体声（8 步蒸馏） | **`20.29 GiB`** | 自动全常驻 `48/48`，Stage-1 `15.79 GiB` | **端到端已验**（去噪 `2.30s` / `3.47 it/s`） |
@@ -91,10 +95,9 @@
 | **`MiniMini-H3-FL2VA / Ref2VA NVFP4`**（`v0.7.0` · `DGX Spark GB10 sm_121`） | `832×480 × 124f` 音画，20 步（`121 GiB UMA`） | `SageFP8` 全程 **`706/706` 零回退**、`StepCache 6/20`（`2` 次音频否决）；`FL2VA` **`1.425×`** DiT / **`1.165×`** E2E（`337.28s → 289.40s`，`26.76 dB` PSNR，`14.56 GiB`）；`Ref2VA` 英文对白 `265.93s`（`RMS 0.1799`） |
 | **`MiniMini-H3 SVDQ v1.1` + `4 步 Turbo-Fusion LoRA`**（`v0.7.0` · `sm_121`） | `832×480`，4 步 | **`259/259`** LoRA 键零丢键，`distilled_short_step_guard`（`0/4` 跳步），`SageFP8 200/200` 零回退，`29.7s @ 11.80 GiB` |
 | **`Wan2.2-Fun-VACE-A14B W4A8`**（`v0.7.0` · `sm_121`） | 双专家音画/视频端到端 | `hi 63.0s @ 13.40 GiB`、`lo 126.8s @ 13.40 GiB`、FastVAE `5.40s`，总计 `330.4s` |
-| **`LTX-2.5 22B Mixed-W6W4`**（`v0.7.0` · `sm_121`） | 严格审计 + FastVAE 解码烟测 | `48` 块严格审计 `strict_ok=True`，FastVAE `3.96s @ 4.17 GiB` |
 | **`LingBot-30B`**（`uma_128g_moe_zero_swap_cache.json`） | `832×480 × 25f` | `6,144/6,144` 全专家零 Swap 常驻；三阶段 CLI 宿主峰值 `6.42 GiB` |
 
-> **UMA 已知边界说明**：在 `DGX Spark` 统一内存上，ComfyUI 原生 `mm.unload_all_models() -> .to("cpu")` 对大权重存在显著耗时（`clip_32b` `113.7–121.8s`、`wan_lo` `21.3–23.6s`），而仅跳过 `.to("cpu")`（`0.23s`）不会立即释放 `cuda_alloc` 引用；该行为计划在 **`v0.8`** 通过独立子进程 Worker 退出回收及专用 UMA 释放路径根治。
+> **UMA 释放说明**：在 `DGX Spark` 统一内存上，ComfyUI 原生 `mm.unload_all_models() -> .to("cpu")` 对大权重耗时较高（`clip_32b` `113.7–121.8s`、`wan_lo` `21.3–23.6s`）；`v0.8.0` 已提供独立子进程 Worker 执行模式，可通过进程退出直接交由操作系统回收宿主与 CUDA 引用。
 
 ---
 
@@ -109,9 +112,9 @@
 
 ## 5. 支持计划与能力边界
 
-| 模块 / 后端 / 模型 | `v0.7.0` 状态 | 说明与边界 |
+| 模块 / 后端 / 模型 | `v0.8.0` 状态 | 说明与边界 |
 | :--- | :---: | :--- |
 | **CUDA（`sm_80+` / `sm_86` / `sm_89` / `sm_120` / `sm_121`）** | **主支持（生产可用）** | 完整端到端推理、`comfy_kitchen` 实时后端探测、CUDA OOM 自适应降块、与 `comfy_aimdo` 自动协同 |
-| **`LTX-2.5-22B`**（`Mixed-W6W4` / `INT8-ConvRot`） | **`16 GB` / `24 GB` / `48 GB` / `121 GiB UMA` 已验** | `Mixed-W6W4` 已在 `16 GB` RTX 5060 Ti 完成 `1536×896 × 97f` 两阶段端到端（`111.42s`，VAE `8.63 GiB`）及 `Spark UMA` 严格审计+FastVAE（`3.96s @ 4.17 GiB`）；`INT8-ConvRot` 已在 `24 GB` RTX 4090 D（`keep=35/48`，`17.65 GiB`，`0 Swap`）及 `48 GB`（`20.29 GiB`，`3.47 it/s`）通过端到端 |
+| **`LTX-2.5-22B`**（`Mixed-W6W4` / `INT8-ConvRot`） | **`16 GB` / `24 GB` / `48 GB` 已验** | `Mixed-W6W4` 已在 `16 GB` RTX 5060 Ti 完成 `1536×896 × 97f` 两阶段端到端（`111.42s`，VAE `8.63 GiB`）；`INT8-ConvRot` 已在 `24 GB` RTX 4090 D（Playbook `83.86s @ 20.32 GiB` 及 `keep=35/48` `17.65 GiB`）与 `48 GB`（`20.29 GiB`，`3.47 it/s`）通过端到端 |
 | **非 CUDA 加速卡（`ROCm` / `NPU` / `MPS` / `XPU`）** | **暂不可用（远期路线图）** | 仅保留 `DeviceRuntime` / `HostMemoryManager` / `KernelDispatcher` 抽象接口与探针 |
 | **`UlyssesSP`（`SP=2`，物理双 `48 GB`）** | **物理双卡 NCCL 已验** | 可整除与非整除序列数值误差均 `0.0`；无 P2P PCIe 实测加速 **`1.125×`**（`32k`）、**`1.431×`**（`65k`）、**`1.671×`**（`131k` tokens）；`StageRPC` `cuda:1↔cuda:0` 误差 `0.0` |

@@ -14,7 +14,7 @@ import weakref
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 import numpy as np
 import torch
@@ -88,57 +88,13 @@ def _load_audio_tensor_dict(
     return {"waveform": wav, "sample_rate": int(target_sr)}
 
 
-def _align_h3_ref_frame_count(n: int) -> int:
-    """Snap a decoded reference video frame count down to MiniMax-H3's ``17k+5`` grid."""
-    count = int(n)
-    if count < 5:
-        raise ValueError(
-            f"MiniMax H3 reference videos need at least 5 frames (~0.2s at 24 fps), got {count}."
-        )
-    while count % 17 != 5:
-        count -= 1
-    return count
-
-
-def _align_h3_target_frame_count(length: int) -> int:
-    """Snap target output frame count up to MiniMax-H3's ``17k+5`` grid."""
-    count = max(5, int(length))
-    while count % 17 != 5:
-        count += 1
-    return count
-
-
-def _select_video_stream(streams: Sequence[dict[str, Any]]) -> dict[str, Any] | None:
-    vid_streams = [s for s in streams if s.get("codec_type") == "video"]
-    non_attached = [s for s in vid_streams if not (s.get("disposition") or {}).get("attached_pic")]
-    pool = non_attached or vid_streams
-    if not pool:
-        return None
-    for s in pool:
-        if (s.get("disposition") or {}).get("default"):
-            return s
-    return pool[0]
-
-
-def _video_rotation_swaps_dims(stream: dict[str, Any]) -> bool:
-    rot = None
-    tags = stream.get("tags") or {}
-    if "rotate" in tags:
-        try:
-            rot = int(round(float(tags["rotate"])))
-        except (TypeError, ValueError):
-            rot = None
-    if rot is None:
-        for sd in stream.get("side_data_list") or ():
-            if "rotation" in sd:
-                try:
-                    rot = int(round(float(sd["rotation"])))
-                    break
-                except (TypeError, ValueError):
-                    pass
-    if rot is None:
-        return False
-    return (abs(rot) % 180) == 90
+from .runner_core import (
+    _align_h3_ref_frame_count,
+    _align_h3_target_frame_count,
+    _select_video_stream,
+    _video_rotation_swaps_dims,
+    resolve_stage_reserve_vram_gb,
+)
 
 
 def _load_video_tensor_and_audio(
@@ -222,45 +178,6 @@ def _malloc_trim_linux() -> None:
     """Return freed glibc heap arenas (after unloading 15G CLIP / 8.8G UNET) back to Linux OS."""
     from ..pinned_memory import malloc_trim
     malloc_trim()
-
-
-def resolve_stage_reserve_vram_gb(
-    total_vram_gb: float,
-    vram_budget_gb: float,
-    *,
-    stage: int = 2,
-    stage1_vram_budget_gb: float | None = None,
-    runtime_paradigm: str | None = None,
-) -> float:
-    """Compute ComfyUI `reserve_vram` in GiB, giving Stage-1 32B Qwen3-VL extra headroom on physical 16G GPUs."""
-    if runtime_paradigm == "uma_resident":
-        return 0.0
-    total = float(total_vram_gb)
-    budget = float(vram_budget_gb)
-    if total <= 0.0:
-        return 0.0
-
-    if stage == 1:
-        min_eff = min(max(2.0, total * 0.45), 8.0)
-        if stage1_vram_budget_gb is not None:
-            effective = max(min_eff, float(stage1_vram_budget_gb) - 0.5)
-            return round(max(0.0, total - effective), 3)
-        if budget >= 40.0 and total <= budget + 1.0:
-            return 0.0
-        effective = max(min_eff, budget - 0.8) if budget > 0 else total
-        if total <= 20.0 or budget <= 18.0:
-            # 16G cards (~15.48 GiB visible) need >= 3.5 GiB headroom so 32B Qwen3-VL + multi-ref VAE don't OOM.
-            headroom = 3.5 if total >= 12.0 else min(3.5, total * 0.25)
-            effective = min(effective, max(min_eff, total - headroom))
-        return round(max(0.0, total - effective), 3)
-
-    if budget >= 40.0 and total <= budget + 1.0:
-        return 0.0
-    if budget <= 0.0:
-        return 0.0
-    min_eff = min(max(2.0, total * 0.45), 8.0)
-    effective = max(min_eff, budget - 0.8)
-    return round(max(0.0, total - effective), 3)
 
 
 def _apply_comfy_reserve_vram_gb(reserve_gb: float) -> None:
@@ -954,6 +871,7 @@ class MiniMaxH3Runner:
         pi_h3_dwd: bool = True,
         pi_h3_final_step_scale: float = 0.5,
         pi_h3_skip_mismatched_lora: bool = False,
+        step_callback: Callable[[int, Any, Any, int], None] | None = None,
     ) -> tuple[dict[str, Any], Any, int, int, int, float, float]:
         from comfy_extras.nodes_custom_sampler import BasicGuider, BasicScheduler, KSamplerSelect, RandomNoise, SamplerCustomAdvanced
         from .fast_attention import install_dense_sage_fp8
@@ -1074,7 +992,50 @@ class MiniMaxH3Runner:
                 sampler = KSamplerSelect.execute(sampler_name)[0]
                 noise = RandomNoise.execute(int(seed))[0]
                 guider = BasicGuider.execute(model_patcher, conditioning)[0]
-                out_latent, _ = SamplerCustomAdvanced.execute(noise, guider, sampler, sigmas, latent)
+                if step_callback is None:
+                    out_latent, _ = SamplerCustomAdvanced.execute(noise, guider, sampler, sigmas, latent)
+                else:
+                    import comfy.model_management
+                    import comfy.sample
+                    import comfy.utils
+                    import latent_preview
+
+                    latent_d = latent.copy()
+                    latent_samples = comfy.sample.fix_empty_latent_channels(
+                        guider.model_patcher,
+                        latent_d["samples"],
+                        latent_d.get("downscale_ratio_spacial", None),
+                        latent_d.get("downscale_ratio_temporal", None),
+                    )
+                    latent_d["samples"] = latent_samples
+                    noise_mask = latent_d.get("noise_mask", None)
+                    x0_output: dict[str, Any] = {}
+                    base_cb = latent_preview.prepare_callback(guider.model_patcher, sigmas.shape[-1] - 1, x0_output)
+
+                    def _wrapped_cb(step: int, x0: Any, x: Any, total_steps: int) -> None:
+                        base_cb(step, x0, x, total_steps)
+                        try:
+                            step_callback(int(step), x0, x, int(total_steps))
+                        except InterruptedError:
+                            raise
+                        except Exception:
+                            pass
+
+                    samples = guider.sample(
+                        noise.generate_noise(latent_d),
+                        latent_samples,
+                        sampler,
+                        sigmas,
+                        denoise_mask=noise_mask,
+                        callback=_wrapped_cb,
+                        disable_pbar=not comfy.utils.PROGRESS_BAR_ENABLED,
+                        seed=noise.seed,
+                    )
+                    samples = samples.to(comfy.model_management.intermediate_device())
+                    out_latent = latent_d.copy()
+                    out_latent.pop("downscale_ratio_spacial", None)
+                    out_latent.pop("downscale_ratio_temporal", None)
+                    out_latent["samples"] = samples
                 if cache_handle is not None:
                     st = cache_handle.stats
                     cache_skipped = st.steps_cached
@@ -1158,6 +1119,8 @@ class MiniMaxH3Runner:
         pi_h3_dwd: bool = True,
         pi_h3_final_step_scale: float = 0.5,
         pi_h3_skip_mismatched_lora: bool = False,
+        step_callback: Callable[[int, Any, Any, int], None] | None = None,
+        stage_callback: Callable[[str, dict[str, Any]], None] | None = None,
     ) -> DenseGenerationResult:
         self._bootstrap()
 
@@ -1205,6 +1168,11 @@ class MiniMaxH3Runner:
 
         self.runtime.reset_peak_memory_stats(self.device)
         t_all0 = time.perf_counter()
+        if stage_callback is not None:
+            try:
+                stage_callback("encode", {"task": eff_task, "width": int(width), "height": int(height), "frames": int(length)})
+            except Exception:
+                pass
 
         def _resolve_model_file(folder: str, name: str | Path | None) -> Path | None:
             if not name:
@@ -1399,6 +1367,11 @@ class MiniMaxH3Runner:
 
         # Stage 2: Load Pruned+SVDQuant UNET cleanly and denoise (+ optional 2-stage LatentUpscaler + Regen2K refine)
         t2 = time.perf_counter()
+        if stage_callback is not None:
+            try:
+                stage_callback("denoise", {"steps": int(steps), "width": int(width), "height": int(height), "frames": int(length)})
+            except Exception:
+                pass
         unet_p = self._resolve_asset_path(
             unet_path,
             subdirs=("diffusion_models", "diffusion_models_pruned"),
@@ -1436,6 +1409,7 @@ class MiniMaxH3Runner:
             pi_h3_dwd=bool(pi_h3_dwd) and (not two_stage_regen),
             pi_h3_final_step_scale=pi_h3_final_step_scale,
             pi_h3_skip_mismatched_lora=pi_h3_skip_mismatched_lora,
+            step_callback=step_callback,
         )
         del positive, latent
 
@@ -1502,6 +1476,7 @@ class MiniMaxH3Runner:
                 step_cache_warmup=step_cache_warmup,
                 step_cache_tail=step_cache_tail,
                 step_cache_max_skips=step_cache_max_skips,
+                step_callback=step_callback,
             )
             del upscaled_latent, regen_positive
             s2_alloc_mb = max(s2_alloc_mb, s2_up_alloc_mb, s2r_alloc_mb)
@@ -1510,6 +1485,11 @@ class MiniMaxH3Runner:
 
         # Stage 3: Video VAE decode (DWD pixel head, Fast 24L, custom H3-VAE-MT, or Std 36L) + Audio VAE decode -> mux MP4
         t3 = time.perf_counter()
+        if stage_callback is not None:
+            try:
+                stage_callback("decode", {"two_stage_regen": bool(two_stage_regen)})
+            except Exception:
+                pass
         self.runtime.reset_peak_memory_stats(self.device)
         used_dwd = False
         images = None
@@ -1561,6 +1541,11 @@ class MiniMaxH3Runner:
         out_path = Path(output_mp4)
         _mux_mp4(frames_u8, waveform, sr, out_path, fps=24, preset=ffmpeg_preset)
         s3_time = time.perf_counter() - t3
+        if stage_callback is not None:
+            try:
+                stage_callback("complete", {"output_mp4": str(out_path), "total_seconds": round(time.perf_counter() - t_all0, 2)})
+            except Exception:
+                pass
 
         return DenseGenerationResult(
             output_mp4=str(out_path),

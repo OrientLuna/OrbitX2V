@@ -6,6 +6,6 @@ dist/
 build/
 outputs/
 .venv/
-core
-core.*
+/core
+/core.*
 blogs/

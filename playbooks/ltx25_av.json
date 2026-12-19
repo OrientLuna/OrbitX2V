@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "job_id": "playbook-ltx25-av",
+  "operation": "generate",
+  "model": {
+    "family": "ltx25",
+    "checkpoint": "${ORBIT_MODELS_DIR}/diffusion_models/ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors",
+    "models_dir": "${ORBIT_MODELS_DIR}",
+    "task": "t2va",
+    "clip_name": "gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors",
+    "video_vae": "ltx-2.5-video-vae-bf16.safetensors",
+    "audio_vae": "ltx-2.5-audio-vae-bf16.safetensors"
+  },
+  "input": {
+    "prompt": "A golden-hour commuter train departing a quiet seaside station, warm sunlight on brass handrails, gentle rail clatter and distant gulls",
+    "seed": 42
+  },
+  "sampling": {
+    "width": 768,
+    "height": 448,
+    "frames": 65,
+    "steps": 8
+  },
+  "execution": {
+    "device": "cuda:0",
+    "isolation": "job",
+    "comfyui_dir": "${ORBIT_COMFYUI_DIR}",
+    "vram_budget_gb": 24.0,
+    "sage_fp8_attention": false,
+    "step_cache_thresh": 0.0,
+    "preview": "on",
+    "preview_mode": "single"
+  },
+  "output": {
+    "directory": "outputs/playbooks/ltx25_av",
+    "filename": "ltx25_av.mp4"
+  }
+}

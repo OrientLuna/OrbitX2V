@@ -1085,6 +1085,360 @@ def _cmd_magi2_plan(args: argparse.Namespace) -> None:
     print(json.dumps(out, indent=2))
 
 
+def _cmd_validate(args: argparse.Namespace) -> None:
+    from .core.contracts import JobSpec
+
+    raw_files = args.job_file
+    files = list(raw_files) if isinstance(raw_files, (list, tuple)) else [str(raw_files)]
+    if len(files) == 1:
+        spec = JobSpec.load_json(files[0])
+        errors = spec.validate()
+        payload = {"ok": len(errors) == 0, "job_id": spec.job_id, "operation": spec.operation, "errors": errors}
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        if errors:
+            sys.exit(2)
+        return
+
+    results = []
+    all_ok = True
+    for fp in files:
+        spec = JobSpec.load_json(fp)
+        errors = spec.validate()
+        ok = len(errors) == 0
+        if not ok:
+            all_ok = False
+        results.append(
+            {
+                "file": str(fp),
+                "ok": ok,
+                "job_id": spec.job_id,
+                "operation": spec.operation,
+                "errors": errors,
+            }
+        )
+    print(json.dumps({"ok": all_ok, "results": results}, indent=2, ensure_ascii=False))
+    if not all_ok:
+        sys.exit(2)
+
+
+def _cmd_job_run(args: argparse.Namespace) -> None:
+    from .core.contracts import JobResult, JobSpec, JobStatus, MemoryAdmissionError
+    from .worker.supervisor import (
+        WorkerSupervisor,
+        _acquire_file_lock,
+        _reject_symlink,
+        _release_file_lock,
+        _resolve_device_binding,
+    )
+
+    spec = JobSpec.load_json(args.job_file)
+    if args.isolation:
+        spec.execution["isolation"] = args.isolation
+    isolation = str(spec.execution.get("isolation", "job")).strip().lower()
+    if isolation == "inproc":
+        from .backends.torch_runtime import TorchRuntime, malloc_trim_if_supported
+        from .core.contracts import Ownership
+        from .worker.admission import check_job_admission
+        from .worker.entrypoint import _run_generate, _run_probe, _run_synthetic_smoke
+        from .worker.protocol import EventLog, atomic_write_json
+
+        errors = spec.validate()
+        if errors:
+            res = JobResult(job_id=spec.job_id, status=JobStatus.FAILED.value, exit_code=2, error="; ".join(errors))
+            print(json.dumps(res.to_dict(), indent=2, ensure_ascii=False))
+            sys.exit(2)
+
+        if spec.execution.get("emergency_host_min_gib") is not None:
+            res = JobResult(
+                job_id=spec.job_id,
+                status=JobStatus.FAILED.value,
+                exit_code=2,
+                error="inproc isolation cannot enforce emergency_host_min_gib preemptive termination; use --isolation job",
+            )
+            print(json.dumps(res.to_dict(), indent=2, ensure_ascii=False))
+            sys.exit(2)
+
+        raw_job_dir = Path(spec.output["directory"]).expanduser()
+        _reject_symlink(raw_job_dir, "output.directory")
+        job_dir = raw_job_dir.resolve()
+        job_dir.mkdir(parents=True, exist_ok=True)
+        cancel_path = job_dir / "cancel.request"
+        _reject_symlink(cancel_path, "cancel.request")
+        events = EventLog(job_dir / "events.jsonl")
+
+        device_str = str(spec.execution.get("device", "cuda:0"))
+        lock_key, dev_idx, _ = _resolve_device_binding(device_str, None)
+        use_lock = bool(spec.execution.get("use_device_lock", True)) and device_str != "cpu"
+        sup_helper = WorkerSupervisor()
+        lock_fh = None
+        prev_cancel = os.environ.get("ORBIT_CANCEL_FILE")
+        prev_iso = os.environ.get("ORBIT_ISOLATED_WORKER")
+        try:
+            if use_lock:
+                sup_helper.lock_dir.mkdir(parents=True, exist_ok=True)
+                lock_path = sup_helper._device_lock_path(lock_key)
+                _reject_symlink(lock_path, lock_path.name)
+                lock_fd = os.open(
+                    lock_path,
+                    os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
+                    0o600,
+                )
+                lock_fh = os.fdopen(lock_fd, "a+")
+                _acquire_file_lock(lock_fh, nonblocking=False)
+                events.emit("lock_acquired", lock_path=str(lock_path), device_key=lock_key)
+
+            import torch  # noqa: F401
+
+            if spec.execution.get("skip_admission") is not True and spec.operation != "probe":
+                adm = check_job_admission(spec, device_index=dev_idx, require_cuda_snapshot=True)
+                events.emit("admission", phase="inproc_post_lock", **adm.to_dict())
+                if not adm.ok:
+                    res = JobResult(job_id=spec.job_id, status=JobStatus.OOM.value, exit_code=2, error=adm.reason)
+                    atomic_write_json(job_dir / "result.json", res.to_dict())
+                    print(json.dumps(res.to_dict(), indent=2, ensure_ascii=False))
+                    sys.exit(2)
+
+            os.environ["ORBIT_CANCEL_FILE"] = str(cancel_path)
+            os.environ.pop("ORBIT_ISOLATED_WORKER", None)
+            runtime = TorchRuntime(ownership=Ownership.STANDALONE_OWNED, malloc_trim_on_release=bool(args.malloc_trim))
+            if spec.operation == "probe":
+                outputs = _run_probe(spec, events, runtime)
+            elif spec.operation == "synthetic_smoke":
+                outputs = _run_synthetic_smoke(spec, job_dir, events, runtime)
+            else:
+                if args.comfyui_dir:
+                    os.environ["ORBIT_COMFYUI_DIR"] = str(args.comfyui_dir)
+                outputs = _run_generate(spec, job_dir, events, runtime)
+            if args.malloc_trim:
+                malloc_trim_if_supported()
+            res = JobResult(job_id=spec.job_id, status=JobStatus.SUCCEEDED.value, exit_code=0, outputs=outputs)
+        except InterruptedError as exc:
+            res = JobResult(job_id=spec.job_id, status=JobStatus.CANCELLED.value, exit_code=130, error=str(exc))
+        except Exception as exc:
+            is_oom = (
+                isinstance(exc, MemoryError)
+                or type(exc).__name__ == "OutOfMemoryError"
+                or "out of memory" in str(exc).lower()
+            )
+            status = JobStatus.OOM.value if is_oom else JobStatus.FAILED.value
+            res = JobResult(
+                job_id=spec.job_id,
+                status=status,
+                exit_code=1,
+                error=f"{type(exc).__name__}: {exc}",
+            )
+        finally:
+            if prev_cancel is None:
+                os.environ.pop("ORBIT_CANCEL_FILE", None)
+            else:
+                os.environ["ORBIT_CANCEL_FILE"] = prev_cancel
+            if prev_iso is None:
+                os.environ.pop("ORBIT_ISOLATED_WORKER", None)
+            else:
+                os.environ["ORBIT_ISOLATED_WORKER"] = prev_iso
+            if lock_fh is not None:
+                try:
+                    _release_file_lock(lock_fh)
+                finally:
+                    lock_fh.close()
+                try:
+                    events.emit("lock_released")
+                except Exception:
+                    pass
+        atomic_write_json(job_dir / "result.json", res.to_dict())
+        print(json.dumps(res.to_dict(), indent=2, ensure_ascii=False))
+        if res.status != JobStatus.SUCCEEDED.value or res.exit_code != 0:
+            sys.exit(res.exit_code if res.exit_code != 0 else 1)
+        return
+
+    preview_arg = str(getattr(args, "preview", "auto") or "auto").lower()
+    preview_mode = str(getattr(args, "preview_mode", "single") or "single").lower()
+    is_tty = sys.stdin.isatty() and sys.stdout.isatty()
+    use_hud = (preview_arg == "on" and sys.stdout.isatty()) or (preview_arg == "auto" and is_tty)
+    stay_arg = getattr(args, "stay", None)
+    stay_resident = bool(stay_arg) if stay_arg is not None else (use_hud and is_tty)
+    if preview_arg == "on" or use_hud:
+        spec.execution["preview"] = "on"
+        spec.execution["preview_mode"] = preview_mode
+    elif preview_arg == "off":
+        spec.execution["preview"] = "off"
+
+    from .core.discovery import discover_comfyui_dir, discover_models_dir
+
+    auto_comfy_dir = discover_comfyui_dir(args.comfyui_dir or spec.execution.get("comfyui_dir"))
+    if auto_comfy_dir and not spec.execution.get("comfyui_dir"):
+        spec.execution["comfyui_dir"] = auto_comfy_dir
+    auto_models_dir = discover_models_dir(spec.model.get("models_dir"))
+    if auto_models_dir and not spec.model.get("models_dir"):
+        spec.model["models_dir"] = auto_models_dir
+
+    sup = WorkerSupervisor()
+    try:
+        if use_hud and stay_resident:
+            from .tui.app import run_persistent_tui
+
+            res = run_persistent_tui(
+                initial_spec=spec,
+                auto_start=True,
+                comfyui_dir=auto_comfy_dir,
+                models_dir=spec.model.get("models_dir"),
+                malloc_trim=bool(args.malloc_trim),
+                graphics_mode=str(getattr(args, "graphics", "auto") or "auto"),
+                lang=str(getattr(args, "lang", "en") or "en"),
+            )
+            if res is None:
+                return
+        elif use_hud:
+            from .tui.hud import run_job_with_hud
+
+            res = run_job_with_hud(
+                sup,
+                spec,
+                comfyui_dir=auto_comfy_dir,
+                malloc_trim=bool(args.malloc_trim),
+                graphics_mode=str(getattr(args, "graphics", "auto") or "auto"),
+                lang=str(getattr(args, "lang", "en") or "en"),
+            )
+        else:
+            res = sup.run_job(
+                spec,
+                comfyui_dir=auto_comfy_dir,
+                malloc_trim=bool(args.malloc_trim),
+            )
+    except MemoryAdmissionError as exc:
+        err_res = JobResult(job_id=spec.job_id, status=JobStatus.OOM.value, exit_code=2, error=str(exc))
+        print(json.dumps(err_res.to_dict(), indent=2, ensure_ascii=False))
+        sys.exit(2)
+    except KeyboardInterrupt:
+        err_res = JobResult(
+            job_id=spec.job_id,
+            status=JobStatus.CANCELLED.value,
+            exit_code=130,
+            error="cancelled_by_sigint",
+        )
+        print(json.dumps(err_res.to_dict(), indent=2, ensure_ascii=False))
+        sys.exit(130)
+    except Exception as exc:
+        err_res = JobResult(
+            job_id=spec.job_id,
+            status=JobStatus.FAILED.value,
+            exit_code=2,
+            error=f"{type(exc).__name__}: {exc}",
+        )
+        print(json.dumps(err_res.to_dict(), indent=2, ensure_ascii=False))
+        sys.exit(2)
+    print(json.dumps(res.to_dict(), indent=2, ensure_ascii=False))
+    if res.status != JobStatus.SUCCEEDED.value or res.exit_code != 0:
+        sys.exit(res.exit_code if res.exit_code != 0 else 1)
+
+
+def _cmd_job_quick(args: argparse.Namespace) -> None:
+    from datetime import datetime
+    from .core.contracts import JobSpec
+    from .core.discovery import discover_comfyui_dir, discover_models_dir, infer_checkpoint_defaults
+
+    defaults = infer_checkpoint_defaults(args.model)
+    family_arg = str(args.family or "auto").strip().lower()
+    resolved_family = defaults["family"] if family_arg == "auto" else args.family
+    resolved_width = int(args.width) if args.width is not None else int(defaults["width"])
+    resolved_height = int(args.height) if args.height is not None else int(defaults["height"])
+    resolved_frames = int(args.frames) if args.frames is not None else int(defaults["frames"])
+    resolved_steps = int(args.steps) if args.steps is not None else int(defaults["steps"])
+    resolved_models_dir = discover_models_dir(args.models_dir)
+    resolved_comfyui_dir = discover_comfyui_dir(args.comfyui_dir)
+
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    jid = args.job_id or f"quick-{resolved_family}-{ts}"
+    out_dir = Path(args.out_dir).expanduser() if args.out_dir else Path("./outputs/orbit_jobs") / jid
+    model_cfg: dict[str, Any] = {
+        "family": resolved_family,
+        "checkpoint": args.model,
+        "task": "fl2va" if args.first_frame else "t2va",
+    }
+    if resolved_models_dir:
+        model_cfg["models_dir"] = str(resolved_models_dir)
+    if args.clip_name:
+        model_cfg["clip_name"] = args.clip_name
+    if args.video_vae:
+        model_cfg["video_vae"] = args.video_vae
+    if args.audio_vae:
+        model_cfg["audio_vae"] = args.audio_vae
+
+    inp_cfg: dict[str, Any] = {"prompt": args.prompt, "seed": int(args.seed)}
+    if args.first_frame:
+        inp_cfg["first_frame"] = args.first_frame
+
+    exec_cfg: dict[str, Any] = {
+        "device": args.device,
+        "isolation": args.isolation or "job",
+        "vram_budget_gb": float(args.vram_budget),
+        "sage_fp8_attention": bool(args.sage_fp8),
+        "step_cache_thresh": float(args.step_cache),
+        "preview": args.preview,
+        "preview_mode": args.preview_mode,
+        "save_preview_history": bool(args.save_preview_history),
+    }
+    if resolved_comfyui_dir:
+        exec_cfg["comfyui_dir"] = str(resolved_comfyui_dir)
+
+    spec = JobSpec(
+        job_id=jid,
+        operation="generate",
+        model=model_cfg,
+        input=inp_cfg,
+        sampling={
+            "width": resolved_width,
+            "height": resolved_height,
+            "frames": resolved_frames,
+            "steps": resolved_steps,
+        },
+        execution=exec_cfg,
+        output={"directory": str(out_dir), "filename": args.filename},
+    )
+    out_dir.mkdir(parents=True, exist_ok=True)
+    job_file = out_dir / "job.json"
+    job_file.write_text(spec.to_json(), encoding="utf-8")
+    ns = argparse.Namespace(
+        job_file=str(job_file),
+        isolation=args.isolation,
+        malloc_trim=args.malloc_trim,
+        comfyui_dir=resolved_comfyui_dir,
+        preview=args.preview,
+        preview_mode=args.preview_mode,
+        stay=getattr(args, "stay", None),
+        graphics=getattr(args, "graphics", "auto"),
+        lang=getattr(args, "lang", "en"),
+    )
+    _cmd_job_run(ns)
+
+
+def _cmd_watch(args: argparse.Namespace) -> None:
+    from .tui.hud import watch_job_dir
+
+    watch_job_dir(
+        args.job_dir,
+        follow=not bool(args.once),
+        graphics_mode=str(getattr(args, "graphics", "auto") or "auto"),
+        lang=str(getattr(args, "lang", "en") or "en"),
+    )
+
+
+def _cmd_tui(args: argparse.Namespace) -> None:
+    from .core.discovery import discover_comfyui_dir, discover_models_dir
+    from .tui.app import run_pixel_tui
+
+    rc = run_pixel_tui(
+        models_dir=discover_models_dir(args.models_dir),
+        comfyui_dir=discover_comfyui_dir(args.comfyui_dir),
+        out_root=args.out_root,
+        graphics_mode=str(getattr(args, "graphics", "auto") or "auto"),
+        lang=str(getattr(args, "lang", "en") or "en"),
+        dev_mode=bool(getattr(args, "dev", False)),
+    )
+    if rc:
+        sys.exit(rc)
+
+
 def main() -> None:
     from . import __version__
 
@@ -1216,6 +1570,75 @@ def main() -> None:
     p_probe.add_argument("--measure-bandwidth", action="store_true")
     p_probe.add_argument("--human", action="store_true", help="Print concise human-readable summary instead of JSON")
     p_probe.set_defaults(func=_cmd_probe)
+
+    p_val = sub.add_parser("validate", help="Validate one or more v0.8 JobSpec v1 JSON files without importing torch/CUDA")
+    p_val.add_argument("job_file", nargs="+", help="Path(s) to job.json")
+    p_val.set_defaults(func=_cmd_validate)
+
+    p_job = sub.add_parser("job", help="Headless v0.8 JobSpec v1 CLI with isolated subprocess worker")
+    job_sub = p_job.add_subparsers(dest="job_cmd", required=True)
+    p_jval = job_sub.add_parser("validate", help="Validate one or more job.json files without importing torch/CUDA")
+    p_jval.add_argument("job_file", nargs="+", help="Path(s) to job.json")
+    p_jval.set_defaults(func=_cmd_validate)
+    p_jrun = job_sub.add_parser("run", help="Run a job.json via isolated subprocess worker (default) or inproc")
+    p_jrun.add_argument("job_file", help="Path to job.json")
+    p_jrun.add_argument("--isolation", choices=["job", "stage", "inproc"], default=None)
+    p_jrun.add_argument("--malloc-trim", action="store_true", help="Invoke glibc malloc_trim(0) after release")
+    p_jrun.add_argument("--comfyui-dir", default=None, help="Optional ComfyUI directory for legacy H3 generate")
+    p_jrun.add_argument("--preview", choices=["auto", "on", "off"], default="auto", help="Live diffusion preview HUD")
+    p_jrun.add_argument("--preview-mode", choices=["single", "strip"], default="single", help="Single mid-frame or 3-frame strip preview")
+    p_jrun.add_argument("--graphics", choices=["auto", "kitty", "halfblock"], default="auto", help="Terminal image protocol (default: auto-detect Kitty)")
+    p_jrun.add_argument("--lang", choices=["en", "zh", "ja"], default="en", help="TUI display language (default: en; press L to switch live)")
+    p_jrun.add_argument("--stay", action=argparse.BooleanOptionalAction, default=None, help="Stay in persistent TUI console after completion (default: auto on TTY)")
+    p_jrun.set_defaults(func=_cmd_job_run)
+
+    p_jq = job_sub.add_parser("quick", help="Quick single-job launcher without writing job.json")
+    p_jq.add_argument("--family", default="auto", help="Model family (default: auto-infer from checkpoint name)")
+    p_jq.add_argument("--model", "--checkpoint", dest="model", required=True, help="Checkpoint safetensors path")
+    p_jq.add_argument("--prompt", default="", help="Generation prompt")
+    p_jq.add_argument("--first-frame", default=None, help="Optional first-frame image path")
+    p_jq.add_argument("--width", type=int, default=None, help="Output width (default: inferred from checkpoint)")
+    p_jq.add_argument("--height", type=int, default=None, help="Output height (default: inferred from checkpoint)")
+    p_jq.add_argument("--frames", type=int, default=None, help="Output frames (default: inferred from checkpoint)")
+    p_jq.add_argument("--steps", type=int, default=None, help="Sampling steps (default: inferred from checkpoint)")
+    p_jq.add_argument("--seed", type=int, default=42)
+    p_jq.add_argument("--device", default="cuda:0")
+    p_jq.add_argument("--vram-budget", type=float, default=24.0)
+    p_jq.add_argument("--sage-fp8", action="store_true")
+    p_jq.add_argument("--step-cache", type=float, default=0.0)
+    p_jq.add_argument("--models-dir", default=None)
+    p_jq.add_argument("--comfyui-dir", default=None)
+    p_jq.add_argument("--clip-name", default=None)
+    p_jq.add_argument("--video-vae", default=None)
+    p_jq.add_argument("--audio-vae", default=None)
+    p_jq.add_argument("--out-dir", default=None)
+    p_jq.add_argument("--job-id", default=None)
+    p_jq.add_argument("--filename", default="output.mp4")
+    p_jq.add_argument("--preview", choices=["auto", "on", "off"], default="auto")
+    p_jq.add_argument("--preview-mode", choices=["single", "strip"], default="single")
+    p_jq.add_argument("--graphics", choices=["auto", "kitty", "halfblock"], default="auto", help="Terminal image protocol (default: auto-detect Kitty)")
+    p_jq.add_argument("--lang", choices=["en", "zh", "ja"], default="en", help="TUI display language (default: en; press L to switch live)")
+    p_jq.add_argument("--stay", action=argparse.BooleanOptionalAction, default=None, help="Stay in persistent TUI console after completion (default: auto on TTY)")
+    p_jq.add_argument("--save-preview-history", action="store_true", help="Save per-step preview_steps/step_XXX.png")
+    p_jq.add_argument("--isolation", choices=["job", "stage", "inproc"], default=None)
+    p_jq.add_argument("--malloc-trim", action="store_true")
+    p_jq.set_defaults(func=_cmd_job_quick)
+
+    p_watch = sub.add_parser("watch", help="Watch a running or completed job directory in retro pixel HUD")
+    p_watch.add_argument("job_dir", help="Path to worker job output directory")
+    p_watch.add_argument("--once", action="store_true", help="Render one snapshot frame and exit")
+    p_watch.add_argument("--graphics", choices=["auto", "kitty", "halfblock"], default="auto", help="Terminal image protocol (default: auto-detect Kitty)")
+    p_watch.add_argument("--lang", choices=["en", "zh", "ja"], default="en", help="HUD display language (default: en; press L to switch live)")
+    p_watch.set_defaults(func=_cmd_watch)
+
+    p_tui = sub.add_parser("tui", help="Launch single-screen TUI console (zero-torch parent)")
+    p_tui.add_argument("--models-dir", default=None, help="Optional models root directory to scan")
+    p_tui.add_argument("--comfyui-dir", default=None, help="Optional ComfyUI directory for legacy H3 generate")
+    p_tui.add_argument("--out-root", default="./outputs/orbit_tui", help="Output root directory for TUI jobs")
+    p_tui.add_argument("--graphics", choices=["auto", "kitty", "halfblock"], default="auto", help="Terminal image protocol (default: auto-detect Kitty)")
+    p_tui.add_argument("--lang", choices=["en", "zh", "ja"], default="en", help="TUI display language (default: en; press L to switch live)")
+    p_tui.add_argument("--dev", action="store_true", help="Expose dev-only smoke/probe tasks in TASK selector")
+    p_tui.set_defaults(func=_cmd_tui)
 
     args = parser.parse_args()
     args.func(args)

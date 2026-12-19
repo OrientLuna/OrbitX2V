@@ -2,6 +2,16 @@
 
 All notable changes to **OrbitX2V (`orbit-x2v`)** are documented in this file.
 
+## [0.8.0] - 2026-12-20
+
+### Added & Improved
+- **Decoupled Headless CLI & Playbooks (`orbit_x2v/core/discovery.py`, `playbooks/*.json`)**: Added a zero-`torch` / zero-ComfyUI `JobSpec v1` contract layer and auto-discovery module powering `orbit-x2v validate` (multi-file batch validation), `orbit-x2v job quick` (`--model` + `--prompt`), `orbit-x2v job run`, and 4 reusable Playbook templates (`h3_t2v`, `h3_i2v_fastvae`, `ltx25_av`, `hunyuan15_t2v`).
+- **Persistent Pixel TUI (`orbit_x2v/tui/`)**: Added `orbit-x2v tui` with live diffusion preview (Kitty Graphics Protocol with half-block fallback), EN / ZH / JA runtime switching (`L`), checkpoint auto-discovery, and `[R]` Retry / `[N]` Seed+1 / `Tab` fullscreen HUD.
+- **Multi-Family Headless Dispatch, Unified `[orbit:perf]` & Clean Cancellation (`orbit_x2v/worker/`)**: Connected `MiniMax-H3`, `LTX-2.5 22B`, `HunyuanVideo 1.5`, and `Wan2.2 A14B` dual-expert headless runners with unified `[orbit:perf]` telemetry (`events.jsonl` `"perf"` events and `outputs.perf_lines`), process-group isolation, cross-platform locking/cleanup hardening (`fcntl`/`msvcrt`, Windows `os.fsync` fix), and clean `SIGINT`/`SIGTERM` cancellation (`0.32 s`, exit `130`, `0 MiB` VRAM residue on RTX 4090 D 24 GB).
+- **Hardware Matrix, Docs & Repository Slim-Down**: Added verified `RTX 4090 D 24 GB (sm_89)` multi-family headless and ComfyUI results; retired legacy `assets/demos/` MP4 archives and `docs/DEMO_ARCHIVE*.md` (~25 MB trimmed) in favor of Hugging Face hosted videos with audio.
+
+[Release notes](docs/RELEASE_NOTES_v0.8.0.md) · [中文说明](docs/RELEASE_NOTES_v0.8.0_zh.md)
+
 ## [0.7.0] - 2026-12-18
 
 ### Added & Improved

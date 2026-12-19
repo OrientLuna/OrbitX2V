@@ -50,14 +50,17 @@ def test_live_spark_policy_and_overrides() -> None:
     assert isinstance(policy, UMARuntimePolicy)
     if torch.cuda.is_available() and "GB10" in info.get("gpu_name", ""):
         assert is_uma is True
-        assert policy.paradigm == "uma_resident"
-        assert policy.offload is False
-        assert policy.keep_gpu_blocks == "all"
-        assert policy.enable_expert_swap is False
-        assert policy.enable_draft_offload is False
+        # When another co-resident workload holds part of the UMA pool (e.g. llama-server),
+        # resolve_runtime_policy safely chooses uma_staged_resident instead of uma_resident.
+        assert policy.paradigm in ("uma_resident", "uma_staged_resident")
         assert policy.pin_memory is False
-        assert policy.sequence_chunked_mlp is False
-        assert policy.tiled_vae is False
+        assert policy.enable_draft_offload is False
+        if policy.paradigm == "uma_resident":
+            assert policy.offload is False
+            assert policy.keep_gpu_blocks == "all"
+            assert policy.enable_expert_swap is False
+            assert policy.sequence_chunked_mlp is False
+            assert policy.tiled_vae is False
 
     ov_uma = resolve_runtime_policy(0, override_paradigm="uma_resident")
     assert ov_uma.paradigm == "uma_resident" and ov_uma.pin_memory is False and ov_uma.offload is False

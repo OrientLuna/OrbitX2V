@@ -1,4 +1,4 @@
-# OrbitX2V Model & Hardware Support Matrix (`v0.7.0`)
+# OrbitX2V Model & Hardware Support Matrix (`v0.8.0`)
 
 **English** | [简体中文](HARDWARE_MATRIX_zh.md)
 
@@ -37,10 +37,10 @@ This matrix summarizes verified **complete single-machine end-to-end generation 
 | **`MiniMini-H3-FL2VA v1.0`** (`--sage-fp8 --step-cache-thresh 0.08`) | `1024×576 × 124f`, 20 steps (`7/20` skipped) | `15.50 GiB` | `0` NaN, `0` extra growth | **`1.61×`** E2E / **`1.70×`** Stage-2 (`28.73 dB` PSNR) |
 | **`MiniMini-H3-FL2VA v1.0`** (+ `Fast 24L BF16 VAE`) | `1024×576` / `1080p` decode | **`15.18 GiB`** | Saves `-318 MiB` peak VRAM (`8.32 GiB` alloc at `1080p`) | **E2E Verified** |
 | **`MiniMini-H3-Regen2K v1.0`** (ComfyUI `keep_gpu_blocks=32`) | `1920×1088 × 124f`, 3 steps | **`12.68 GiB`** | Frees streamer cache before decode (`5.98 GiB` `VAEDecode`) | **E2E Verified** |
-| **`LingBot-30B`** (`lingbot_lossless_16g.json`) | `832×480 × 73f`, 20 steps | `12.5 GiB` | Strict 3-stage isolation, `0` swap on tight RAM | **100% lossless** vs upstream |
+| **`LingBot-30B`** (`lingbot_lossless_16g.json`) | `832×480 × 73f`, 20 steps | `12.5 GiB` | Strict 3-stage isolation, `0` swap on tight RAM | Lossless baseline |
 | **`LingBot-30B`** (`lingbot_fastcache_16g.json`) | `832×480 × 73f`, 20 steps (`sage_fp8`) | `14.6 GiB` | `13.5 GiB` host peak | **`1.62×`** faster |
 | **`LingBot-30B`** (3-Shot Storyboard) | `832×480 × 219f` | `13.7 GiB` | `17.5 GiB` host peak (`44/120` skipped) | **E2E Verified** |
-| **`MiniMini-H3-FL2VA / Ref2VA NVFP4`** (`v0.7.0`, `RTX 5060 Ti`) | `832×480 × 124f`, 20 steps (`SageFP8 + AV StepCache + FastVAEDecode INT8-ConvRot`) | DiT `12.60–12.67 GiB`<br>VAE `2.47 GiB` | `0` `SageFP8` fallbacks; `Ref2VA` triggers `6` audio drift vetoes (English dialogue `RMS 0.1442`) | **`1.72×`** E2E (`161.28s`, `28.42 dB` PSNR) / **`1.67×`** `Ref2VA` (`166.07s`) |
+| **`MiniMini-H3-FL2VA / Ref2VA NVFP4`** (`RTX 5060 Ti`) | `832×480 × 124f`, 20 steps (`SageFP8 + AV StepCache + FastVAEDecode INT8-ConvRot`) | DiT `12.60–12.69 GiB`<br>VAE `2.47–2.49 GiB` | `0` `SageFP8` fallbacks; `Ref2VA` triggers `6` audio drift vetoes (English dialogue `RMS 0.1442`) | **`1.70×`** E2E (`164.09s`, `23.83 dB` PSNR / `MAE 0.033`, moving bridge-truss phase offset) / **`1.67×`** `Ref2VA` (`166.07s`) |
 | **`LTX-2.5 22B Mixed-W6W4`** (`v0.7.0`, `RTX 5060 Ti`) | `1536×896 × 97f` 2-stage A+V | VAE **`8.63 GiB`** (`-41.6%`) | `SageFP8` Stage-2b `-19.6%` (`28.36 dB` PSNR); `FastVAEDecode` slashes decode peak VRAM | **`111.42s`** E2E (`v0.7.0 Verified`) |
 
 > \* Measured under simulated VRAM caps.
@@ -66,6 +66,10 @@ This matrix summarizes verified **complete single-machine end-to-end generation 
 | :--- | :--- | :--- | :---: | :--- | :--- |
 | **`24 GB` Physical** (`sm_89`, `RTX 4090 D`) | **`MiniMini-H3-FL2VA SVDQ v1.0`** (`v0.7.0` `SageFP8 + StepCache + FastVAEDecode`) | `832×480 × 124f` A+V, 20 steps (Scene D) | DiT **`13.29 GiB`**<br>VAE **`7.40 GiB`** | `VmHWM=23.33 GiB` (`31 GiB RAM / 0 Swap`); **first physical `sm_89 SageFP8` `755/755`, `0` fallbacks**, `StepCache 5/20` (`2` audio vetoes) | **`1.634×` DiT / `1.688×` VAE / `1.629×` E2E** (`121.84s → 74.81s`, `28.15 dB` PSNR, `aud_corr=0.979`) · **v0.7.0 Verified** |
 | **`24 GB` Physical** (`sm_89`, `RTX 4090 D`) | **`TriPrism` 8-Step** + **`Regen2K` 1080p 3-Step** | `960×544 × 73f` → `1920×1088 × 73f` A+V | TriPrism **`16.85 GiB`**<br>Regen2K **`15.77 GiB`** (VAE `10.06 GiB`) | `VmHWM=27.40 GiB`; `distilled_short_step_guard` (`0/8` skip), `SageFP8 400/400` + `150/150` (`0` fallbacks) | TriPrism `38.96s` / Regen2K `78.93s` + Fast24L VAE `6.53s` (`0` OOM retries) · **v0.7.0 Verified** |
+| **`24 GB` Physical** (`sm_89`, `RTX 4090 D`) | **`TriPrism` 8-Step** (headless CLI) | `960×544 × 65f`, 8-step A+V | **`15.17 GiB`** | Isolated worker, `VmHWM≈22.5 GiB` (`recovered=true`) | **`92.89–98.77 s`** · **v0.8.0 Verified** |
+| **`24 GB` Physical** (`sm_89`, `RTX 4090 D`) | **`HunyuanVideo 1.5` 480p distilled** (Playbook) | `832×480 × 49f`, 8 steps | **`9.26 GiB`** | Isolated worker (`hunyuan15_t2v.json`) | **`59.05 s`** · **v0.8.0 Verified** |
+| **`24 GB` Physical** (`sm_89`, `RTX 4090 D`) | **`LTX-2.5 22B INT8-ConvRot`** (Playbook) | `768×448 × 65f`, 8-step A+V | **`20.32 GiB`** | Isolated worker (`ltx25_av.json`) | **`83.86 s`** · **v0.8.0 Verified** |
+| **`24 GB` Physical** (`sm_89`, `RTX 4090 D`) | **`ComfyUI` · `OrbitX2VFastVAEDecode`** | `640×384 × 22f`, `whole_clip` | **`3.50 GiB`** | 12 public nodes registered, `0` OOM retries | Decode **`1.03–1.06 s`** · **v0.8.0 Verified** |
 | **`24 GB` Physical** (`sm_89`, `RTX 4090 D`) | **`LTX-2.5 22B INT8-ConvRot`** | `768×448 × 65f`, 8 distilled steps (`Gemma4-12B`) | DiT **`17.65 GiB`**<br>VAE **`7.22 GiB`** | `orbit_streamer` auto `keep=35/48`, `VmHWM=24.19 GiB` (`0 Swap` safe) | DiT `35.52s` + FastVAE `1.72s` (`0` OOM retries) · **v0.7.0 Verified** |
 | **`24 GB*` Single** | Official `MiniMax-H3` `19.5G INT8` (auto-gated StepCache) | `1024×576 × 124f`, 20 steps | **`23.77 GiB`** | `25.57 GiB` | **E2E Verified\*** |
 | **`48 GB` Single** | `LTX-2.5-22B INT8-ConvRot` + `Gemma4-12B` | `768×512 × 49f @ 24 fps` + `48 kHz` audio (`8` distilled steps) | **`20.29 GiB`** | Resident `48/48` (`OrbitX2VLoadDiT(auto, -1)`), Stage-1 `15.79 GiB` | **E2E Verified** (`2.30s` denoise / `3.47 it/s`) |
@@ -91,11 +95,10 @@ This matrix summarizes verified **complete single-machine end-to-end generation 
 | **`MiniMini-H3-FL2VA / Ref2VA NVFP4`** (`v0.7.0`, `DGX Spark GB10 sm_121`) | `832×480 × 124f` A+V, 20 steps (`121 GiB UMA`) | `SageFP8` **`706/706` (`0` fallbacks)**, `StepCache 6/20` (`2` audio vetoes); `FL2VA` **`1.425×` DiT / `1.165×` E2E** (`337.28s → 289.40s`, `26.76 dB` PSNR, `14.56 GiB`); `Ref2VA` English dialogue `265.93s` (`RMS 0.1799`) |
 | **`MiniMini-H3 SVDQ v1.1` + `4-Step Turbo-Fusion LoRA`** (`v0.7.0`, `sm_121`) | `832×480`, 4 steps | **`259/259`** LoRA keys matched (`0` unmatched), `distilled_short_step_guard` (`0/4` skip), `SageFP8 200/200`, `29.7s @ 11.80 GiB` |
 | **`Wan2.2-Fun-VACE-A14B W4A8`** (`v0.7.0`, `sm_121`) | Dual-expert E2E | `hi 63.0s @ 13.40 GiB`, `lo 126.8s @ 13.40 GiB`, FastVAE `5.40s`, `330.4s` total |
-| **`LTX-2.5 22B Mixed-W6W4`** (`v0.7.0`, `sm_121`) | Strict audit + FastVAE smoke | `48` blocks `strict_ok=True`, FastVAE `3.96s @ 4.17 GiB` |
 | **`LingBot-30B`** (`uma_128g_moe_zero_swap_cache.json`) | `832×480 × 25f` | `6,144/6,144` experts zero-swap resident (`14/40` passes skipped); 3-stage CLI peak RSS `6.42 GiB` |
 
 > **Notes**: On unified-memory hosts, `orbit_x2v.uma` automatically activates `uma_resident` clamped to effective host RAM and `cgroup v2` headroom (disabling block offloading, pinned copies, `SequenceChunkedMLP`, and `Tiled VAE`).
-> **Known UMA Unload Boundary**: On `DGX Spark`, upstream ComfyUI `mm.unload_all_models() -> .to("cpu")` stalls/slows on large checkpoints (`clip_32b` `113.7–121.8s`, `wan_lo` `21.3–23.6s`), while merely skipping `.to("cpu")` (`0.23s`) leaves `cuda_alloc` retained; `v0.8` targets clean release via isolated subprocess workers and dedicated UMA disposal.
+> **UMA Unload Note**: On `DGX Spark`, upstream ComfyUI `mm.unload_all_models() -> .to("cpu")` is slow on large checkpoints (`clip_32b` `113.7–121.8s`, `wan_lo` `21.3–23.6s`); `v0.8.0` provides isolated subprocess workers so process exit reclaims host and CUDA allocations directly via the OS.
 
 ---
 
@@ -112,9 +115,9 @@ This matrix summarizes verified **complete single-machine end-to-end generation 
 
 ## 5. Planned Support & Platform Boundaries
 
-| Backend / Subsystem / Model | Status in `v0.7.0` | Scope & Notes |
+| Backend / Subsystem / Model | Status in `v0.8.0` | Scope & Notes |
 | :--- | :---: | :--- |
 | **CUDA (`sm_80+` / `sm_86` / `sm_89` / `sm_120` / `sm_121`)** | **Supported (Primary)** | Full E2E execution, `comfy_kitchen` live backend probing, CUDA OOM adaptive block backoff, and `comfy_aimdo` collaboration |
-| **`LTX-2.5-22B`** (`Mixed-W6W4` / `INT8-ConvRot`) | **`16 GB` / `24 GB` / `48 GB` / `121 GiB UMA` Verified** | `Mixed-W6W4` `1536×896×97f` 2-stage A+V E2E verified on `16 GB` (`111.42s`, VAE `8.63 GiB`) + `Spark UMA` strict audit/FastVAE (`3.96s @ 4.17 GiB`); `INT8-ConvRot` verified on `24 GB` RTX 4090 D (`keep=35/48`, `17.65 GiB`, `0 Swap`) and `48 GB` (`20.29 GiB`, `3.47 it/s`) |
+| **`LTX-2.5-22B`** (`Mixed-W6W4` / `INT8-ConvRot`) | **`16 GB` / `24 GB` / `48 GB` Verified** | `Mixed-W6W4` `1536×896×97f` 2-stage A+V E2E verified on `16 GB` (`111.42s`, VAE `8.63 GiB`); `INT8-ConvRot` verified on `24 GB` RTX 4090 D (Playbook `83.86s @ 20.32 GiB` and `keep=35/48` `17.65 GiB`) and `48 GB` (`20.29 GiB`, `3.47 it/s`) |
 | **Non-CUDA (`ROCm` / `NPU` / `MPS` / `XPU`)** | **Unavailable (Roadmap)** | Standardized `DeviceRuntime` / `HostMemoryManager` / `KernelDispatcher` contracts only; live execution targets CUDA |
 | **`UlyssesSP` (`SP=2`, physical 2× `48 GB`)** | **2-GPU NCCL Verified** | Exact parity (`max_abs_diff=0.0`, incl. non-divisible seq); non-P2P PCIe scaling: **`1.125×`** (`32k`), **`1.431×`** (`65k`), **`1.671×`** (`131k` tokens); `StageRPC` `cuda:1↔cuda:0` `0.0` diff |

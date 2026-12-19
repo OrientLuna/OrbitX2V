@@ -1,0 +1,167 @@
+"""Lightweight zero-dependency i18n strings for OrbitX2V TUI (en / zh / ja)."""
+
+from __future__ import annotations
+
+LANGS: tuple[str, ...] = ("en", "zh", "ja")
+
+_STRINGS: dict[str, dict[str, str]] = {
+    "en": {
+        "ready": "Ready.",
+        "params": "JOB PARAMS",
+        "preview": "DIFFUSION PREVIEW",
+        "idle_hint": "Press [R] or Enter on RUN · [G] Kitty/Pixel · [L] Lang",
+        "running_busy": "Job running — press [C] to cancel.",
+        "running_id": "Running {job_id}",
+        "finished": "Done: {status} · [R]Retry [N]Seed+1",
+        "invalid_param": "Invalid: {err}",
+        "edit_cancel": "Edit cancelled.",
+        "edit_prompt_hint": "Editing {field} (UTF-8 / paste OK)",
+        "updated": "Updated {field}.",
+        "updated_val": "{field} = {val}",
+        "size_fmt_err": "SIZE format must be WxH (e.g. 832x480)",
+        "size_int_err": "SIZE requires integers >= 64",
+        "int_err": "{field} must be a valid integer",
+        "num_err": "{field} must be a valid number",
+        "cancel_sent": "Cancel requested.",
+        "gfx_switched": "Graphics: {mode}",
+        "lang_switched": "Language: EN",
+        "need_job_fs": "Run a job first to toggle fullscreen HUD.",
+        "ckpt_none": "(Enter path)",
+        "frame0_none": "(optional)",
+        "comfy_none": "(unset)",
+        "prompt_none": "(Enter prompt)",
+        "steps_suffix": "([/] preset)",
+        "cpu_label": "cpu (debug)",
+        "last_prefix": "Last:",
+        "task_t2va": "T2VA (Text-to-AV)",
+        "task_fl2va": "FL2VA (First-Frame AV)",
+        "task_t2v": "T2V (Text-to-Video)",
+        "task_i2v": "I2V (Image-to-Video)",
+        "task_dev_smoke": "DEV · Synthetic Smoke",
+        "task_dev_probe": "DEV · Hardware Probe",
+        "family_comfy_only": "{name} is ComfyUI-only in v0.8 dev; headless worker upcoming.",
+        "family_lingbot_cli": "LingBot-30B uses `orbit-x2v run` CLI; TUI worker integration upcoming.",
+        "detected_family": "Detected family: {name}",
+        "hud_final": "FINAL OUTPUT FRAME",
+        "hud_live": "LIVE DIFFUSION",
+        "hud_noise_detail": "STEP {step}/{total}  [NOISE → DETAIL]",
+        "hud_waiting": "WAITING FOR FIRST DENOISE STEP (STAGE: {stage})...",
+        "hud_footer": "[C] Cancel  [G] Kitty/Pixel  [L] Lang  [Q] Quit HUD",
+        "hud_done_footer": "[FINISHED]  [Enter / Q] Exit  [G] Kitty/Pixel  [L] Lang",
+        "console_footer": "[↑↓]Nav [←→]Val [Enter]Edit [R]Run [N]Seed+1 [G]Gfx [L]Lang [Tab]Full [Q]Quit",
+        "console_fs_footer": "[R]Retry [N]Seed+1 [G]Gfx [L]Lang [Tab]Console [C]Cancel [Q]Quit",
+    },
+    "zh": {
+        "ready": "就绪。",
+        "params": "任务参数",
+        "preview": "扩散预览",
+        "idle_hint": "按 [R] 或在 RUN 回车启动 · [G] 切换画质 · [L] 语言",
+        "running_busy": "任务运行中，按 [C] 可取消。",
+        "running_id": "运行中 {job_id}",
+        "finished": "完成: {status} · [R]重跑 [N]换种",
+        "invalid_param": "参数错误: {err}",
+        "edit_cancel": "已取消编辑。",
+        "edit_prompt_hint": "编辑 {field} (支持中文/粘贴)",
+        "updated": "已更新 {field}。",
+        "updated_val": "{field} = {val}",
+        "size_fmt_err": "SIZE 格式应为 832x480",
+        "size_int_err": "SIZE 须为 >= 64 的整数宽高",
+        "int_err": "{field} 须为有效整数",
+        "num_err": "{field} 须为有效数字",
+        "cancel_sent": "已发送取消请求。",
+        "gfx_switched": "画质模式: {mode}",
+        "lang_switched": "语言: 简体中文",
+        "need_job_fs": "请先运行任务再切换全屏 HUD。",
+        "ckpt_none": "(回车填路径)",
+        "frame0_none": "(可选)",
+        "comfy_none": "(未设置)",
+        "prompt_none": "(回车输入)",
+        "steps_suffix": "([/] 预设)",
+        "cpu_label": "cpu (调试)",
+        "last_prefix": "上次:",
+        "task_t2va": "T2VA (文生音视频)",
+        "task_fl2va": "FL2VA (首帧音视频)",
+        "task_t2v": "T2V (文生视频)",
+        "task_i2v": "I2V (图生视频)",
+        "task_dev_smoke": "DEV · 合成烟雾测试",
+        "task_dev_probe": "DEV · 硬件探测",
+        "family_comfy_only": "{name} 在 v0.8 预览版暂走 ComfyUI，无头 worker 后续接入。",
+        "family_lingbot_cli": "LingBot-30B 请使用 `orbit-x2v run`，TUI 后续接入。",
+        "detected_family": "已识别模型家族: {name}",
+        "hud_final": "最终成片帧",
+        "hud_live": "实时扩散演化",
+        "hud_noise_detail": "步数 {step}/{total}  [噪声 → 细节]",
+        "hud_waiting": "等待首个去噪步 (阶段: {stage})...",
+        "hud_footer": "[C] 取消  [G] Kitty/像素  [L] 语言  [Q] 退出",
+        "hud_done_footer": "[已完成]  [Enter / Q] 退出  [G] Kitty/像素  [L] 语言",
+        "console_footer": "[↑↓]选 [←→]调 [Enter]改 [R]跑 [N]换种 [G]画质 [L]语言 [Tab]全屏 [Q]退",
+        "console_fs_footer": "[R]重跑 [N]换种 [G]画质 [L]语言 [Tab]控制台 [C]取消 [Q]退",
+    },
+    "ja": {
+        "ready": "準備完了。",
+        "params": "ジョブ設定",
+        "preview": "拡散プレビュー",
+        "idle_hint": "[R] または RUN で開始 · [G] 画質 · [L] 言語",
+        "running_busy": "実行中です。[C] で中止できます。",
+        "running_id": "実行中 {job_id}",
+        "finished": "完了: {status} · [R]再実行 [N]シード+1",
+        "invalid_param": "無効な設定: {err}",
+        "edit_cancel": "編集をキャンセルしました。",
+        "edit_prompt_hint": "{field} を編集中 (UTF-8/貼付可)",
+        "updated": "{field} を更新しました。",
+        "updated_val": "{field} = {val}",
+        "size_fmt_err": "SIZE は 832x480 形式で入力してください",
+        "size_int_err": "SIZE は 64 以上の整数にしてください",
+        "int_err": "{field} は有効な整数を入力してください",
+        "num_err": "{field} は有効な数値を入力してください",
+        "cancel_sent": "中止リクエストを送信しました。",
+        "gfx_switched": "描画モード: {mode}",
+        "lang_switched": "言語: 日本語",
+        "need_job_fs": "先にジョブを実行してください。",
+        "ckpt_none": "(Enter でパス入力)",
+        "frame0_none": "(任意)",
+        "comfy_none": "(未設定)",
+        "prompt_none": "(Enter で入力)",
+        "steps_suffix": "([/] プリセット)",
+        "cpu_label": "cpu (デバッグ)",
+        "last_prefix": "前回:",
+        "task_t2va": "T2VA (テキスト→AV)",
+        "task_fl2va": "FL2VA (先頭フレームAV)",
+        "task_t2v": "T2V (テキスト→動画)",
+        "task_i2v": "I2V (画像→動画)",
+        "task_dev_smoke": "DEV · 合成スモーク",
+        "task_dev_probe": "DEV · ハードウェア確認",
+        "family_comfy_only": "{name} は v0.8 開発版では ComfyUI 対応のみです。",
+        "family_lingbot_cli": "LingBot-30B は `orbit-x2v run` を使用してください。",
+        "detected_family": "検出ファミリー: {name}",
+        "hud_final": "最終出力フレーム",
+        "hud_live": "ライブ拡散",
+        "hud_noise_detail": "STEP {step}/{total}  [ノイズ → 詳細]",
+        "hud_waiting": "最初のステップ待機中 (STAGE: {stage})...",
+        "hud_footer": "[C] 中止  [G] Kitty/画素  [L] 言語  [Q] 終了",
+        "hud_done_footer": "[完了]  [Enter / Q] 終了  [G] Kitty/画素  [L] 言語",
+        "console_footer": "[↑↓]移動 [←→]値 [Enter]編集 [R]実行 [N]次Seed [G]画質 [L]言語 [Tab]拡大 [Q]終了",
+        "console_fs_footer": "[R]再実行 [N]次Seed [G]画質 [L]言語 [Tab]画面 [C]中止 [Q]終了",
+    },
+}
+
+
+def normalize_lang(lang: str | None) -> str:
+    s = str(lang or "en").strip().lower()
+    if s in ("zh", "zh-cn", "zh_cn", "cn"):
+        return "zh"
+    if s in ("ja", "ja-jp", "ja_jp", "jp"):
+        return "ja"
+    return "en"
+
+
+def next_lang(lang: str) -> str:
+    cur = normalize_lang(lang)
+    idx = LANGS.index(cur)
+    return LANGS[(idx + 1) % len(LANGS)]
+
+
+def tr(lang: str, key: str, **kwargs: object) -> str:
+    table = _STRINGS.get(normalize_lang(lang), _STRINGS["en"])
+    tmpl = table.get(key) or _STRINGS["en"].get(key, key)
+    return tmpl.format(**kwargs) if kwargs else tmpl

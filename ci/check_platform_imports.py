@@ -18,9 +18,14 @@ UNIX_ONLY_MODULES = frozenset({"resource", "fcntl", "termios", "pwd", "grp"})
 BASE_MODULES = [
     "orbit_x2v",
     "orbit_x2v.cli",
+    "orbit_x2v.core.discovery",
 ]
 
 FULL_MODULES = BASE_MODULES + [
+    "orbit_x2v.core",
+    "orbit_x2v.worker.supervisor",
+    "orbit_x2v.tui.app",
+    "orbit_x2v.tui.hud",
     "orbit_x2v.hardware",
     "orbit_x2v.runtime_primitives",
     "orbit_x2v.pinned_memory",
