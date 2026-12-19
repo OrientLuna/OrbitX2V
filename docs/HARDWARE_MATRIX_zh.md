@@ -2,7 +2,7 @@
 
 [English](HARDWARE_MATRIX.md) | **简体中文**
 
-本文仅收录**可在单机或明确拓扑下完整端到端出图/出音**的工作流实测数据，并严格按显存档位由低到高排列（**`10 GB` → `12 GB*` → `16 GB` → `20 GB` → `24 GB*` → `48 GB` → `128 GB+` 统一内存**）；仅跑通单模块前向或空载加卸载的微基准不列入支持矩阵。
+本文仅收录**可在单机或明确拓扑下完整端到端出图/出音**的工作流实测数据，并严格按显存档位由低到高排列（**`10 GB` → `12 GB*` → `16 GB` → `20 GB` → `24 GB` → `48 GB` → `128 GB+` 统一内存**）；仅跑通单模块前向或空载加卸载的微基准不列入支持矩阵。
 
 ---
 
@@ -60,10 +60,13 @@
 
 > 说明：上方 `10 GB` 与 `16 GB` 档的全部完整端到端工作流（`MiniMini-H3`、`Wan2.2 A14B`、`HunyuanVideo 1.5`、`LingBot-30B`）同样可在 `20 GB` 显卡上更宽松运行。
 
-### 24*–48 GB 单卡 / 多卡工作站
+### 24–48 GB 单卡 / 多卡工作站
 
 | 硬件档位 | 模型与预设 | 完整端到端工作流 | 峰值显存 | 宿主内存 / 模式 | 加速比与支持状态 |
 | :--- | :--- | :--- | :---: | :--- | :--- |
+| **`24 GB` 物理独显**（`sm_89` · `RTX 4090 D`） | **`MiniMini-H3-FL2VA SVDQ v1.0`**（`v0.7.0` `SageFP8 + StepCache + FastVAEDecode`） | `832×480 × 124f` 音画，20 步（Scene D） | DiT **`13.29 GiB`**<br>VAE **`7.40 GiB`** | `VmHWM=23.33 GiB`（`31 GiB RAM / 0 Swap`）；**首次物理 `sm_89 SageFP8` `755/755` 零回退**、`StepCache 5/20`（`2` 次音频否决） | **`1.634×`** DiT / **`1.688×`** VAE / **`1.629×`** E2E（`121.84s → 74.81s`，`28.15 dB` PSNR，`aud_corr=0.979`）· **v0.7.0 已验** |
+| **`24 GB` 物理独显**（`sm_89` · `RTX 4090 D`） | **`TriPrism` 8 步** + **`Regen2K` 1080p 3 步** | `960×544 × 73f` → `1920×1088 × 73f` 音画 | TriPrism **`16.85 GiB`**<br>Regen2K **`15.77 GiB`**（VAE `10.06 GiB`） | `VmHWM=27.40 GiB`；TriPrism 命中 `distilled_short_step_guard`（`0/8` 跳步），`SageFP8 400/400` + `150/150` 零回退 | TriPrism `38.96s` / Regen2K `78.93s` + Fast24L VAE `6.53s`（`0` OOM 重试）· **v0.7.0 已验** |
+| **`24 GB` 物理独显**（`sm_89` · `RTX 4090 D`） | **`LTX-2.5 22B INT8-ConvRot`** | `768×448 × 65f`，8 步蒸馏（`Gemma4-12B`） | DiT **`17.65 GiB`**<br>VAE **`7.22 GiB`** | `orbit_streamer` 自动 `keep=35/48`，`VmHWM=24.19 GiB`（`0 Swap` 安全通过） | DiT `35.52s` + FastVAE `1.72s`（`0` OOM 重试）· **v0.7.0 已验** |
 | **`24 GB*` 单卡** | 官方 `MiniMax-H3` `19.5G INT8`（自动门控 StepCache） | `1024×576 × 124f`，20 步 | **`23.77 GiB`** | `25.57 GiB` | **端到端已验\*** |
 | **`48 GB` 单卡** | `LTX-2.5-22B INT8-ConvRot` + `Gemma4-12B` | `768×512 × 49f @ 24 fps` + `48 kHz` 立体声（8 步蒸馏） | **`20.29 GiB`** | 自动全常驻 `48/48`，Stage-1 `15.79 GiB` | **端到端已验**（去噪 `2.30s` / `3.47 it/s`） |
 | **`48 GB` 单卡** | `MiniMini-H3-FL2VA`（常驻 + `SageFP8 + StepCache + Fast 24L`） | `1024×576 × 124f`，20 步 | `35.71 GiB` | 全常驻零重载 | 较 `v0.4.0` 基线 **`2.18×`** |
@@ -74,6 +77,7 @@
 | **`2× 48 GB`（PP=2）** | `MAGI-2-114B NVFP4`（`magi2_dual_pp2_48g_stepcache.json`） | `896×512 × 125f` 音画 | `43.2 / 33.9 GiB` | `10.0 GiB` | **`2.41×`** |
 
 > \* 模拟显存上限条件下测得；`MAGI-2-114B` 完整 `540p` 生成需 `48 GB` 起。
+> **提示（`31 GiB RAM / 0 Swap` 跨家族内存归因实测，`RTX 4090 D`）**：3 轮同进程跨家族切换（`MiniMini-H3 → Hunyuan 1.5 → MiniMini-H3`）中 Python 对象均 `100%` GC（`weakref` 归零），但原生同进程 `Private_Dirty` RSS 仍滞留至 **`15.39 GiB`**（`MemAvailable` 跌至 `13.79 GiB`）；调用 `libc.malloc_trim(0)` 可压至 **`12.09 GiB`**（`MemAvailable 17.40 GiB`）；采用独立子进程 Worker 退出回收可将宿主 RSS 稳定压回 **`631 MiB`**（`cuda_alloc=0`，`MemAvailable 28.95 GiB`，多保住 `~14.8 GiB` 可用内存）。
 
 ---
 
@@ -84,7 +88,13 @@
 | **`MiniMini-H3-FL2VA`**（`uma_128g_h3_nvfp4_resident.json` / ComfyUI） | `1024×576 × 124f`，20 步 | 全组件常驻零 swap（冷加载 **`5.72×`**、RSS `-12.4 GiB`；热态 Stage-1 **`49×`**）；全叠加 + Fast 24L **`1.84×`** 端到端（`28.01 dB`，`MR=0.953`） |
 | **`MiniMini-H3-Ref2VA`** + **`Turbo-Fusion` 4 步 LoRA** | `1024×576 × 124f`，4 步 | **`259/259`** LoRA 键完整命中，音画保真 |
 | **`MiniMini-H3-Regen2K`**（无分块 `1080p` / 原生 `2K`） | `1080p` / `2560×1440`，3 步 | `SageFP8` 端到端 **`1.10×`**（Attention **`1.20–1.23×`**），中英日笔画锐利（`30.54–30.64 dB`） |
+| **`MiniMini-H3-FL2VA / Ref2VA NVFP4`**（`v0.7.0` · `DGX Spark GB10 sm_121`） | `832×480 × 124f` 音画，20 步（`121 GiB UMA`） | `SageFP8` 全程 **`706/706` 零回退**、`StepCache 6/20`（`2` 次音频否决）；`FL2VA` **`1.425×`** DiT / **`1.165×`** E2E（`337.28s → 289.40s`，`26.76 dB` PSNR，`14.56 GiB`）；`Ref2VA` 英文对白 `265.93s`（`RMS 0.1799`） |
+| **`MiniMini-H3 SVDQ v1.1` + `4 步 Turbo-Fusion LoRA`**（`v0.7.0` · `sm_121`） | `832×480`，4 步 | **`259/259`** LoRA 键零丢键，`distilled_short_step_guard`（`0/4` 跳步），`SageFP8 200/200` 零回退，`29.7s @ 11.80 GiB` |
+| **`Wan2.2-Fun-VACE-A14B W4A8`**（`v0.7.0` · `sm_121`） | 双专家音画/视频端到端 | `hi 63.0s @ 13.40 GiB`、`lo 126.8s @ 13.40 GiB`、FastVAE `5.40s`，总计 `330.4s` |
+| **`LTX-2.5 22B Mixed-W6W4`**（`v0.7.0` · `sm_121`） | 严格审计 + FastVAE 解码烟测 | `48` 块严格审计 `strict_ok=True`，FastVAE `3.96s @ 4.17 GiB` |
 | **`LingBot-30B`**（`uma_128g_moe_zero_swap_cache.json`） | `832×480 × 25f` | `6,144/6,144` 全专家零 Swap 常驻；三阶段 CLI 宿主峰值 `6.42 GiB` |
+
+> **UMA 已知边界说明**：在 `DGX Spark` 统一内存上，ComfyUI 原生 `mm.unload_all_models() -> .to("cpu")` 对大权重存在显著耗时（`clip_32b` `113.7–121.8s`、`wan_lo` `21.3–23.6s`），而仅跳过 `.to("cpu")`（`0.23s`）不会立即释放 `cuda_alloc` 引用；该行为计划在 **`v0.8`** 通过独立子进程 Worker 退出回收及专用 UMA 释放路径根治。
 
 ---
 
@@ -102,6 +112,6 @@
 | 模块 / 后端 / 模型 | `v0.7.0` 状态 | 说明与边界 |
 | :--- | :---: | :--- |
 | **CUDA（`sm_80+` / `sm_86` / `sm_89` / `sm_120` / `sm_121`）** | **主支持（生产可用）** | 完整端到端推理、`comfy_kitchen` 实时后端探测、CUDA OOM 自适应降块、与 `comfy_aimdo` 自动协同 |
-| **`LTX-2.5-22B`**（`Mixed-W6W4` / `INT8-ConvRot`） | **`16 GB` 与 `48 GB` 端到端已验** | `Mixed-W6W4` 已在 `16 GB` RTX 5060 Ti 通过 `1536×896 × 97f` 两阶段端到端（`111.42s`，VAE `8.63 GiB`）；`INT8-ConvRot` 已在 `48 GB` 通过 `768×512×49f` 音画端到端（`20.29 GiB`，`3.47 it/s`）与 `20 GB` 流式加卸载（`15.64 GiB`） |
+| **`LTX-2.5-22B`**（`Mixed-W6W4` / `INT8-ConvRot`） | **`16 GB` / `24 GB` / `48 GB` / `121 GiB UMA` 已验** | `Mixed-W6W4` 已在 `16 GB` RTX 5060 Ti 完成 `1536×896 × 97f` 两阶段端到端（`111.42s`，VAE `8.63 GiB`）及 `Spark UMA` 严格审计+FastVAE（`3.96s @ 4.17 GiB`）；`INT8-ConvRot` 已在 `24 GB` RTX 4090 D（`keep=35/48`，`17.65 GiB`，`0 Swap`）及 `48 GB`（`20.29 GiB`，`3.47 it/s`）通过端到端 |
 | **非 CUDA 加速卡（`ROCm` / `NPU` / `MPS` / `XPU`）** | **暂不可用（远期路线图）** | 仅保留 `DeviceRuntime` / `HostMemoryManager` / `KernelDispatcher` 抽象接口与探针 |
 | **`UlyssesSP`（`SP=2`，物理双 `48 GB`）** | **物理双卡 NCCL 已验** | 可整除与非整除序列数值误差均 `0.0`；无 P2P PCIe 实测加速 **`1.125×`**（`32k`）、**`1.431×`**（`65k`）、**`1.671×`**（`131k` tokens）；`StageRPC` `cuda:1↔cuda:0` 误差 `0.0` |

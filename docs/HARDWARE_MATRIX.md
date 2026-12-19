@@ -2,7 +2,7 @@
 
 **English** | [简体中文](HARDWARE_MATRIX_zh.md)
 
-This matrix summarizes verified **complete single-machine end-to-end generation workflows** (text/image encoding -> DiT denoising -> video/audio decode), peak VRAM/host-memory footprints, and relative speedups sorted strictly in ascending VRAM order (`10 GB -> 12 GB* -> 16 GB -> 20 GB -> 24 GB* -> 48 GB -> 128 GB+`). Single-module or load-only microbenchmarks are intentionally omitted.
+This matrix summarizes verified **complete single-machine end-to-end generation workflows** (text/image encoding -> DiT denoising -> video/audio decode), peak VRAM/host-memory footprints, and relative speedups sorted strictly in ascending VRAM order (`10 GB -> 12 GB* -> 16 GB -> 20 GB -> 24 GB -> 48 GB -> 128 GB+`). Single-module or load-only microbenchmarks are intentionally omitted.
 
 ---
 
@@ -60,10 +60,13 @@ This matrix summarizes verified **complete single-machine end-to-end generation 
 
 > All `10 GB` and `16 GB` workflows above (`MiniMini-H3`, `Wan2.2 A14B`, `HunyuanVideo 1.5`, `LingBot-30B`) also execute cleanly on `20 GB` GPUs with larger block residency (`Wan2.2` / `HunyuanVideo 1.5` automatically hand off to `comfy_aimdo` or run resident).
 
-### 24*–48 GB Single & Multi-GPU Workstations
+### 24–48 GB Single & Multi-GPU Workstations
 
 | GPU Tier | Model & Preset | Complete E2E Workload | Peak VRAM | Host Memory / Mode | Speedup & Status |
 | :--- | :--- | :--- | :---: | :--- | :--- |
+| **`24 GB` Physical** (`sm_89`, `RTX 4090 D`) | **`MiniMini-H3-FL2VA SVDQ v1.0`** (`v0.7.0` `SageFP8 + StepCache + FastVAEDecode`) | `832×480 × 124f` A+V, 20 steps (Scene D) | DiT **`13.29 GiB`**<br>VAE **`7.40 GiB`** | `VmHWM=23.33 GiB` (`31 GiB RAM / 0 Swap`); **first physical `sm_89 SageFP8` `755/755`, `0` fallbacks**, `StepCache 5/20` (`2` audio vetoes) | **`1.634×` DiT / `1.688×` VAE / `1.629×` E2E** (`121.84s → 74.81s`, `28.15 dB` PSNR, `aud_corr=0.979`) · **v0.7.0 Verified** |
+| **`24 GB` Physical** (`sm_89`, `RTX 4090 D`) | **`TriPrism` 8-Step** + **`Regen2K` 1080p 3-Step** | `960×544 × 73f` → `1920×1088 × 73f` A+V | TriPrism **`16.85 GiB`**<br>Regen2K **`15.77 GiB`** (VAE `10.06 GiB`) | `VmHWM=27.40 GiB`; `distilled_short_step_guard` (`0/8` skip), `SageFP8 400/400` + `150/150` (`0` fallbacks) | TriPrism `38.96s` / Regen2K `78.93s` + Fast24L VAE `6.53s` (`0` OOM retries) · **v0.7.0 Verified** |
+| **`24 GB` Physical** (`sm_89`, `RTX 4090 D`) | **`LTX-2.5 22B INT8-ConvRot`** | `768×448 × 65f`, 8 distilled steps (`Gemma4-12B`) | DiT **`17.65 GiB`**<br>VAE **`7.22 GiB`** | `orbit_streamer` auto `keep=35/48`, `VmHWM=24.19 GiB` (`0 Swap` safe) | DiT `35.52s` + FastVAE `1.72s` (`0` OOM retries) · **v0.7.0 Verified** |
 | **`24 GB*` Single** | Official `MiniMax-H3` `19.5G INT8` (auto-gated StepCache) | `1024×576 × 124f`, 20 steps | **`23.77 GiB`** | `25.57 GiB` | **E2E Verified\*** |
 | **`48 GB` Single** | `LTX-2.5-22B INT8-ConvRot` + `Gemma4-12B` | `768×512 × 49f @ 24 fps` + `48 kHz` audio (`8` distilled steps) | **`20.29 GiB`** | Resident `48/48` (`OrbitX2VLoadDiT(auto, -1)`), Stage-1 `15.79 GiB` | **E2E Verified** (`2.30s` denoise / `3.47 it/s`) |
 | **`48 GB` Single** | `MiniMini-H3-FL2VA` (Resident + `SageFP8 + StepCache + Fast 24L`) | `1024×576 × 124f`, 20 steps | `35.71 GiB` | Resident zero-reload | **`2.18×`** vs `v0.4.0` baseline |
@@ -74,6 +77,7 @@ This matrix summarizes verified **complete single-machine end-to-end generation 
 | **`2× 48 GB` (`PP=2`)** | `MAGI-2-114B NVFP4` (`magi2_dual_pp2_48g_stepcache.json`) | `896×512 × 125f` A+V | `43.2 / 33.9 GiB` | `10.0 GiB` | **`2.41×`** |
 
 > \* Measured under simulated VRAM cap (`MAGI-2-114B` requires `48 GB` for full `540p` generation).
+> **`31 GiB RAM / 0 Swap` Cross-Family Host RSS Note (`RTX 4090 D`)**: Across 3 sequential rounds (`MiniMini-H3 → Hunyuan 1.5 → MiniMini-H3`), Python `weakref`s reached `100%` GC in every mode, yet in-process `Private_Dirty` RSS remained **`15.39 GiB`** (`MemAvailable` dropped to `13.79 GiB`); `libc.malloc_trim(0)` capped RSS at **`12.09 GiB`** (`MemAvailable 17.40 GiB`); isolated subprocess worker exit restored host RSS to **`631 MiB`** (`cuda_alloc=0`, `MemAvailable 28.95 GiB`, reclaiming `~14.8 GiB`).
 
 ---
 
@@ -84,9 +88,14 @@ This matrix summarizes verified **complete single-machine end-to-end generation 
 | **`MiniMini-H3-FL2VA`** (`uma_128g_h3_nvfp4_resident.json` / ComfyUI) | `1024×576 × 124f`, 20 steps | Full zero-swap resident (`5.72×` cold load, `-12.4 GiB` RSS, `49×` warm Stage-1); Stacked + Fast 24L **`1.84×`** E2E (`28.01 dB`, `MR=0.953`) |
 | **`MiniMini-H3-Ref2VA`** + **`Turbo-Fusion` 4-Step LoRA** | `1024×576 × 124f`, 4 steps | **`259/259`** LoRA keys attached cleanly |
 | **`MiniMini-H3-Regen2K`** (Untiled `1080p` / Native `2K`) | `1080p` / `2560×1440`, 3 steps | Warm `SageFP8`: **`1.10×`** E2E vs SDPA (`1.20–1.23×` Attn, eliminates recompilation stalls) with crisp CJK signage (`30.54–30.64 dB`) |
+| **`MiniMini-H3-FL2VA / Ref2VA NVFP4`** (`v0.7.0`, `DGX Spark GB10 sm_121`) | `832×480 × 124f` A+V, 20 steps (`121 GiB UMA`) | `SageFP8` **`706/706` (`0` fallbacks)**, `StepCache 6/20` (`2` audio vetoes); `FL2VA` **`1.425×` DiT / `1.165×` E2E** (`337.28s → 289.40s`, `26.76 dB` PSNR, `14.56 GiB`); `Ref2VA` English dialogue `265.93s` (`RMS 0.1799`) |
+| **`MiniMini-H3 SVDQ v1.1` + `4-Step Turbo-Fusion LoRA`** (`v0.7.0`, `sm_121`) | `832×480`, 4 steps | **`259/259`** LoRA keys matched (`0` unmatched), `distilled_short_step_guard` (`0/4` skip), `SageFP8 200/200`, `29.7s @ 11.80 GiB` |
+| **`Wan2.2-Fun-VACE-A14B W4A8`** (`v0.7.0`, `sm_121`) | Dual-expert E2E | `hi 63.0s @ 13.40 GiB`, `lo 126.8s @ 13.40 GiB`, FastVAE `5.40s`, `330.4s` total |
+| **`LTX-2.5 22B Mixed-W6W4`** (`v0.7.0`, `sm_121`) | Strict audit + FastVAE smoke | `48` blocks `strict_ok=True`, FastVAE `3.96s @ 4.17 GiB` |
 | **`LingBot-30B`** (`uma_128g_moe_zero_swap_cache.json`) | `832×480 × 25f` | `6,144/6,144` experts zero-swap resident (`14/40` passes skipped); 3-stage CLI peak RSS `6.42 GiB` |
 
 > **Notes**: On unified-memory hosts, `orbit_x2v.uma` automatically activates `uma_resident` clamped to effective host RAM and `cgroup v2` headroom (disabling block offloading, pinned copies, `SequenceChunkedMLP`, and `Tiled VAE`).
+> **Known UMA Unload Boundary**: On `DGX Spark`, upstream ComfyUI `mm.unload_all_models() -> .to("cpu")` stalls/slows on large checkpoints (`clip_32b` `113.7–121.8s`, `wan_lo` `21.3–23.6s`), while merely skipping `.to("cpu")` (`0.23s`) leaves `cuda_alloc` retained; `v0.8` targets clean release via isolated subprocess workers and dedicated UMA disposal.
 
 ---
 
@@ -106,6 +115,6 @@ This matrix summarizes verified **complete single-machine end-to-end generation 
 | Backend / Subsystem / Model | Status in `v0.7.0` | Scope & Notes |
 | :--- | :---: | :--- |
 | **CUDA (`sm_80+` / `sm_86` / `sm_89` / `sm_120` / `sm_121`)** | **Supported (Primary)** | Full E2E execution, `comfy_kitchen` live backend probing, CUDA OOM adaptive block backoff, and `comfy_aimdo` collaboration |
-| **`LTX-2.5-22B`** (`Mixed-W6W4` / `INT8-ConvRot`) | **`16 GB` & `48 GB` E2E Verified** | `Mixed-W6W4` `1536×896×97f` 2-stage A+V E2E verified on `16 GB` (`111.42s`, VAE `8.63 GiB`); `INT8-ConvRot` `768×512×49f` A+V E2E verified on `48 GB` (`20.29 GiB`, `3.47 it/s`) + `20 GB` streamed load/unload (`15.64 GiB`) |
+| **`LTX-2.5-22B`** (`Mixed-W6W4` / `INT8-ConvRot`) | **`16 GB` / `24 GB` / `48 GB` / `121 GiB UMA` Verified** | `Mixed-W6W4` `1536×896×97f` 2-stage A+V E2E verified on `16 GB` (`111.42s`, VAE `8.63 GiB`) + `Spark UMA` strict audit/FastVAE (`3.96s @ 4.17 GiB`); `INT8-ConvRot` verified on `24 GB` RTX 4090 D (`keep=35/48`, `17.65 GiB`, `0 Swap`) and `48 GB` (`20.29 GiB`, `3.47 it/s`) |
 | **Non-CUDA (`ROCm` / `NPU` / `MPS` / `XPU`)** | **Unavailable (Roadmap)** | Standardized `DeviceRuntime` / `HostMemoryManager` / `KernelDispatcher` contracts only; live execution targets CUDA |
 | **`UlyssesSP` (`SP=2`, physical 2× `48 GB`)** | **2-GPU NCCL Verified** | Exact parity (`max_abs_diff=0.0`, incl. non-divisible seq); non-P2P PCIe scaling: **`1.125×`** (`32k`), **`1.431×`** (`65k`), **`1.671×`** (`131k` tokens); `StageRPC` `cuda:1↔cuda:0` `0.0` diff |
