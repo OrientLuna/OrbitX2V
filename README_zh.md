@@ -8,7 +8,7 @@
   <p><strong>在消费级显卡上运行视频与音视频生成模型。</strong></p>
 
   <p>
-    <a href="docs/RELEASE_NOTES_v0.9.0_zh.md">v0.9.0 (预发布)</a>
+    <a href="docs/RELEASE_NOTES_v0.9.0_zh.md">v0.9.0</a>
     &nbsp;·&nbsp;
     <a href="#quickstart">快速开始</a>
     &nbsp;·&nbsp;

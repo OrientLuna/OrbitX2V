@@ -2,7 +2,7 @@
 
 All notable changes to **OrbitX2V (`orbit-x2v`)** are documented in this file.
 
-## [0.9.0] - Unreleased (Pre-release)
+## [0.9.0] - 2026-12-20
 
 ### Added & Improved
 - **Sparse Attention Backends (`orbit_x2v/dense/fast_attention.py`, `orbit_x2v/kernels_vsa.py`)**: Integrated `Sol-Attn`, `SLA` (`kof=None`), and `VSA2` (`comfy_kitchen.sol_attn` / `vsa2_attn`) with `dense_blocks=(0, 1)` protection, `Path-1` VSA2 gate/sequence checks, refcounted `_orbit_bidx_tracker`, and unified `[orbit:perf]` telemetry. Verified `DiT only` (`832×480×124f`, 20 steps): `RTX 5060 Ti` `249.89 s → 117.05 s`, `RTX 4090 D` `89.35 s → 42.82 s`, `RTX 3080 20 GB` (harness) `571.79 s → 106.35 s` (sparse attention can change composition and motion trajectories).

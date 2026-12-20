@@ -8,7 +8,7 @@
   <p><strong>Run video and audio-video generation models on consumer GPUs.</strong></p>
 
   <p>
-    <a href="docs/RELEASE_NOTES_v0.9.0.md">v0.9.0 (pre-release)</a>
+    <a href="docs/RELEASE_NOTES_v0.9.0.md">v0.9.0</a>
     &nbsp;·&nbsp;
     <a href="#quickstart">Quick Start</a>
     &nbsp;·&nbsp;
