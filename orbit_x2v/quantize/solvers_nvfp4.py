@@ -124,6 +124,19 @@ def _quantize_vals_to_e2m1(vals: Any, pos_levels: Any) -> tuple[Any, Any]:
     return codes, decoded
 
 
+SUPPORTED_NVFP4_SCALE_RULES: tuple[str, ...] = ("standard", "four_over_six", "four_over_six_ulp")
+_E4M3_MAX_FINITE_BITS = 0x7E
+
+
+def _e4m3_ulp_neighbor(s_fp8: Any, delta: int) -> Any:
+    """Shift non-negative ``float8_e4m3fn`` values by ``delta`` finite ULP steps."""
+    import torch
+
+    raw = s_fp8.view(torch.uint8).to(torch.int32)
+    shifted = (raw + int(delta)).clamp(0, _E4M3_MAX_FINITE_BITS).to(torch.uint8)
+    return shifted.view(torch.float8_e4m3fn)
+
+
 def _pick_nvfp4_block_scale(
     group_w: Any,
     global_scale: Any,
@@ -133,9 +146,10 @@ def _pick_nvfp4_block_scale(
 ) -> tuple[Any, Any, Any, Any]:
     """Choose per-16-element ``float8_e4m3fn`` scale for ``group_w [N, 16]``.
 
-    When ``scale_rule="four_over_six"``, tests BOTH ``amax/6`` and ``amax/4`` AFTER
-    snapping each candidate scale to ``float8_e4m3fn`` (stored representation), picking
-    whichever produces lower squared reconstruction error in original weight space.
+    - ``"standard"``: ``amax / 6`` snapped to ``float8_e4m3fn``.
+    - ``"four_over_six"``: lower squared error of snapped ``amax / 6`` vs ``amax / 4``.
+    - ``"four_over_six_ulp"``: lower squared error across ``{amax/6, amax/4}`` and their
+      ``±1 ULP`` finite ``float8_e4m3fn`` neighbors (strictly preserves both original candidates).
 
     Returns ``(block_scale_fp8, codes_u8, decoded_f32, eff_scale_f32)``.
     """
@@ -144,9 +158,7 @@ def _pick_nvfp4_block_scale(
     g_s = global_scale.float().clamp(min=1e-12)
     amax = group_w.abs().amax(dim=-1, keepdim=True)  # [N, 1]
 
-    def _eval_div(divisor: float) -> tuple[Any, Any, Any, Any, Any]:
-        raw_s = (amax / (divisor * g_s)).clamp(max=F8_E4M3_MAX)
-        s_fp8 = raw_s.to(torch.float8_e4m3fn)
+    def _eval_fp8_scale(s_fp8: Any) -> tuple[Any, Any, Any, Any, Any]:
         zero_s = s_fp8.float() == 0.0
         eff_raw = s_fp8.float() * g_s
         eff_safe = torch.where(zero_s, torch.ones_like(eff_raw), eff_raw)
@@ -158,20 +170,37 @@ def _pick_nvfp4_block_scale(
         err = (dec - group_w).pow_(2).sum(dim=-1)
         return s_fp8.squeeze(-1), codes, dec, eff_raw.squeeze(-1), err
 
-    s6, c6, d6, e6, err6 = _eval_div(6.0)
+    s6_fp8 = (amax / (6.0 * g_s)).clamp(max=F8_E4M3_MAX).to(torch.float8_e4m3fn)
+    best_s, best_c, best_d, best_e, best_err = _eval_fp8_scale(s6_fp8)
     if scale_rule == "standard":
-        return s6, c6, d6, e6
+        return best_s, best_c, best_d, best_e
 
-    if scale_rule != "four_over_six":
-        raise ValueError(f"Unsupported NVFP4 scale_rule={scale_rule!r}; expected 'standard' or 'four_over_six'")
+    if scale_rule not in ("four_over_six", "four_over_six_ulp"):
+        raise ValueError(
+            f"Unsupported NVFP4 scale_rule={scale_rule!r}; expected one of {SUPPORTED_NVFP4_SCALE_RULES}"
+        )
 
-    s4, c4, d4, e4, err4 = _eval_div(4.0)
-    use4 = err4 < err6
-    s_best = torch.where(use4, s4, s6)
-    c_best = torch.where(use4.unsqueeze(-1), c4, c6)
-    d_best = torch.where(use4.unsqueeze(-1), d4, d6)
-    e_best = torch.where(use4, e4, e6)
-    return s_best, c_best, d_best, e_best
+    s4_fp8 = (amax / (4.0 * g_s)).clamp(max=F8_E4M3_MAX).to(torch.float8_e4m3fn)
+    cand_list = [s4_fp8]
+    if scale_rule == "four_over_six_ulp":
+        cand_list.extend(
+            [
+                _e4m3_ulp_neighbor(s6_fp8, -1),
+                _e4m3_ulp_neighbor(s6_fp8, 1),
+                _e4m3_ulp_neighbor(s4_fp8, -1),
+                _e4m3_ulp_neighbor(s4_fp8, 1),
+            ]
+        )
+
+    for c_fp8 in cand_list:
+        cs, cc, cd, ce, cerr = _eval_fp8_scale(c_fp8)
+        better = cerr < best_err
+        best_err = torch.where(better, cerr, best_err)
+        best_s = torch.where(better, cs, best_s)
+        best_c = torch.where(better.unsqueeze(-1), cc, best_c)
+        best_d = torch.where(better.unsqueeze(-1), cd, best_d)
+        best_e = torch.where(better, ce, best_e)
+    return best_s, best_c, best_d, best_e
 
 
 def _original_basis_reverse_cholesky(
@@ -267,8 +296,13 @@ def run_nvfp4_panel_ldlq(
     scale_rule: str = "four_over_six",
     panel_size: int = 128,
     run_dev: Any,
+    group_perm: Any = None,
 ) -> tuple[Any, Any, Any, Any]:
     """Run original-basis panel-blocked LDLQ on NVFP4 E2M1 using exact decoded feedback.
+
+    If ``group_perm`` (1-D index tensor over 16-column micro-block groups) is provided,
+    ``w_cpu`` and ``u_mat`` must already be in permuted group order; codes, block scales,
+    and reconstructed weights are unpermuted back to original column order before packing.
 
     Returns ``(packed_u8_cpu, blocked_scale_fp8_cpu, global_scale_f32_cpu, w_hat_f32_cpu)``.
     """
@@ -333,9 +367,22 @@ def run_nvfp4_panel_ldlq(
                         del cross
             del u_panel, wp, errors_t, codes_t, qhat_t
 
-        packed_u8 = pack_e2m1_nibbles(codes_all.cpu())
-        blocked_s = to_blocked_scale_layout(bscale_raw.cpu())
-        return packed_u8, blocked_s, global_scale.detach().cpu().reshape(()), w_hat.cpu()
+        codes_cpu = codes_all.cpu()
+        bscale_cpu = bscale_raw.cpu()
+        w_hat_cpu = w_hat.cpu()
+        if group_perm is not None:
+            inv_g = torch.argsort(group_perm.detach().cpu())
+            inv_c = (
+                inv_g.unsqueeze(-1) * NVFP4_GROUP_SIZE
+                + torch.arange(NVFP4_GROUP_SIZE, dtype=inv_g.dtype)
+            ).reshape(-1)
+            codes_cpu = codes_cpu[:, inv_c].contiguous()
+            bscale_cpu = bscale_cpu[:, inv_g].contiguous()
+            w_hat_cpu = w_hat_cpu[:, inv_c].contiguous()
+
+        packed_u8 = pack_e2m1_nibbles(codes_cpu)
+        blocked_s = to_blocked_scale_layout(bscale_cpu)
+        return packed_u8, blocked_s, global_scale.detach().cpu().reshape(()), w_hat_cpu
 
 
 def _nvfp4_emit(
@@ -364,24 +411,29 @@ def _nvfp4_emit(
 
 
 class NVFP4RTNSolver:
-    """Native stock-ComfyUI NVFP4 RTN solver supporting ``standard`` or ``four_over_six`` block scales."""
+    """Native stock-ComfyUI row-chunked NVFP4 RTN solver with ``standard`` / ``four_over_six`` / ``four_over_six_ulp``."""
 
     name = "nvfp4_rtn"
-    version = "1.0.0"
+    version = "1.1.0"
     requires_hessian = False
     supported_formats: tuple[str, ...] = ("nvfp4",)
 
-    def __init__(self, *, scale_rule: str = "four_over_six") -> None:
-        if scale_rule not in ("standard", "four_over_six"):
-            raise ValueError(f"Unsupported NVFP4 scale_rule={scale_rule!r}")
+    def __init__(self, *, scale_rule: str = "four_over_six", row_chunk: int = 1024) -> None:
+        if scale_rule not in SUPPORTED_NVFP4_SCALE_RULES:
+            raise ValueError(
+                f"Unsupported NVFP4 scale_rule={scale_rule!r}; expected one of {SUPPORTED_NVFP4_SCALE_RULES}"
+            )
         self.scale_rule = scale_rule
+        self.row_chunk = max(1, int(row_chunk))
 
     def plan(self, layer: LayerDescriptor, target: TargetSpec, budget: MemoryBudget) -> SolvePlan:
         if target.fmt != "nvfp4":
             raise ValueError(f"{self.name} only supports format 'nvfp4', got {target.fmt!r}")
         if layer.in_features % NVFP4_GROUP_SIZE != 0:
             raise ValueError(f"Layer {layer.name}: in_features={layer.in_features} not divisible by 16")
-        est_vram = 4 * layer.num_elements * 4 + (64 << 20)
+        chunk_rows = min(int(layer.out_features), self.row_chunk)
+        # Account for searchsorted's 3 live int64 tensors (24 B/el) + FP32 candidates/outputs.
+        est_vram = chunk_rows * int(layer.in_features) * 48 + (64 << 20)
         run_dev = "cuda" if (budget.usable_vram_bytes > 0 and est_vram <= budget.usable_vram_bytes) else "cpu"
         return SolvePlan(
             layer=layer,
@@ -393,9 +445,9 @@ class NVFP4RTNSolver:
             factor_device="cpu",
             run_device=run_dev,
             estimated_vram_bytes=est_vram if run_dev == "cuda" else 0,
-            estimated_ram_bytes=layer.num_elements * 4 + (64 << 20),
+            estimated_ram_bytes=layer.num_elements * 4 + chunk_rows * int(layer.in_features) * 48 + (64 << 20),
             basis="original",
-            notes=f"scale_rule={self.scale_rule}",
+            notes=f"scale_rule={self.scale_rule}, row_chunk={chunk_rows}",
         )
 
     def solve(
@@ -407,29 +459,50 @@ class NVFP4RTNSolver:
     ) -> SolveReport:
         del stats
         import torch
-        from .math_convrot import compute_sqnr_db
 
         t0 = time.perf_counter()
         use_cuda = torch.cuda.is_available() and plan.run_device == "cuda"
         dev = torch.device("cuda", torch.cuda.current_device()) if use_cuda else torch.device("cpu")
         with torch.no_grad():
-            w = weights.detach().to(device=dev, dtype=torch.float32)
-            n, k = int(w.shape[0]), int(w.shape[1])
+            w_cpu = weights.detach().to(device="cpu", dtype=torch.float32)
+            n, k = int(w_cpu.shape[0]), int(w_cpu.shape[1])
             groups = k // NVFP4_GROUP_SIZE
-            global_scale = (w.abs().amax() / (F8_E4M3_MAX * F4_E2M1_MAX)).clamp(min=1e-12)
+            # Pass 1: unique global scale over the entire matrix (chunk-invariant).
+            amax_all = 0.0
+            for r0 in range(0, n, self.row_chunk):
+                r1 = min(r0 + self.row_chunk, n)
+                val = float(w_cpu[r0:r1].abs().amax().item())
+                if val > amax_all:
+                    amax_all = val
+            global_scale_cpu = torch.tensor(amax_all / (F8_E4M3_MAX * F4_E2M1_MAX), dtype=torch.float32).clamp(min=1e-12)
+            global_scale_dev = global_scale_cpu.to(device=dev)
             pos_levels = torch.tensor(_E2M1_POS_LEVELS, dtype=torch.float32, device=dev)
 
-            gw = w.reshape(n * groups, NVFP4_GROUP_SIZE)
-            s_fp8, c_u8, dec, _eff = _pick_nvfp4_block_scale(
-                gw, global_scale, pos_levels, scale_rule=self.scale_rule
-            )
-            w_hat = dec.reshape(n, k)
-            sqnr_db = compute_sqnr_db(w, w_hat)
-            packed_u8 = pack_e2m1_nibbles(c_u8.reshape(n, k).cpu())
-            blocked_s = to_blocked_scale_layout(s_fp8.reshape(n, groups).cpu())
-            gs_cpu = global_scale.detach().cpu().reshape(())
+            packed_u8 = torch.empty((n, k // 2), dtype=torch.uint8)
+            bscale_raw = torch.empty((n, groups), dtype=torch.float8_e4m3fn)
+            sig_sum = 0.0
+            err_sum = 0.0
 
-        _nvfp4_emit(plan, sink, packed_u8, blocked_s, gs_cpu, sqnr_db)
+            # Pass 2: row-chunked quantization with exact FP64 SQNR accumulation.
+            for r0 in range(0, n, self.row_chunk):
+                r1 = min(r0 + self.row_chunk, n)
+                rc = r1 - r0
+                wc = w_cpu[r0:r1].to(device=dev, dtype=torch.float32)
+                gw = wc.reshape(rc * groups, NVFP4_GROUP_SIZE)
+                s_fp8, c_u8, dec, _eff = _pick_nvfp4_block_scale(
+                    gw, global_scale_dev, pos_levels, scale_rule=self.scale_rule
+                )
+                w_hat_c = dec.reshape(rc, k)
+                sig_sum += float(wc.double().square().sum().item())
+                err_sum += float((wc - w_hat_c).double().square().sum().item())
+                packed_u8[r0:r1] = pack_e2m1_nibbles(c_u8.reshape(rc, k).cpu())
+                bscale_raw[r0:r1] = s_fp8.reshape(rc, groups).cpu()
+                del wc, gw, s_fp8, c_u8, dec, w_hat_c
+
+            blocked_s = to_blocked_scale_layout(bscale_raw)
+            sqnr_db = (0.0 if sig_sum <= 0.0 else (math.inf if err_sum <= 0.0 else -10.0 * math.log10(err_sum / sig_sum)))
+
+        _nvfp4_emit(plan, sink, packed_u8, blocked_s, global_scale_cpu.reshape(()), sqnr_db)
         return SolveReport(
             layer_name=plan.layer.name,
             solver_name=self.name,
@@ -440,7 +513,7 @@ class NVFP4RTNSolver:
             factor_device="cpu",
             run_device=dev.type,
             panel_size=plan.panel_size,
-            extra={"scale_rule": self.scale_rule},
+            extra={"scale_rule": self.scale_rule, "row_chunk": self.row_chunk},
         )
 
 
@@ -448,14 +521,24 @@ class NVFP4LDLQSolver:
     """Original-basis panel-blocked LDLQ solver exporting stock-ComfyUI NVFP4 (zero SVDQ bypass)."""
 
     name = "nvfp4_ldlq"
-    version = "1.0.0"
+    version = "1.1.0"
     requires_hessian = True
     supported_formats: tuple[str, ...] = ("nvfp4",)
 
-    def __init__(self, *, scale_rule: str = "four_over_six") -> None:
-        if scale_rule not in ("standard", "four_over_six"):
-            raise ValueError(f"Unsupported NVFP4 scale_rule={scale_rule!r}")
+    def __init__(
+        self,
+        *,
+        scale_rule: str = "four_over_six",
+        group_act_order: bool = False,
+        zero_dead_channels: bool = True,
+    ) -> None:
+        if scale_rule not in SUPPORTED_NVFP4_SCALE_RULES:
+            raise ValueError(
+                f"Unsupported NVFP4 scale_rule={scale_rule!r}; expected one of {SUPPORTED_NVFP4_SCALE_RULES}"
+            )
         self.scale_rule = scale_rule
+        self.group_act_order = bool(group_act_order)
+        self.zero_dead_channels = bool(zero_dead_channels)
 
     def plan(self, layer: LayerDescriptor, target: TargetSpec, budget: MemoryBudget) -> SolvePlan:
         if target.fmt != "nvfp4":
@@ -482,7 +565,7 @@ class NVFP4LDLQSolver:
             estimated_vram_bytes=max(factor_peak if factor_dev == "cuda" else 0, panel_bytes if run_dev == "cuda" else 0),
             estimated_ram_bytes=k * k * 8 + n * k * 4 + (256 << 20),
             basis="original",
-            notes=f"scale_rule={self.scale_rule}, damp={target.damp}",
+            notes=f"scale_rule={self.scale_rule}, group_act_order={self.group_act_order}, damp={target.damp}",
         )
 
     def solve(
@@ -506,13 +589,44 @@ class NVFP4LDLQSolver:
             if (torch.cuda.is_available() and plan.factor_device == "cuda")
             else torch.device("cpu")
         )
+        w_cpu = weights.detach().to(device="cpu", dtype=torch.float32)
+        k = int(w_cpu.shape[1])
+
         u_cached = stats.extra.get("u_cached") if stats.extra else None
+        group_perm = None
         if u_cached is not None:
-            u_mat, dead_mask = u_cached
+            if not isinstance(u_cached, dict):
+                raise ValueError(
+                    f"u_cached for {plan.layer.name!r} must be a metadata-tagged dict {{'u', 'dead', 'meta'}}"
+                )
+            meta = u_cached.get("meta") or {}
+            expected = {
+                "basis": "original",
+                "k": k,
+                "damp": float(plan.target.damp),
+                "group_act_order": self.group_act_order,
+            }
+            for mk, mv in expected.items():
+                if meta.get(mk) != mv:
+                    raise ValueError(
+                        f"u_cached metadata mismatch for {plan.layer.name!r}: {mk}={meta.get(mk)!r} != {mv!r}"
+                    )
+            u_mat, dead_mask = u_cached["u"], u_cached.get("dead")
+            group_perm = meta.get("group_perm")
         else:
-            keep_on_gpu = use_cuda and (stats.matrix.numel() * 8 + (512 << 20) <= torch.cuda.mem_get_info(run_dev)[0])
+            h_mat = stats.matrix
+            if self.group_act_order:
+                n_groups = k // NVFP4_GROUP_SIZE
+                g_diag = h_mat.detach().to(device="cpu", dtype=torch.float64).diagonal().reshape(n_groups, NVFP4_GROUP_SIZE).sum(dim=1)
+                group_perm = torch.argsort(g_diag, descending=True)
+                col_perm = (
+                    group_perm.unsqueeze(-1) * NVFP4_GROUP_SIZE
+                    + torch.arange(NVFP4_GROUP_SIZE, dtype=group_perm.dtype)
+                ).reshape(-1)
+                h_mat = h_mat.detach().cpu()[col_perm][:, col_perm].contiguous()
+            keep_on_gpu = use_cuda and (h_mat.numel() * 8 + (512 << 20) <= torch.cuda.mem_get_info(run_dev)[0])
             u_mat, dead_mask = _original_basis_reverse_cholesky(
-                stats.matrix,
+                h_mat,
                 damp=plan.target.damp,
                 out_dtype=torch.float32 if keep_on_gpu else torch.float64,
                 keep_on_gpu=keep_on_gpu,
@@ -520,13 +634,25 @@ class NVFP4LDLQSolver:
             )
 
         dead_count = int(dead_mask.sum().item()) if dead_mask is not None else 0
-        w_cpu = weights.detach().to(device="cpu", dtype=torch.float32)
+        w_work = w_cpu
+        if group_perm is not None:
+            col_perm = (
+                group_perm.detach().cpu().unsqueeze(-1) * NVFP4_GROUP_SIZE
+                + torch.arange(NVFP4_GROUP_SIZE, dtype=group_perm.dtype)
+            ).reshape(-1)
+            w_work = w_cpu[:, col_perm].contiguous()
+        if self.zero_dead_channels and dead_count > 0 and dead_mask is not None:
+            if w_work is w_cpu:
+                w_work = w_cpu.clone()
+            w_work[:, dead_mask.to(device="cpu", dtype=torch.bool)] = 0.0
+
         packed_u8, blocked_s, gs_cpu, w_hat = run_nvfp4_panel_ldlq(
-            w_cpu,
+            w_work,
             u_mat,
             scale_rule=self.scale_rule,
             panel_size=plan.panel_size,
             run_dev=run_dev,
+            group_perm=group_perm,
         )
         sqnr_db = compute_sqnr_db(w_cpu, w_hat)
         _nvfp4_emit(plan, sink, packed_u8, blocked_s, gs_cpu, sqnr_db)
@@ -542,7 +668,11 @@ class NVFP4LDLQSolver:
             factor_device=factor_dev.type,
             run_device=run_dev.type,
             panel_size=plan.panel_size,
-            extra={"scale_rule": self.scale_rule},
+            extra={
+                "scale_rule": self.scale_rule,
+                "group_act_order": self.group_act_order,
+                "zero_dead_channels": self.zero_dead_channels,
+            },
         )
 
 

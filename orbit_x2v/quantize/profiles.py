@@ -187,7 +187,8 @@ def discover_model_layers(
                 continue
             m = m_d or m_s
             assert m is not None
-            b_idx = int(m.group(1))
+            section = "double_blocks" if m_d else "single_blocks"
+            local_idx = int(m.group(1))
             sub = m.group(2)
             layers.append(
                 LayerDescriptor(
@@ -195,11 +196,43 @@ def discover_model_layers(
                     out_features=out_f,
                     in_features=in_f,
                     source_dtype=source_dtype,
-                    block_idx=b_idx,
+                    block_idx=local_idx,
                     modality=_hy_modality(sub),
                     shared_input_group=None,
+                    extra={"section": section, "local_block_idx": local_idx},
                 )
             )
+
+    if family == "hunyuan15" and layers:
+        # Assign monotonic execution-order global block_idx across double_blocks -> single_blocks
+        # so scheduling, edge/tail W6 selection, and resume shards never collide.
+        double_locals = sorted(
+            {int(l.extra["local_block_idx"]) for l in layers if l.extra.get("section") == "double_blocks"}
+        )
+        single_locals = sorted(
+            {int(l.extra["local_block_idx"]) for l in layers if l.extra.get("section") == "single_blocks"}
+        )
+        d_map = {loc: idx for idx, loc in enumerate(double_locals)}
+        offset = len(double_locals)
+        s_map = {loc: offset + idx for idx, loc in enumerate(single_locals)}
+        remapped: list[LayerDescriptor] = []
+        for l in layers:
+            sec = l.extra.get("section")
+            loc = int(l.extra["local_block_idx"])
+            g_idx = d_map[loc] if sec == "double_blocks" else s_map[loc]
+            remapped.append(
+                LayerDescriptor(
+                    name=l.name,
+                    out_features=l.out_features,
+                    in_features=l.in_features,
+                    source_dtype=l.source_dtype,
+                    block_idx=g_idx,
+                    modality=l.modality,
+                    shared_input_group=l.shared_input_group,
+                    extra={**l.extra, "global_block_idx": g_idx},
+                )
+            )
+        layers = remapped
 
     layers.sort(key=lambda x: (x.block_idx if x.block_idx is not None else -1, x.name))
     return family, key_prefix, layers

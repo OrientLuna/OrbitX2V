@@ -129,6 +129,8 @@ def _select_solver_for_target(
     w6_solver: QuantSolver | None = None,
     nvfp4_solver: QuantSolver | None = None,
     scale_rule: str = "four_over_six",
+    group_act_order: bool = False,
+    zero_dead_channels: bool = True,
 ) -> QuantSolver:
     supported = tuple(getattr(primary_solver, "supported_formats", ()))
     if not supported or target.fmt in supported:
@@ -136,10 +138,21 @@ def _select_solver_for_target(
     if target.fmt == "nvfp4":
         if nvfp4_solver is not None:
             return nvfp4_solver
-        return get_solver("nvfp4_ldlq" if primary_solver.requires_hessian else "nvfp4_rtn", scale_rule=scale_rule)
+        if primary_solver.requires_hessian:
+            return get_solver(
+                "nvfp4_ldlq",
+                scale_rule=scale_rule,
+                group_act_order=group_act_order,
+                zero_dead_channels=zero_dead_channels,
+            )
+        return get_solver("nvfp4_rtn", scale_rule=scale_rule)
     if w6_solver is not None:
         return w6_solver
-    return get_solver("convrot_ldlq" if primary_solver.requires_hessian else "rtn")
+    return (
+        get_solver("convrot_ldlq", zero_dead_channels=zero_dead_channels)
+        if primary_solver.requires_hessian
+        else get_solver("rtn")
+    )
 
 
 def estimate_quantize_plan(
@@ -388,6 +401,8 @@ class StreamingBlockQuantizer:
         w6_solver: QuantSolver | None = None,
         nvfp4_solver: QuantSolver | None = None,
         scale_rule: str = "four_over_six",
+        group_act_order: bool = False,
+        zero_dead_channels: bool = True,
         group_size: int = 16,
         convrot_groupsize: int = 256,
         damp: float = 0.01,
@@ -403,6 +418,8 @@ class StreamingBlockQuantizer:
         self.w6_solver = w6_solver
         self.nvfp4_solver = nvfp4_solver
         self.scale_rule = str(scale_rule)
+        self.group_act_order = bool(group_act_order)
+        self.zero_dead_channels = bool(zero_dead_channels)
         self.group_size = int(group_size)
         self.convrot_groupsize = int(convrot_groupsize)
         self.damp = float(damp)
@@ -469,11 +486,15 @@ class StreamingBlockQuantizer:
                     w6_solver=self.w6_solver,
                     nvfp4_solver=self.nvfp4_solver,
                     scale_rule=self.scale_rule,
+                    group_act_order=self.group_act_order,
+                    zero_dead_channels=self.zero_dead_channels,
                 )
                 effective_solvers[tgt.fmt] = {
                     "name": aslv.name,
                     "version": aslv.version,
                     "scale_rule": getattr(aslv, "scale_rule", None),
+                    "group_act_order": getattr(aslv, "group_act_order", None),
+                    "zero_dead_channels": getattr(aslv, "zero_dead_channels", None),
                 }
 
         target_sig = {
@@ -546,8 +567,8 @@ class StreamingBlockQuantizer:
                     layer_reports: list[dict[str, Any]] = []
                     collector = MemoryCollectingSink() if journal is not None else None
                     active_sink = collector if collector is not None else sink
-                    # Shared-input Cholesky U cache keyed by (shared_input_group, basis, convrot_gs).
-                    u_cache: dict[tuple[str, bool, int], tuple[Any, Any]] = {}
+                    # Shared-input Cholesky U cache keyed by (shared_input_group, use_rot, convrot_gs, damp, group_act_order).
+                    u_cache: dict[tuple[str, bool, int, float, bool], dict[str, Any]] = {}
 
                     for l in b_layers:
                         target = _resolve_target_for_layer(
@@ -568,6 +589,8 @@ class StreamingBlockQuantizer:
                             w6_solver=self.w6_solver,
                             nvfp4_solver=self.nvfp4_solver,
                             scale_rule=self.scale_rule,
+                            group_act_order=self.group_act_order,
+                            zero_dead_channels=self.zero_dead_channels,
                         )
                         try:
                             sp = active_solver.plan(l, target, self.budget)
@@ -588,7 +611,14 @@ class StreamingBlockQuantizer:
                             and "u_cached" not in (l_stats.extra or {})
                         ):
                             use_rot = active_solver.name == "convrot_ldlq"
-                            ckey = (l.shared_input_group, use_rot, target.convrot_groupsize if use_rot else 0)
+                            g_ao = bool(getattr(active_solver, "group_act_order", False)) if not use_rot else False
+                            ckey = (
+                                l.shared_input_group,
+                                use_rot,
+                                target.convrot_groupsize if use_rot else 0,
+                                float(target.damp),
+                                g_ao,
+                            )
                             if ckey not in u_cache:
                                 fdev = (
                                     torch.device("cuda", torch.cuda.current_device())
@@ -596,7 +626,7 @@ class StreamingBlockQuantizer:
                                     else torch.device("cpu")
                                 )
                                 if use_rot:
-                                    u_cache[ckey] = convrot_reverse_cholesky(
+                                    u_m, d_m = convrot_reverse_cholesky(
                                         l_stats.matrix,
                                         damp=target.damp,
                                         group_size=target.convrot_groupsize,
@@ -604,14 +634,43 @@ class StreamingBlockQuantizer:
                                         keep_on_gpu=False,
                                         device=fdev,
                                     )
+                                    u_cache[ckey] = {
+                                        "u": u_m,
+                                        "dead": d_m,
+                                        "meta": {
+                                            "basis": "convrot",
+                                            "convrot_groupsize": int(target.convrot_groupsize),
+                                            "k": int(l.in_features),
+                                            "damp": float(target.damp),
+                                        },
+                                    }
                                 else:
-                                    u_cache[ckey] = _original_basis_reverse_cholesky(
-                                        l_stats.matrix,
+                                    g_perm = None
+                                    h_mat = l_stats.matrix
+                                    if g_ao:
+                                        ng = int(l.in_features) // 16
+                                        gd = h_mat.detach().to(device="cpu", dtype=torch.float64).diagonal().reshape(ng, 16).sum(dim=1)
+                                        g_perm = torch.argsort(gd, descending=True)
+                                        cp = (g_perm.unsqueeze(-1) * 16 + torch.arange(16, dtype=g_perm.dtype)).reshape(-1)
+                                        h_mat = h_mat.detach().cpu()[cp][:, cp].contiguous()
+                                    u_m, d_m = _original_basis_reverse_cholesky(
+                                        h_mat,
                                         damp=target.damp,
                                         out_dtype=torch.float64,
                                         keep_on_gpu=False,
                                         device=fdev,
                                     )
+                                    u_cache[ckey] = {
+                                        "u": u_m,
+                                        "dead": d_m,
+                                        "meta": {
+                                            "basis": "original",
+                                            "k": int(l.in_features),
+                                            "damp": float(target.damp),
+                                            "group_act_order": g_ao,
+                                            "group_perm": g_perm,
+                                        },
+                                    }
                             l_stats = HessianStats(
                                 matrix=l_stats.matrix,
                                 n_tokens=l_stats.n_tokens,
@@ -861,12 +920,12 @@ def verify_quantized_checkpoint(
                     try:
                         from comfy_kitchen.tensor import AsymW4A8Int8Layout
                     except ImportError:
-                        from comfy_kitchen.tensor.w4a8_packed import _unpack_codes
+                        from .math_convrot import unpack_w4a8_codes
 
                         lv, _ = default_asym_codebook(bits, device="cpu")
                         if cb is not None:
                             lv = cb.float()
-                        u_codes = _unpack_codes(qdata, in_f, bits)
+                        u_codes = unpack_w4a8_codes(qdata, in_f, bits)
                         w_dec = dequantize_grouped_w4a8_reference(
                             u_codes, sr, sch, lv, bits=bits, group_size=gs, convrot_groupsize=cgs
                         )
@@ -1022,10 +1081,11 @@ def compute_layer_w4_w6_sensitivity(
             we = float((d_t * d_t).sum(dtype=torch.float64).item())
             return he, we
 
-        err_w4, mse_w4 = _h_err(4)
-        err_w6, mse_w6 = _h_err(6)
+        err_w4, sse_w4 = _h_err(4)
+        err_w6, sse_w6 = _h_err(6)
         del h_t
 
+    numel = max(1, int(layer.num_elements))
     return {
         "layer_name": layer.name,
         "block_idx": layer.block_idx,
@@ -1033,8 +1093,10 @@ def compute_layer_w4_w6_sensitivity(
         "num_elements": layer.num_elements,
         "err_w4": err_w4,
         "err_w6": err_w6,
-        "mse_w4": mse_w4,
-        "mse_w6": mse_w6,
+        "sse_w4": sse_w4,
+        "sse_w6": sse_w6,
+        "mse_w4": sse_w4 / float(numel),
+        "mse_w6": sse_w6 / float(numel),
         "extra_bytes": estimate_w6_extra_bytes(layer.num_elements),
     }
 

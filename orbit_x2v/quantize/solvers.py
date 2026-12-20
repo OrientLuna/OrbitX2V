@@ -62,9 +62,12 @@ class ConvRotLDLQSolver:
     """ConvRot Regular-Hadamard panel-blocked LDLQ solver exporting stock ComfyUI W*A8."""
 
     name = "convrot_ldlq"
-    version = "1.0.0"
+    version = "1.1.0"
     requires_hessian = True
     supported_formats: tuple[str, ...] = GROUPED_W_A8_FORMATS
+
+    def __init__(self, *, zero_dead_channels: bool = True) -> None:
+        self.zero_dead_channels = bool(zero_dead_channels)
 
     def plan(self, layer: LayerDescriptor, target: TargetSpec, budget: MemoryBudget) -> SolvePlan:
         if target.fmt not in self.supported_formats:
@@ -138,7 +141,24 @@ class ConvRotLDLQSolver:
 
         u_cached = stats.extra.get("u_cached") if (stats is not None and stats.extra) else None
         if u_cached is not None:
-            u_mat, dead_mask = u_cached
+            if isinstance(u_cached, dict):
+                meta = u_cached.get("meta") or {}
+                expected = {
+                    "basis": "convrot",
+                    "convrot_groupsize": int(target.convrot_groupsize),
+                    "k": int(w_cpu.shape[1]),
+                    "damp": float(target.damp),
+                }
+                for mk, mv in expected.items():
+                    if meta.get(mk) != mv:
+                        raise ValueError(
+                            f"u_cached metadata mismatch for {plan.layer.name!r}: {mk}={meta.get(mk)!r} != {mv!r}"
+                        )
+                u_mat, dead_mask = u_cached["u"], u_cached.get("dead")
+            else:
+                raise ValueError(
+                    f"u_cached for {plan.layer.name!r} must be a metadata-tagged dict {{'u', 'dead', 'meta'}}"
+                )
         else:
             assert stats is not None
             keep_on_gpu = use_cuda and (
@@ -158,7 +178,16 @@ class ConvRotLDLQSolver:
 
         with torch.no_grad():
             h_reg = regular_hadamard(target.convrot_groupsize, dtype=torch.float32, device="cpu")
-            w_rot_cpu = convrot_rotate_cols(w_cpu, h_reg, target.convrot_groupsize)
+            w_in_cpu = w_cpu
+            if self.zero_dead_channels and dead_count > 0 and dead_mask is not None:
+                w_in_cpu = w_cpu.clone()
+                w_in_cpu[:, dead_mask.to(device="cpu", dtype=torch.bool)] = 0.0
+            w_rot_cpu = convrot_rotate_cols(w_in_cpu, h_reg, target.convrot_groupsize)
+            ref_rot_cpu = (
+                convrot_rotate_cols(w_cpu, h_reg, target.convrot_groupsize)
+                if (w_in_cpu is not w_cpu)
+                else w_rot_cpu
+            )
             level_table_cpu, cb_cpu = default_asym_codebook(bits, device="cpu")
 
             unsigned_cpu, s_rel_cpu, s_ch_cpu, q_rot_hat_cpu = run_grouped_w4a8_panel_ldlq(
@@ -170,7 +199,7 @@ class ConvRotLDLQSolver:
                 panel_size=plan.panel_size,
                 run_dev=run_dev,
             )
-            sqnr_db = compute_sqnr_db(w_rot_cpu, q_rot_hat_cpu)
+            sqnr_db = compute_sqnr_db(ref_rot_cpu, q_rot_hat_cpu)
             qdata_i8 = pack_w4a8_codes(unsigned_cpu, bits)
 
         tensors: dict[str, Any] = {
@@ -204,6 +233,7 @@ class ConvRotLDLQSolver:
             factor_device=factor_dev.type,
             run_device=run_dev.type,
             panel_size=plan.panel_size,
+            extra={"zero_dead_channels": self.zero_dead_channels},
         )
 
 

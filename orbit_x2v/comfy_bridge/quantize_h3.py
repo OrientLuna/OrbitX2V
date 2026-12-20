@@ -324,6 +324,8 @@ def run_h3_streaming_ldlq(
     solver_name: str = "convrot_ldlq",
     target_format: str = "w4a8",
     scale_rule: str = "four_over_six",
+    group_act_order: bool = False,
+    zero_dead_channels: bool = True,
     steps_per_scene: int = 4,
     w6_edge: int = 2,
     w6_tail: int = 10,
@@ -464,12 +466,19 @@ def run_h3_streaming_ldlq(
             _load_block_weights(sf_handle, all_keys, b_idx, blk, key_prefix=key_prefix)
             accums: dict[str, HessianAccumulator] = {}
             hooks = []
+            # Budget-check simultaneous Hessian accumulator footprint; spill to CPU on tight VRAM cards.
+            total_acc_bytes = sum(4 * int(ld.in_features) * int(ld.in_features) for ld in b_layers)
+            acc_dev = (
+                "cuda"
+                if (torch.cuda.is_available() and total_acc_bytes + (1536 << 20) <= int(max_vram_gib * (1024**3)))
+                else "cpu"
+            )
             for ld in b_layers:
                 sub_path = ld.name.split(f"blocks.{b_idx}.", 1)[-1]
                 mod = blk
                 for part in sub_path.split("."):
                     mod = getattr(mod, part)
-                acc = HessianAccumulator(ld.in_features, device="cuda", chunk_size=4096)
+                acc = HessianAccumulator(ld.in_features, device=acc_dev, chunk_size=4096)
                 accums[ld.name] = acc
 
                 def _make_hook(a: HessianAccumulator):
@@ -506,9 +515,24 @@ def run_h3_streaming_ldlq(
             return out_stats
 
         s_key = str(solver_name).strip().lower()
-        solver_kwargs = {"scale_rule": scale_rule} if s_key in ("nvfp4_rtn", "nvfp4_ldlq") else {}
+        if s_key == "nvfp4_ldlq":
+            solver_kwargs: dict[str, Any] = {
+                "scale_rule": scale_rule,
+                "group_act_order": group_act_order,
+                "zero_dead_channels": zero_dead_channels,
+            }
+        elif s_key == "nvfp4_rtn":
+            solver_kwargs = {"scale_rule": scale_rule}
+        elif s_key == "convrot_ldlq":
+            solver_kwargs = {"zero_dead_channels": zero_dead_channels}
+        else:
+            solver_kwargs = {}
         solver = get_solver(s_key, **solver_kwargs)
-        w6_solver = get_solver("convrot_ldlq") if target_format == "hybrid_nvfp4_w6" else None
+        w6_solver = (
+            get_solver("convrot_ldlq", zero_dead_channels=zero_dead_channels)
+            if target_format == "hybrid_nvfp4_w6"
+            else None
+        )
         budget = MemoryBudget(max_vram_gib=max_vram_gib, max_ram_gib=max_ram_gib)
         quantizer = StreamingBlockQuantizer(
             solver,
@@ -519,6 +543,8 @@ def run_h3_streaming_ldlq(
             w6_layer_names=w6_layer_names,
             w6_solver=w6_solver,
             scale_rule=scale_rule,
+            group_act_order=group_act_order,
+            zero_dead_channels=zero_dead_channels,
             damp=damp,
             panel_size=panel_size,
         )

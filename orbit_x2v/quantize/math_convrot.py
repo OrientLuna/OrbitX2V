@@ -363,51 +363,83 @@ def run_grouped_w4a8_panel_ldlq(
         )
 
 
+def _pack_bit_plane(unsigned: Any, shift: int, width: int) -> Any:
+    """Pack ``width`` bits starting at ``shift`` matching ``comfy_kitchen.tensor.w4a8_packed._plane``."""
+    import torch
+
+    per_byte = 8 // width
+    mask = (1 << width) - 1
+    u = unsigned.to(torch.int32)
+    plane = (u[:, 0::per_byte] >> shift) & mask
+    for j in range(1, per_byte):
+        plane = plane | (((u[:, j::per_byte] >> shift) & mask) << (width * j))
+    return plane.to(torch.int8)
+
+
+def _unpack_bit_plane(packed_u8: Any, n: int, k: int, width: int) -> Any:
+    """Inverse of ``_pack_bit_plane`` matching ``comfy_kitchen.tensor.w4a8_packed._unplane``."""
+    import torch
+
+    p = packed_u8.to(torch.int32)
+    shifts = torch.arange(0, 8, width, device=p.device, dtype=torch.int32)
+    return (p.unsqueeze(-1) >> shifts).bitwise_and_((1 << width) - 1).reshape(n, k)
+
+
 def pack_w4a8_codes(unsigned_codes: Any, bits: int) -> Any:
     """Pack unsigned integer codes ``[N, K]`` into ComfyUI ``int8`` storage.
 
     Uses ``comfy_kitchen.tensor.w4a8_packed._pack_codes`` when installed, with a
-    pure-PyTorch bit-packing fallback for environments without ``comfy_kitchen``.
+    pure-PyTorch bit-plane fallback matching stock ComfyUI exactly.
     """
     try:
         from comfy_kitchen.tensor.w4a8_packed import _pack_codes
+    except ImportError:
+        return pack_w4a8_codes_pure(unsigned_codes, bits)
+    return _pack_codes(unsigned_codes.to(device="cpu"), bits).contiguous()
 
-        return _pack_codes(unsigned_codes.to(device="cpu"), bits).contiguous()
-    except Exception:
-        import torch
 
-        u = unsigned_codes.to(device="cpu", dtype=torch.int64).contiguous()
-        n, k = u.shape
-        if bits == 4:
-            lo = u[:, 0::2] & 0xF
-            hi = (u[:, 1::2] & 0xF) << 4
-            return (lo | hi).to(torch.uint8).view(torch.int8).contiguous()
-        if bits == 6:
-            # Pack 4 x 6-bit codes into 3 bytes (little-endian bitstream).
-            assert k % 4 == 0
-            u4 = u.reshape(n, k // 4, 4) & 0x3F
-            packed = torch.empty((n, k // 4, 3), dtype=torch.uint8)
-            packed[..., 0] = (u4[..., 0] | (u4[..., 1] << 6)) & 0xFF
-            packed[..., 1] = ((u4[..., 1] >> 2) | (u4[..., 2] << 4)) & 0xFF
-            packed[..., 2] = ((u4[..., 2] >> 4) | (u4[..., 3] << 2)) & 0xFF
-            return packed.reshape(n, (k // 4) * 3).view(torch.int8).contiguous()
-        if bits == 5:
-            assert k % 8 == 0
-            u8 = u.reshape(n, k // 8, 8) & 0x1F
-            val = torch.zeros((n, k // 8), dtype=torch.int64)
-            for i in range(8):
-                val |= u8[..., i] << (5 * i)
-            out = torch.stack([(val >> (8 * b)) & 0xFF for b in range(5)], dim=-1)
-            return out.to(torch.uint8).reshape(n, (k // 8) * 5).view(torch.int8).contiguous()
-        if bits == 3:
-            assert k % 8 == 0
-            u8 = u.reshape(n, k // 8, 8) & 0x7
-            val = torch.zeros((n, k // 8), dtype=torch.int64)
-            for i in range(8):
-                val |= u8[..., i] << (3 * i)
-            out = torch.stack([(val >> (8 * b)) & 0xFF for b in range(3)], dim=-1)
-            return out.to(torch.uint8).reshape(n, (k // 8) * 3).view(torch.int8).contiguous()
-        raise ValueError(f"Unsupported bit width for packing: {bits}")
+def pack_w4a8_codes_pure(unsigned_codes: Any, bits: int) -> Any:
+    """Pure-PyTorch bit-plane packer matching ``comfy_kitchen.tensor.w4a8_packed._pack_codes``."""
+    import torch
+
+    u = unsigned_codes.detach().to(device="cpu", dtype=torch.int32).contiguous()
+    if bits == 3:
+        return torch.cat([_pack_bit_plane(u, 0, 2), _pack_bit_plane(u, 2, 1)], dim=1).contiguous()
+    low = ((u[:, 0::2] & 0x0F) | ((u[:, 1::2] & 0x0F) << 4)).to(torch.int8)
+    if bits == 4:
+        return low.contiguous()
+    if bits == 5:
+        return torch.cat([low, _pack_bit_plane(u, 4, 1)], dim=1).contiguous()
+    if bits == 6:
+        return torch.cat([low, _pack_bit_plane(u, 4, 2)], dim=1).contiguous()
+    raise ValueError(f"Unsupported bit width for packing: {bits}")
+
+
+def unpack_w4a8_codes(packed_i8: Any, in_features: int, bits: int) -> Any:
+    """Pure-PyTorch bit-plane unpacker matching ``comfy_kitchen.tensor.w4a8_packed._unpack_codes``."""
+    import torch
+
+    u = packed_i8.detach().to(device="cpu").view(torch.uint8).contiguous()
+    n = int(u.shape[0])
+    k = int(in_features)
+    if bits == 3:
+        if k % 8 != 0:
+            raise ValueError(f"3-bit unpack requires in_features % 8 == 0, got {k}")
+        return _unpack_bit_plane(u[:, : k // 4], n, k, 2) | (_unpack_bit_plane(u[:, k // 4 :], n, k, 1) << 2)
+    if bits not in (4, 5, 6):
+        raise ValueError(f"Unsupported bit width for unpacking: {bits}")
+    if k % 2 != 0:
+        raise ValueError(f"{bits}-bit unpack requires in_features % 2 == 0, got {k}")
+    codes = _unpack_bit_plane(u[:, : k // 2], n, k, 4)
+    if bits == 5:
+        if k % 8 != 0:
+            raise ValueError(f"5-bit unpack requires in_features % 8 == 0, got {k}")
+        codes = codes | (_unpack_bit_plane(u[:, k // 2 :], n, k, 1) << 4)
+    elif bits == 6:
+        if k % 4 != 0:
+            raise ValueError(f"6-bit unpack requires in_features % 4 == 0, got {k}")
+        codes = codes | (_unpack_bit_plane(u[:, k // 2 :], n, k, 2) << 4)
+    return codes
 
 
 def dequantize_grouped_w4a8_reference(

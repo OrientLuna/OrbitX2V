@@ -1563,6 +1563,8 @@ def _cmd_quantize_run(args: argparse.Namespace) -> None:
         solver_name=solver_name,
         target_format=args.format,
         scale_rule=args.scale_rule,
+        group_act_order=args.group_act_order,
+        zero_dead_channels=not args.no_zero_dead_channels,
         steps_per_scene=args.steps_per_scene,
         w6_edge=args.w6_edge,
         w6_tail=args.w6_tail,
@@ -1810,7 +1812,7 @@ def main() -> None:
         default="w4a8",
     )
     p_qp.add_argument("--solver", default="convrot_ldlq")
-    p_qp.add_argument("--scale-rule", choices=["standard", "four_over_six"], default="four_over_six")
+    p_qp.add_argument("--scale-rule", choices=["standard", "four_over_six", "four_over_six_ulp"], default="four_over_six")
     p_qp.add_argument("--max-vram", type=float, default=16.0)
     p_qp.add_argument("--max-ram", type=float, default=30.0)
     p_qp.add_argument("--w6-edge", type=int, default=2)
@@ -1830,7 +1832,9 @@ def main() -> None:
         default="w4a8",
     )
     p_qr.add_argument("--solver", default="rtn")
-    p_qr.add_argument("--scale-rule", choices=["standard", "four_over_six"], default="four_over_six")
+    p_qr.add_argument("--scale-rule", choices=["standard", "four_over_six", "four_over_six_ulp"], default="four_over_six")
+    p_qr.add_argument("--group-act-order", action="store_true", help="Permute 16-col NVFP4 groups by descending diag(H)")
+    p_qr.add_argument("--no-zero-dead-channels", action="store_true", help="Skip zeroing dead Hessian channels before LDLQ")
     p_qr.add_argument("--calib-dir", default=None, help="Calibration conditioning directory (required for Hessian solvers)")
     p_qr.add_argument("--hessian-cache-dir", default=None, help="Optional directory to cache/reuse per-block FP32 Hessians")
     p_qr.add_argument("--task", choices=["fl2va", "ref2va"], default="fl2va")

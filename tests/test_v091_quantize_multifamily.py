@@ -512,3 +512,155 @@ def test_codex_review_regressions(tmp_path: Path) -> None:
         _check_not_holdout("scene id", "d")
     with pytest.raises(ValueError, match="Holdout leak"):
         _check_not_holdout("ref", "foo_scene_d_v4.png")
+
+
+def test_hunyuan_global_block_idx_no_collision() -> None:
+    from orbit_x2v.quantize.profiles import discover_model_layers
+
+    hy_hdr = {
+        "double_blocks.0.img_attn_qkv.weight": {"dtype": "BF16", "shape": [6144, 2048]},
+        "double_blocks.1.img_attn_qkv.weight": {"dtype": "BF16", "shape": [6144, 2048]},
+        "single_blocks.0.linear1.weight": {"dtype": "BF16", "shape": [6144, 2048]},
+        "single_blocks.1.linear2.weight": {"dtype": "BF16", "shape": [2048, 6144]},
+    }
+    fam, _pfx, layers = discover_model_layers(hy_hdr)
+    assert fam == "hunyuan15"
+    by_name = {l.name: l for l in layers}
+    assert by_name["double_blocks.0.img_attn_qkv"].block_idx == 0
+    assert by_name["double_blocks.1.img_attn_qkv"].block_idx == 1
+    assert by_name["single_blocks.0.linear1"].block_idx == 2
+    assert by_name["single_blocks.1.linear2"].block_idx == 3
+    assert by_name["single_blocks.0.linear1"].extra["section"] == "single_blocks"
+    assert by_name["single_blocks.0.linear1"].extra["local_block_idx"] == 0
+    assert len({l.block_idx for l in layers}) == 4
+
+
+def test_pure_pytorch_unpack_w4a8_all_bits() -> None:
+    import torch
+    from orbit_x2v.quantize.math_convrot import pack_w4a8_codes, pack_w4a8_codes_pure, unpack_w4a8_codes
+
+    # Hand-crafted golden vector for 4-bit (even col = low nibble, odd col = high nibble): [0x3, 0xA] -> 0xA3
+    g4 = torch.tensor([[3, 10, 0, 15]], dtype=torch.int32)
+    assert pack_w4a8_codes_pure(g4, 4).view(torch.uint8).tolist() == [[0xA3, 0xF0]]
+    assert torch.equal(unpack_w4a8_codes(torch.tensor([[0xA3, 0xF0]], dtype=torch.uint8).view(torch.int8), 4, 4), g4)
+
+    gen = torch.Generator(device="cpu").manual_seed(2026)
+    for bits in (3, 4, 5, 6):
+        max_val = (1 << bits) - 1
+        u = torch.randint(0, max_val + 1, (32, 64), generator=gen, dtype=torch.int32)
+        packed_pure = pack_w4a8_codes_pure(u, bits)
+        packed = pack_w4a8_codes(u, bits)
+        assert torch.equal(packed_pure, packed), f"bits={bits} pure pack mismatch"
+        unpacked = unpack_w4a8_codes(packed, 64, bits)
+        assert torch.equal(unpacked, u), f"bits={bits} roundtrip mismatch"
+        try:
+            from comfy_kitchen.tensor.w4a8_packed import _pack_codes, _unpack_codes
+
+            assert torch.equal(packed_pure, _pack_codes(u, bits)), f"bits={bits} _pack_codes mismatch"
+            ck_unpacked = _unpack_codes(packed, 64, bits).to(torch.int32)
+            assert torch.equal(unpacked, ck_unpacked), f"bits={bits} parity vs comfy_kitchen mismatch"
+        except ImportError:
+            pass
+
+
+def test_nvfp4_row_chunk_ulp_group_act_order_and_ucache_guard() -> None:
+    import torch
+    from orbit_x2v.quantize.contracts import HessianStats, LayerDescriptor, MemoryBudget, TargetSpec, get_solver
+    from orbit_x2v.quantize.solvers_nvfp4 import dequantize_nvfp4_reference
+    from orbit_x2v.quantize.streaming import compute_layer_w4_w6_sensitivity
+    from orbit_x2v.quantize.writer import MemoryCollectingSink
+
+    gen = torch.Generator(device="cpu").manual_seed(42)
+    n, k = 128, 256
+    w = torch.randn((n, k), generator=gen, dtype=torch.float32) * 0.15
+    w[:, :8] *= 5.0
+    # Put dominant input energy in the LAST groups to ensure non-self-inverse group_act_order permutation!
+    z = torch.randn((512, 32), generator=gen, dtype=torch.float32)
+    x = z @ torch.randn((32, k), generator=gen, dtype=torch.float32) + 0.05 * torch.randn((512, k), generator=gen)
+    scales = torch.linspace(0.2, 5.0, k // 16).repeat_interleave(16)
+    x = x * scales
+    # Zero a dead channel to verify dead-channel zeroing.
+    x[:, 3] = 0.0
+    h = (x.T @ x) / 512.0
+
+    ld = LayerDescriptor("blocks.0.attn.qkv_proj", n, k, block_idx=0, modality="video")
+    tgt = TargetSpec(fmt="nvfp4", convrot=False, damp=0.01)
+    budget = MemoryBudget(max_vram_gib=0.0, max_ram_gib=8.0)
+
+    # 1) Row-chunk invariance
+    s_c32 = get_solver("nvfp4_rtn", scale_rule="four_over_six_ulp", row_chunk=32)
+    s_c1024 = get_solver("nvfp4_rtn", scale_rule="four_over_six_ulp", row_chunk=1024)
+    o32, o1024 = MemoryCollectingSink(), MemoryCollectingSink()
+    s_c32.solve(w, None, s_c32.plan(ld, tgt, budget), o32)
+    s_c1024.solve(w, None, s_c1024.plan(ld, tgt, budget), o1024)
+    for key in ("weight", "weight_scale", "weight_scale_2"):
+        assert torch.equal(
+            o32.payloads[0].tensors[key][0].reshape(-1).view(torch.uint8),
+            o1024.payloads[0].tensors[key][0].reshape(-1).view(torch.uint8),
+        ), key
+
+    # 2) Nested scale-rule monotonicity: MSE(4/6+ULP) <= MSE(4/6) <= MSE(std)
+    def _mse(rule: str) -> float:
+        s = get_solver("nvfp4_rtn", scale_rule=rule)
+        sink = MemoryCollectingSink()
+        s.solve(w, None, s.plan(ld, tgt, budget), sink)
+        t = sink.payloads[0].tensors
+        dec = dequantize_nvfp4_reference(t["weight"][0], t["weight_scale"][0], t["weight_scale_2"][0], n, k)
+        return float((w - dec).pow(2).mean().item())
+
+    m_std, m_46, m_ulp = _mse("standard"), _mse("four_over_six"), _mse("four_over_six_ulp")
+    assert m_46 <= m_std * 1.0001
+    assert m_ulp <= m_46 * 1.0001
+
+    # 3) group_act_order=True roundtrip + stock comfy_kitchen decode + dead channel zeroed
+    s_gao = get_solver("nvfp4_ldlq", scale_rule="four_over_six_ulp", group_act_order=True, zero_dead_channels=True)
+    o_gao = MemoryCollectingSink()
+    rep_gao = s_gao.solve(w, HessianStats(h, 512), s_gao.plan(ld, tgt, budget), o_gao)
+    assert rep_gao.dead_channels >= 1
+    tg = o_gao.payloads[0].tensors
+    w_ref = dequantize_nvfp4_reference(tg["weight"][0], tg["weight_scale"][0], tg["weight_scale_2"][0], n, k)
+    assert float(w_ref[:, 3].abs().max().item()) == 0.0
+    try:
+        from comfy_kitchen.tensor import TensorCoreNVFP4Layout
+
+        params = TensorCoreNVFP4Layout.Params(
+            scale=tg["weight_scale_2"][0],
+            orig_dtype=torch.bfloat16,
+            orig_shape=(n, k),
+            block_scale=tg["weight_scale"][0],
+        )
+        w_ck = TensorCoreNVFP4Layout.dequantize(tg["weight"][0], params).float()
+        assert torch.allclose(w_ref, w_ck, atol=1e-3, rtol=1e-2)
+    except ImportError:
+        pass
+
+    # 4) u_cache metadata mismatch MUST raise ValueError (both bare tuple & wrong meta)
+    with pytest.raises(ValueError, match="metadata-tagged dict"):
+        s_gao.solve(
+            w,
+            HessianStats(h, 512, extra={"u_cached": (torch.eye(k), torch.zeros(k, dtype=torch.bool))}),
+            s_gao.plan(ld, tgt, budget),
+            MemoryCollectingSink(),
+        )
+    with pytest.raises(ValueError, match="metadata mismatch"):
+        s_gao.solve(
+            w,
+            HessianStats(
+                h,
+                512,
+                extra={
+                    "u_cached": {
+                        "u": torch.eye(k),
+                        "dead": torch.zeros(k, dtype=torch.bool),
+                        "meta": {"basis": "original", "k": k, "damp": 0.01, "group_act_order": False},
+                    }
+                },
+            ),
+            s_gao.plan(ld, tgt, budget),
+            MemoryCollectingSink(),
+        )
+
+    # 5) Sensitivity reports true mse = sse / numel
+    srec = compute_layer_w4_w6_sensitivity(w, h, ld, budget=budget)
+    assert abs(srec["mse_w4"] - srec["sse_w4"] / float(n * k)) < 1e-12
+    assert abs(srec["mse_w6"] - srec["sse_w6"] / float(n * k)) < 1e-12
