@@ -19,3 +19,9 @@ Third-Party Attributions & Licensing Boundaries:
   - NO GPL source code from Cornell-RelaxML/quip-sharp is included; Hessian
     damping, Regular-Hadamard rotation, and reverse-Cholesky LDLQ feedback are
     clean pure-PyTorch implementations based on public mathematical formulations.
+
+- Four Over Six NVFP4 micro-block scale selection (`orbit_x2v/quantize/solvers_nvfp4.py`):
+  Inspired by mit-han-lab/fouroversix (https://github.com/mit-han-lab/fouroversix),
+  MIT License. Evaluates standard E2M1 ``amax/6`` and ``amax/4`` candidate block
+  scales after snapping to ``float8_e4m3fn`` and writes a single standard
+  ComfyUI ``nvfp4`` scale tensor with zero custom runtime operators.

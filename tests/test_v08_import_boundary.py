@@ -50,9 +50,12 @@ CORE_FREE_MODULES = [
     "orbit_x2v.tui.app",
     "orbit_x2v.quantize",
     "orbit_x2v.quantize.contracts",
+    "orbit_x2v.quantize.profiles",
+    "orbit_x2v.quantize.allocator",
     "orbit_x2v.quantize.writer",
     "orbit_x2v.quantize.math_convrot",
     "orbit_x2v.quantize.solvers",
+    "orbit_x2v.quantize.solvers_nvfp4",
     "orbit_x2v.quantize.streaming",
 ]
 

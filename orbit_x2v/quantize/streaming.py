@@ -1,4 +1,4 @@
-"""Consumer-GPU streaming block quantizer, pure-CPU planner, and Hessian accumulator.
+"""Consumer-GPU streaming block quantizer, pure-CPU planner, verifier, and Hessian accumulator.
 
 Strictly ComfyUI-free. ``estimate_quantize_plan`` runs with zero ``torch`` imports.
 """
@@ -8,7 +8,6 @@ from __future__ import annotations
 import gc
 import json
 import math
-import re
 import struct
 from pathlib import Path
 from typing import Any, Callable
@@ -25,6 +24,7 @@ from .contracts import (
     get_solver,
     normalize_target_format,
 )
+from .profiles import discover_model_layers
 from .writer import (
     ComfyUILosslessSink,
     IncrementalSafetensorsWriter,
@@ -33,26 +33,6 @@ from .writer import (
     compute_resume_fingerprint,
 )
 
-_BLOCK_RE = re.compile(r"^(?P<prefix>.*?)blocks\.(?P<idx>\d+)\.(?P<sub>.+)\.weight$")
-_LINEAR_SUB_HINTS = (
-    "attn.qkv_proj",
-    "attn.out_proj",
-    "attn.q_proj",
-    "attn.k_proj",
-    "attn.v_proj",
-    "attn.wq",
-    "attn.wk",
-    "attn.wv",
-    "attn.wo",
-    "mlp.fc1",
-    "mlp.fc2",
-    "mlp.gate",
-    "mlp.up",
-    "mlp.down",
-    "ffn.w1",
-    "ffn.w2",
-    "ffn.w3",
-)
 _DTYPE_BYTES = {
     "F64": 8,
     "F32": 4,
@@ -66,6 +46,14 @@ _DTYPE_BYTES = {
     "U8": 1,
     "BOOL": 1,
 }
+
+_SOURCE_SCALE_SUFFIXES = (
+    ".weight",
+    ".weight_scale",
+    ".scale_weight",
+    ".scale_input",
+    ".comfy_quant",
+)
 
 
 def read_safetensors_header_cpu(path: Path | str) -> tuple[dict[str, Any], dict[str, str]]:
@@ -84,44 +72,17 @@ def read_safetensors_header_cpu(path: Path | str) -> tuple[dict[str, Any], dict[
 
 
 def discover_quantizable_layers(header: dict[str, Any]) -> tuple[str, list[LayerDescriptor]]:
-    """Discover block-structured 2-D linear weight layers from a safetensors header."""
-    layers: list[LayerDescriptor] = []
-    prefix_counts: dict[str, int] = {}
-    for key, info in header.items():
-        if not isinstance(info, dict):
-            continue
-        shape = info.get("shape") or []
-        if len(shape) != 2:
-            continue
-        m = _BLOCK_RE.match(key)
-        if not m:
-            continue
-        sub = m.group("sub")
-        if not any(sub == h or sub.endswith(h) for h in _LINEAR_SUB_HINTS):
-            continue
-        prefix = m.group("prefix")
-        prefix_counts[prefix] = prefix_counts.get(prefix, 0) + 1
-        out_f, in_f = int(shape[0]), int(shape[1])
-        clean_name = key[len(prefix) : -len(".weight")] if prefix else key[: -len(".weight")]
-        layers.append(
-            LayerDescriptor(
-                name=clean_name,
-                out_features=out_f,
-                in_features=in_f,
-                source_dtype=str(info.get("dtype", "BF16")),
-                block_idx=int(m.group("idx")),
-            )
-        )
-    layers.sort(key=lambda x: (x.block_idx if x.block_idx is not None else -1, x.name))
-    key_prefix = max(prefix_counts, key=prefix_counts.get) if prefix_counts else ""
+    """Backward-compatible wrapper returning ``(key_prefix, layers)``."""
+    _family, key_prefix, layers = discover_model_layers(header)
     return key_prefix, layers
 
 
-def _resolve_target_for_block(
-    block_idx: int | None,
+def _resolve_target_for_layer(
+    layer: LayerDescriptor,
     n_blocks: int,
     target_format: str,
     *,
+    w6_layer_names: set[str] | None = None,
     w6_edge: int,
     w6_tail: int,
     group_size: int,
@@ -131,14 +92,18 @@ def _resolve_target_for_block(
 ) -> TargetSpec:
     fmt_key = str(target_format).strip().lower()
     if fmt_key == "hybrid_w6":
-        w6_set = set(range(0, max(0, w6_edge))) | set(range(max(0, n_blocks - max(0, w6_tail)), n_blocks))
-        chosen = "w6a8_int8" if (block_idx in w6_set) else "asym_w4a8_int8"
+        if w6_layer_names is not None:
+            chosen = "w6a8_int8" if layer.name in w6_layer_names else "asym_w4a8_int8"
+        else:
+            w6_set = set(range(0, max(0, w6_edge))) | set(range(max(0, n_blocks - max(0, w6_tail)), n_blocks))
+            chosen = "w6a8_int8" if (layer.block_idx in w6_set) else "asym_w4a8_int8"
     else:
         chosen = normalize_target_format(fmt_key)
+    convrot = chosen != "nvfp4"
     return TargetSpec(
         fmt=chosen,
         group_size=group_size,
-        convrot=True,
+        convrot=convrot,
         convrot_groupsize=convrot_groupsize,
         damp=damp,
         preferred_panel_size=panel_size,
@@ -154,6 +119,7 @@ def estimate_quantize_plan(
     max_ram_gib: float = 30.0,
     w6_edge: int = 2,
     w6_tail: int = 10,
+    w6_layer_names: set[str] | None = None,
     group_size: int = 16,
     convrot_groupsize: int = 256,
     damp: float = 0.01,
@@ -163,7 +129,7 @@ def estimate_quantize_plan(
     p = Path(src_path)
     src_bytes = int(p.stat().st_size)
     header, _meta = read_safetensors_header_cpu(p)
-    key_prefix, layers = discover_quantizable_layers(header)
+    family, key_prefix, layers = discover_model_layers(header)
     block_indices = sorted({l.block_idx for l in layers if l.block_idx is not None})
     n_blocks = (max(block_indices) + 1) if block_indices else 0
 
@@ -175,14 +141,18 @@ def estimate_quantize_plan(
     max_vram_bytes = 0
     max_ram_bytes = 0
     format_counts: dict[str, int] = {}
+    modality_counts: dict[str, int] = {}
+    shared_groups: set[str] = set()
     factor_devs: set[str] = set()
     run_devs: set[str] = set()
+    skipped_layers: list[str] = []
 
     for layer in layers:
-        target = _resolve_target_for_block(
-            layer.block_idx,
+        target = _resolve_target_for_layer(
+            layer,
             n_blocks,
             target_format,
+            w6_layer_names=w6_layer_names,
             w6_edge=w6_edge,
             w6_tail=w6_tail,
             group_size=group_size,
@@ -190,21 +160,28 @@ def estimate_quantize_plan(
             damp=damp,
             panel_size=panel_size,
         )
-        sp = solver.plan(layer, target, budget)
+        try:
+            sp = solver.plan(layer, target, budget)
+        except ValueError:
+            skipped_layers.append(f"{layer.name} ({layer.out_features}x{layer.in_features})")
+            continue
         max_vram_bytes = max(max_vram_bytes, sp.estimated_vram_bytes)
         max_ram_bytes = max(max_ram_bytes, sp.estimated_ram_bytes)
         format_counts[target.fmt] = format_counts.get(target.fmt, 0) + 1
+        modality_counts[layer.modality] = modality_counts.get(layer.modality, 0) + 1
+        if layer.shared_input_group:
+            shared_groups.add(layer.shared_input_group)
         factor_devs.add(sp.factor_device)
         run_devs.add(sp.run_device)
 
         bits = FORMAT_TO_BITS[target.fmt]
         packed_b = math.ceil(layer.num_elements * bits / 8)
         s_rel_b = layer.out_features * (layer.in_features // group_size)
-        s_ch_b = layer.out_features * 4
+        s_ch_b = 4 if target.fmt == "nvfp4" else layer.out_features * 4
         est_quant_bytes += packed_b + s_rel_b + s_ch_b + 512
 
         full_base = f"{key_prefix}{layer.name}"
-        quant_keys.update({f"{full_base}.weight", f"{full_base}.weight_scale", f"{full_base}.comfy_quant"})
+        quant_keys.update(f"{full_base}{suf}" for suf in _SOURCE_SCALE_SUFFIXES)
 
     est_pass_bytes = 0
     for k, info in header.items():
@@ -226,9 +203,14 @@ def estimate_quantize_plan(
     return {
         "source": str(p),
         "source_gib": round(src_bytes / (1024**3), 3),
+        "family": family,
         "key_prefix": key_prefix,
         "n_blocks": n_blocks,
-        "n_target_layers": len(layers),
+        "n_target_layers": len(layers) - len(skipped_layers),
+        "n_skipped_incompatible": len(skipped_layers),
+        "skipped_layers_sample": skipped_layers[:5],
+        "modality_counts": modality_counts,
+        "n_shared_input_groups": len(shared_groups),
         "solver": solver.name,
         "solver_version": solver.version,
         "requires_hessian": bool(solver.requires_hessian),
@@ -302,14 +284,16 @@ class HessianAccumulator:
 
 
 def _load_source_weight_float(sf: Any, keys: set[str], full_base: str, convrot_groupsize: int) -> Any:
-    """Load a weight tensor from safetensors, transparently inverting INT8-ConvRot if present."""
+    """Load a linear weight matrix, transparently dequantizing INT8-ConvRot or FP8-Scaled."""
     import torch
     from .math_convrot import dequantize_int8_convrot
 
     wk = f"{full_base}.weight"
     w = sf.get_tensor(wk)
     sk = f"{full_base}.weight_scale"
+    swk = f"{full_base}.scale_weight"
     cqk = f"{full_base}.comfy_quant"
+
     if w.dtype == torch.int8 and sk in keys and cqk in keys:
         cq_raw = bytes(sf.get_tensor(cqk).tolist()).decode("utf-8", errors="ignore")
         cq_obj = json.loads(cq_raw)
@@ -317,6 +301,19 @@ def _load_source_weight_float(sf: Any, keys: set[str], full_base: str, convrot_g
             gs = int(cq_obj.get("convrot_groupsize", convrot_groupsize))
             sc = sf.get_tensor(sk)
             return dequantize_int8_convrot(w, sc, group_size=gs, dtype=torch.float32, device="cpu")
+
+    f8 = getattr(torch, "float8_e4m3fn", None)
+    f8_52 = getattr(torch, "float8_e5m2", None)
+    if w.dtype in tuple(x for x in (f8, f8_52) if x is not None):
+        w_f = w.detach().to(device="cpu", dtype=torch.float32)
+        if swk in keys:
+            sc = sf.get_tensor(swk).detach().to(device="cpu", dtype=torch.float32)
+            return w_f * sc
+        if sk in keys:
+            sc = sf.get_tensor(sk).detach().to(device="cpu", dtype=torch.float32)
+            return w_f * sc
+        return w_f
+
     return w.detach().to(device="cpu", dtype=torch.float32)
 
 
@@ -331,6 +328,7 @@ class StreamingBlockQuantizer:
         target_format: str = "w4a8",
         w6_edge: int = 2,
         w6_tail: int = 10,
+        w6_layer_names: set[str] | None = None,
         group_size: int = 16,
         convrot_groupsize: int = 256,
         damp: float = 0.01,
@@ -342,6 +340,7 @@ class StreamingBlockQuantizer:
         self.target_format = target_format
         self.w6_edge = int(w6_edge)
         self.w6_tail = int(w6_tail)
+        self.w6_layer_names = set(w6_layer_names) if w6_layer_names is not None else None
         self.group_size = int(group_size)
         self.convrot_groupsize = int(convrot_groupsize)
         self.damp = float(damp)
@@ -360,12 +359,14 @@ class StreamingBlockQuantizer:
         after_block_hook: Callable[[int], None] | None = None,
     ) -> dict[str, Any]:
         """Quantize ``src_path`` block by block into ``out_path`` via incremental streaming."""
+        import torch
         from safetensors import safe_open
+        from .math_convrot import convrot_reverse_cholesky
 
         src_p = Path(src_path)
         out_p = Path(out_path)
         header, orig_meta = read_safetensors_header_cpu(src_p)
-        key_prefix, layers = discover_quantizable_layers(header)
+        family, key_prefix, layers = discover_model_layers(header)
         if not layers:
             raise ValueError(f"No quantizable 2-D block linear layers discovered in {src_p}")
 
@@ -380,9 +381,11 @@ class StreamingBlockQuantizer:
             raise ValueError(f"Solver {self.solver.name!r} requires stats_provider for Hessian calibration")
 
         target_sig = {
+            "family": family,
             "target_format": self.target_format,
             "w6_edge": self.w6_edge,
             "w6_tail": self.w6_tail,
+            "w6_layer_names": sorted(self.w6_layer_names) if self.w6_layer_names is not None else None,
             "group_size": self.group_size,
             "convrot_groupsize": self.convrot_groupsize,
             "damp": self.damp,
@@ -407,6 +410,7 @@ class StreamingBlockQuantizer:
         replaced_keys: set[str] = set()
         block_reports: list[dict[str, Any]] = []
         resumed_blocks = 0
+        skipped_layers: list[str] = []
 
         try:
             with safe_open(str(src_p), framework="pt", device="cpu") as sf:
@@ -414,14 +418,11 @@ class StreamingBlockQuantizer:
 
                 for b_idx in block_ids:
                     b_layers = by_block[b_idx]
-                    for l in b_layers:
-                        full_base = f"{key_prefix}{l.name}"
-                        replaced_keys.update(
-                            {f"{full_base}.weight", f"{full_base}.weight_scale", f"{full_base}.comfy_quant"}
-                        )
-
                     if journal is not None and journal.is_block_done(b_idx):
                         tensors, layers_meta, brep = journal.load_block(b_idx)
+                        for lname in layers_meta:
+                            full_base = f"{key_prefix}{lname}"
+                            replaced_keys.update(f"{full_base}{suf}" for suf in _SOURCE_SCALE_SUFFIXES)
                         for tk, tv in tensors.items():
                             writer.write(tk, tv)
                         sink.layers_meta.update(layers_meta)
@@ -436,36 +437,75 @@ class StreamingBlockQuantizer:
                             f"{self.min_free_ram_gib:.2f} GiB before block {b_idx}"
                         )
 
-                    target = _resolve_target_for_block(
-                        b_idx,
-                        n_blocks,
-                        self.target_format,
-                        w6_edge=self.w6_edge,
-                        w6_tail=self.w6_tail,
-                        group_size=self.group_size,
-                        convrot_groupsize=self.convrot_groupsize,
-                        damp=self.damp,
-                        panel_size=self.panel_size,
-                    )
                     b_stats = stats_provider(b_idx, b_layers) if stats_provider is not None else {}
-
                     layer_reports: list[dict[str, Any]] = []
                     collector = MemoryCollectingSink() if journal is not None else None
                     active_sink = collector if collector is not None else sink
+                    # Shared-input Cholesky U cache keyed by (shared_input_group, basis, convrot_gs).
+                    u_cache: dict[tuple[str, bool, int], tuple[Any, Any]] = {}
 
                     for l in b_layers:
-                        sp = self.solver.plan(l, target, self.budget)
+                        target = _resolve_target_for_layer(
+                            l,
+                            n_blocks,
+                            self.target_format,
+                            w6_layer_names=self.w6_layer_names,
+                            w6_edge=self.w6_edge,
+                            w6_tail=self.w6_tail,
+                            group_size=self.group_size,
+                            convrot_groupsize=self.convrot_groupsize,
+                            damp=self.damp,
+                            panel_size=self.panel_size,
+                        )
+                        try:
+                            sp = self.solver.plan(l, target, self.budget)
+                        except ValueError:
+                            skipped_layers.append(l.name)
+                            continue
+
                         full_base = f"{key_prefix}{l.name}"
+                        replaced_keys.update(f"{full_base}{suf}" for suf in _SOURCE_SCALE_SUFFIXES)
                         w_cpu = _load_source_weight_float(sf, all_keys, full_base, self.convrot_groupsize)
                         l_stats = b_stats.get(l.name)
+
+                        if (
+                            l_stats is not None
+                            and self.solver.requires_hessian
+                            and l.shared_input_group
+                            and self.solver.name == "convrot_ldlq"
+                            and "u_cached" not in (l_stats.extra or {})
+                        ):
+                            ckey = (l.shared_input_group, True, target.convrot_groupsize)
+                            if ckey not in u_cache:
+                                fdev = (
+                                    torch.device("cuda", torch.cuda.current_device())
+                                    if (torch.cuda.is_available() and sp.factor_device == "cuda")
+                                    else torch.device("cpu")
+                                )
+                                u_cache[ckey] = convrot_reverse_cholesky(
+                                    l_stats.matrix,
+                                    damp=target.damp,
+                                    group_size=target.convrot_groupsize,
+                                    out_dtype=torch.float64,
+                                    keep_on_gpu=False,
+                                    device=fdev,
+                                )
+                            l_stats = HessianStats(
+                                matrix=l_stats.matrix,
+                                n_tokens=l_stats.n_tokens,
+                                basis=l_stats.basis,
+                                normalization=l_stats.normalization,
+                                extra={**(l_stats.extra or {}), "u_cached": u_cache[ckey]},
+                            )
+
                         rep = self.solver.solve(w_cpu, l_stats, sp, active_sink)
                         layer_reports.append(rep.to_dict())
                         del w_cpu
 
+                    u_cache.clear()
                     brep = {
                         "block": b_idx,
-                        "fmt": target.fmt,
-                        "n_layers": len(b_layers),
+                        "n_layers": len(layer_reports),
                         "layers": layer_reports,
                         "mem_avail_gib": round(_mem_avail_gib(), 2),
                     }
@@ -494,6 +534,7 @@ class StreamingBlockQuantizer:
                 **base_meta,
                 "_quantization_metadata": json.dumps({"layers": sink.layers_meta}),
                 "orbit_x2v_quant_solver": f"{self.solver.name}@{self.solver.version}",
+                "orbit_x2v_quant_family": family,
             }
             fin = writer.finish(out_meta)
         except Exception:
@@ -502,33 +543,207 @@ class StreamingBlockQuantizer:
 
         return {
             **fin,
+            "family": family,
             "solver": self.solver.name,
             "solver_version": self.solver.version,
             "target_format": self.target_format,
             "n_blocks": len(block_ids),
             "resumed_blocks": resumed_blocks,
             "n_quantized_layers": len(sink.layers_meta),
+            "n_skipped_layers": len(skipped_layers),
             "blocks": block_reports,
         }
 
 
-def quantize_safetensors_rtn(
+def verify_quantized_checkpoint(
+    path: Path | str,
+    *,
+    sample_layers: int = 4,
+    check_dequant: bool = True,
+) -> dict[str, Any]:
+    """Validate a quantized safetensors checkpoint for stock ComfyUI integrity."""
+    p = Path(path)
+    header, meta = read_safetensors_header_cpu(p)
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    qmeta_raw = meta.get("_quantization_metadata")
+    if not qmeta_raw:
+        errors.append("Missing _quantization_metadata in safetensors header")
+        return {"ok": False, "path": str(p), "errors": errors, "warnings": warnings}
+
+    qmeta = json.loads(qmeta_raw)
+    layers_meta = qmeta.get("layers") or {}
+    if not layers_meta:
+        errors.append("_quantization_metadata.layers is empty")
+
+    format_counts: dict[str, int] = {}
+    stale_scales: list[str] = []
+    missing_keys: list[str] = []
+    bad_dtypes: list[str] = []
+
+    for lname, linfo in sorted(layers_meta.items()):
+        fmt = str(linfo.get("format", ""))
+        format_counts[fmt] = format_counts.get(fmt, 0) + 1
+        wk = f"{lname}.weight"
+        cqk = f"{lname}.comfy_quant"
+        if wk not in header:
+            missing_keys.append(wk)
+        if cqk not in header:
+            missing_keys.append(cqk)
+        if f"{lname}.scale_weight" in header:
+            stale_scales.append(f"{lname}.scale_weight")
+        if fmt in ("w3a8_int8", "asym_w4a8_int8", "w5a8_int8", "w6a8_int8"):
+            srk = f"{lname}.weight_s_rel"
+            sck = f"{lname}.weight_s_channel"
+            if srk not in header:
+                missing_keys.append(srk)
+            elif header[srk].get("dtype") != "F8_E4M3":
+                bad_dtypes.append(f"{srk}={header[srk].get('dtype')}")
+            if sck not in header:
+                missing_keys.append(sck)
+        elif fmt == "nvfp4":
+            sk = f"{lname}.weight_scale"
+            s2k = f"{lname}.weight_scale_2"
+            if sk not in header:
+                missing_keys.append(sk)
+            elif header[sk].get("dtype") != "F8_E4M3":
+                bad_dtypes.append(f"{sk}={header[sk].get('dtype')}")
+            if s2k not in header:
+                missing_keys.append(s2k)
+
+    if missing_keys:
+        errors.append(f"Missing {len(missing_keys)} expected tensors (e.g. {missing_keys[:4]})")
+    if stale_scales:
+        errors.append(f"Found {len(stale_scales)} stale FP8 .scale_weight tensors (e.g. {stale_scales[:4]})")
+    if bad_dtypes:
+        errors.append(f"Unexpected scale dtypes (e.g. {bad_dtypes[:4]})")
+
+    comfy_attn_count = sum(1 for k in header if isinstance(k, str) and k.endswith(".comfy_attention.config"))
+    dequant_checked: list[dict[str, Any]] = []
+
+    if check_dequant and not errors and sample_layers > 0:
+        import torch
+        from safetensors import safe_open
+        from .math_convrot import default_asym_codebook, dequantize_grouped_w4a8_reference
+        from .solvers_nvfp4 import dequantize_nvfp4_reference
+
+        names = sorted(layers_meta)
+        step = max(1, len(names) // sample_layers)
+        picked = [names[i] for i in range(0, len(names), step)][:sample_layers]
+
+        with safe_open(str(p), framework="pt", device="cpu") as sf:
+            for lname in picked:
+                linfo = layers_meta[lname]
+                fmt = str(linfo.get("format", ""))
+                cq_bytes = bytes(sf.get_tensor(f"{lname}.comfy_quant").tolist()).decode("utf-8")
+                cq_obj = json.loads(cq_bytes)
+                if cq_obj.get("format") != fmt:
+                    errors.append(f"comfy_quant mismatch for {lname}: {cq_obj.get('format')} vs {fmt}")
+                    continue
+                if fmt == "nvfp4":
+                    qdata = sf.get_tensor(f"{lname}.weight")
+                    ws = sf.get_tensor(f"{lname}.weight_scale")
+                    ws2 = sf.get_tensor(f"{lname}.weight_scale_2")
+                    out_f = int(qdata.shape[0])
+                    in_f = int(qdata.shape[1]) * 2
+                    try:
+                        from comfy_kitchen.tensor import TensorCoreNVFP4Layout
+
+                        params = TensorCoreNVFP4Layout.Params(
+                            scale=ws2,
+                            orig_dtype=torch.bfloat16,
+                            orig_shape=(out_f, in_f),
+                            block_scale=ws,
+                        )
+                        w_dec = TensorCoreNVFP4Layout.dequantize(qdata, params).float()
+                        backend = "comfy_kitchen"
+                    except Exception:
+                        w_dec = dequantize_nvfp4_reference(qdata, ws, ws2, out_f, in_f)
+                        backend = "reference"
+                else:
+                    qdata = sf.get_tensor(f"{lname}.weight")
+                    sr = sf.get_tensor(f"{lname}.weight_s_rel")
+                    sch = sf.get_tensor(f"{lname}.weight_s_channel")
+                    bits = FORMAT_TO_BITS[fmt]
+                    gs = int(linfo.get("group_size", 16))
+                    cgs = int(linfo.get("convrot_groupsize", 256))
+                    out_f = int(qdata.shape[0])
+                    in_f = int(sr.shape[1]) * gs
+                    cb = sf.get_tensor(f"{lname}.weight_codebook") if f"{lname}.weight_codebook" in header else None
+                    try:
+                        from comfy_kitchen.tensor import AsymW4A8Int8Layout
+
+                        params = AsymW4A8Int8Layout.Params(
+                            scale=sr,
+                            orig_dtype=torch.bfloat16,
+                            orig_shape=(out_f, in_f),
+                            s_channel=sch,
+                            codebook=cb,
+                            group_size=gs,
+                            convrot_groupsize=cgs,
+                        )
+                        w_dec = AsymW4A8Int8Layout.dequantize(qdata, params).float()
+                        backend = "comfy_kitchen"
+                    except Exception:
+                        from comfy_kitchen.tensor.w4a8_packed import _unpack_codes
+
+                        lv, _ = default_asym_codebook(bits, device="cpu")
+                        if cb is not None:
+                            lv = cb.float()
+                        u_codes = _unpack_codes(qdata, in_f, bits)
+                        w_dec = dequantize_grouped_w4a8_reference(
+                            u_codes, sr, sch, lv, bits=bits, group_size=gs, convrot_groupsize=cgs
+                        )
+                        backend = "reference"
+
+                finite = bool(torch.isfinite(w_dec).all().item())
+                if not finite:
+                    errors.append(f"Non-finite decoded weights in {lname}")
+                dequant_checked.append(
+                    {
+                        "layer": lname,
+                        "fmt": fmt,
+                        "shape": [int(s) for s in w_dec.shape],
+                        "finite": finite,
+                        "std": round(float(w_dec.std().item()), 6),
+                        "backend": backend,
+                    }
+                )
+
+    return {
+        "ok": len(errors) == 0,
+        "path": str(p),
+        "bytes": int(p.stat().st_size),
+        "gib": round(int(p.stat().st_size) / (1024**3), 3),
+        "n_quantized_layers": len(layers_meta),
+        "format_counts": format_counts,
+        "comfy_attention_configs": comfy_attn_count,
+        "dequant_checked": dequant_checked,
+        "errors": errors,
+        "warnings": warnings,
+    }
+
+
+def quantize_safetensors_standalone(
     src_path: Path | str,
     out_path: Path | str,
     *,
+    solver_name: str = "rtn",
     target_format: str = "w4a8",
     max_vram_gib: float = 16.0,
     max_ram_gib: float = 30.0,
     w6_edge: int = 2,
     w6_tail: int = 10,
+    w6_layer_names: set[str] | None = None,
     group_size: int = 16,
     convrot_groupsize: int = 256,
     panel_size: int = 128,
     work_dir: Path | str | None = None,
     resume: bool = False,
 ) -> dict[str, Any]:
-    """Standalone zero-calibration streaming RTN quantization helper."""
-    solver = get_solver("rtn")
+    """Standalone zero-calibration streaming quantization helper (``rtn`` / ``nvfp4_rtn``)."""
+    solver = get_solver(solver_name)
     budget = MemoryBudget(max_vram_gib=max_vram_gib, max_ram_gib=max_ram_gib)
     q = StreamingBlockQuantizer(
         solver,
@@ -536,8 +751,18 @@ def quantize_safetensors_rtn(
         target_format=target_format,
         w6_edge=w6_edge,
         w6_tail=w6_tail,
+        w6_layer_names=w6_layer_names,
         group_size=group_size,
         convrot_groupsize=convrot_groupsize,
         panel_size=panel_size,
     )
     return q.quantize(src_path, out_path, work_dir=work_dir, resume=resume)
+
+
+def quantize_safetensors_rtn(
+    src_path: Path | str,
+    out_path: Path | str,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Backward-compatible wrapper invoking ``quantize_safetensors_standalone(solver_name='rtn')``."""
+    return quantize_safetensors_standalone(src_path, out_path, solver_name="rtn", **kwargs)

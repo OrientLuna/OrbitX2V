@@ -1453,10 +1453,13 @@ def _cmd_quantize_plan(args: argparse.Namespace) -> None:
     if args.json:
         print(json.dumps(plan, indent=2, ensure_ascii=False))
         return
-    print(f"[orbit:quantize] source={plan['source']} ({plan['source_gib']:.2f} GiB)")
+    print(f"[orbit:quantize] source={plan['source']} ({plan['source_gib']:.2f} GiB) family={plan['family']}")
     print(
-        f"  blocks={plan['n_blocks']} layers={plan['n_target_layers']} "
-        f"solver={plan['solver']}@{plan['solver_version']} format={plan['target_format']} "
+        f"  blocks={plan['n_blocks']} layers={plan['n_target_layers']} (skipped={plan['n_skipped_incompatible']}) "
+        f"shared_groups={plan['n_shared_input_groups']} modalities={plan['modality_counts']}"
+    )
+    print(
+        f"  solver={plan['solver']}@{plan['solver_version']} format={plan['target_format']} "
         f"counts={plan['format_counts']}"
     )
     print(
@@ -1472,15 +1475,42 @@ def _cmd_quantize_plan(args: argparse.Namespace) -> None:
     )
 
 
+def _cmd_quantize_verify(args: argparse.Namespace) -> None:
+    from .quantize import verify_quantized_checkpoint
+
+    rep = verify_quantized_checkpoint(
+        args.ckpt,
+        sample_layers=args.sample_layers,
+        check_dequant=not args.no_dequant,
+    )
+    if args.json:
+        print(json.dumps(rep, indent=2, ensure_ascii=False))
+    else:
+        status = "PASS" if rep["ok"] else "FAIL"
+        print(
+            f"[orbit:quantize:verify] {status} | {rep['path']} ({rep.get('gib', 0):.3f} GiB) "
+            f"layers={rep.get('n_quantized_layers', 0)} formats={rep.get('format_counts', {})} "
+            f"comfy_attn={rep.get('comfy_attention_configs', 0)}"
+        )
+        for d in rep.get("dequant_checked", []):
+            print(f"  - {d['layer']} [{d['fmt']}] shape={d['shape']} finite={d['finite']} std={d['std']} ({d['backend']})")
+        for e in rep.get("errors", []):
+            print(f"  ERROR: {e}")
+    if not rep["ok"]:
+        raise SystemExit(1)
+
+
 def _cmd_quantize_run(args: argparse.Namespace) -> None:
-    from .quantize.streaming import quantize_safetensors_rtn
+    from .quantize.streaming import quantize_safetensors_standalone
 
     solver_name = str(args.solver).strip().lower()
-    if solver_name == "rtn":
-        rep = quantize_safetensors_rtn(
+    if solver_name in ("rtn", "nvfp4_rtn"):
+        fmt = "nvfp4" if solver_name == "nvfp4_rtn" else args.format
+        rep = quantize_safetensors_standalone(
             args.src,
             args.output,
-            target_format=args.format,
+            solver_name=solver_name,
+            target_format=fmt,
             max_vram_gib=args.max_vram,
             max_ram_gib=args.max_ram,
             w6_edge=args.w6_edge,
@@ -1494,16 +1524,29 @@ def _cmd_quantize_run(args: argparse.Namespace) -> None:
 
     if not args.calib_dir:
         raise SystemExit(
-            f"Solver {solver_name!r} requires --calib-dir with pre-encoded conditioning scenes "
-            "and a model-specific activation stats provider. "
-            "Use `--solver rtn` for zero-calibration standalone runs, or use "
+            f"Solver {solver_name!r} requires --calib-dir with pre-encoded conditioning scenes. "
+            "Use `--solver rtn` or `--solver nvfp4_rtn` for zero-calibration standalone runs, or "
             "`orbit-x2v quantize plan` to inspect capacity first."
         )
-    raise SystemExit(
-        f"End-to-end Hessian calibration runner for solver {solver_name!r} is staged for the "
-        "next v0.9.1 integration step; use `StreamingBlockQuantizer` with a stats_provider "
-        "or run `--solver rtn` directly."
+    from .comfy_bridge.quantize_h3 import run_h3_streaming_ldlq
+
+    rep = run_h3_streaming_ldlq(
+        args.src,
+        args.output,
+        args.calib_dir,
+        task=args.task,
+        solver_name=solver_name,
+        target_format=args.format,
+        steps_per_scene=args.steps_per_scene,
+        w6_edge=args.w6_edge,
+        w6_tail=args.w6_tail,
+        panel_size=args.panel_size,
+        max_vram_gib=args.max_vram,
+        max_ram_gib=args.max_ram,
+        work_dir=args.work_dir,
+        resume=args.resume,
     )
+    print(json.dumps({k: v for k, v in rep.items() if k != "blocks"}, indent=2, ensure_ascii=False))
 
 
 def _cmd_tui(args: argparse.Namespace) -> None:
@@ -1732,7 +1775,7 @@ def main() -> None:
 
     p_qp = q_sub.add_parser("plan", help="Pure-CPU capacity plan for a safetensors checkpoint (zero-torch)")
     p_qp.add_argument("src", help="Source safetensors checkpoint path")
-    p_qp.add_argument("--format", choices=["w3a8", "w4a8", "w5a8", "w6a8", "hybrid_w6"], default="w4a8")
+    p_qp.add_argument("--format", choices=["w3a8", "w4a8", "w5a8", "w6a8", "hybrid_w6", "nvfp4"], default="w4a8")
     p_qp.add_argument("--solver", default="convrot_ldlq")
     p_qp.add_argument("--max-vram", type=float, default=16.0)
     p_qp.add_argument("--max-ram", type=float, default=30.0)
@@ -1746,9 +1789,11 @@ def main() -> None:
     p_qr = q_sub.add_parser("run", help="Run streaming block-wise quantization")
     p_qr.add_argument("src", help="Source safetensors checkpoint path")
     p_qr.add_argument("-o", "--output", required=True, help="Output safetensors path")
-    p_qr.add_argument("--format", choices=["w3a8", "w4a8", "w5a8", "w6a8", "hybrid_w6"], default="w4a8")
+    p_qr.add_argument("--format", choices=["w3a8", "w4a8", "w5a8", "w6a8", "hybrid_w6", "nvfp4"], default="w4a8")
     p_qr.add_argument("--solver", default="rtn")
     p_qr.add_argument("--calib-dir", default=None, help="Calibration conditioning directory (required for Hessian solvers)")
+    p_qr.add_argument("--task", choices=["fl2va", "ref2va"], default="fl2va")
+    p_qr.add_argument("--steps-per-scene", type=int, default=4)
     p_qr.add_argument("--work-dir", default=None, help="Directory for atomic per-block resume shards")
     p_qr.add_argument("--resume", action="store_true", help="Resume from existing matching journal in --work-dir")
     p_qr.add_argument("--max-vram", type=float, default=16.0)
@@ -1757,6 +1802,13 @@ def main() -> None:
     p_qr.add_argument("--w6-tail", type=int, default=10)
     p_qr.add_argument("--panel-size", type=int, default=128)
     p_qr.set_defaults(func=_cmd_quantize_run)
+
+    p_qv = q_sub.add_parser("verify", help="Verify stock-ComfyUI integrity of a quantized checkpoint")
+    p_qv.add_argument("ckpt", help="Quantized safetensors checkpoint path")
+    p_qv.add_argument("--sample-layers", type=int, default=4)
+    p_qv.add_argument("--no-dequant", action="store_true")
+    p_qv.add_argument("--json", action="store_true")
+    p_qv.set_defaults(func=_cmd_quantize_verify)
 
     args = parser.parse_args()
     args.func(args)

@@ -24,14 +24,18 @@ from .contracts import (
     normalize_target_format,
     register_solver,
 )
-from .streaming import estimate_quantize_plan
+from .allocator import AllocationResult, LayerSensitivity, allocate_w6_budget, estimate_w6_extra_bytes
+from .profiles import detect_dit_family, discover_model_layers
+from .streaming import estimate_quantize_plan, verify_quantized_checkpoint
 
 __all__ = [
     "FORMAT_TO_BITS",
     "GROUPED_W_A8_FORMATS",
     "SUPPORTED_TARGET_FORMATS",
+    "AllocationResult",
     "HessianStats",
     "LayerDescriptor",
+    "LayerSensitivity",
     "MemoryBudget",
     "QuantSink",
     "QuantSolver",
@@ -39,9 +43,14 @@ __all__ = [
     "SolvePlan",
     "SolveReport",
     "TargetSpec",
+    "allocate_w6_budget",
+    "detect_dit_family",
+    "discover_model_layers",
     "estimate_quantize_plan",
+    "estimate_w6_extra_bytes",
     "get_solver",
     "list_solvers",
     "normalize_target_format",
     "register_solver",
+    "verify_quantized_checkpoint",
 ]

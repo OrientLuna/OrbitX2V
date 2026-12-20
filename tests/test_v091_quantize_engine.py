@@ -163,10 +163,10 @@ def test_convrot_ldlq_hessian_scale_invariance_and_beats_rtn() -> None:
         sr_fp8 = payload.tensors["weight_s_rel"][0]
         sch = payload.tensors["weight_s_channel"][0]
         try:
-            from comfy_kitchen.tensor import AsymW4A8Int8Layout, TensorCoreAsymW4A8Params
+            from comfy_kitchen.tensor import AsymW4A8Int8Layout
 
             cb = payload.tensors["weight_codebook"][0]
-            params = TensorCoreAsymW4A8Params(
+            params = AsymW4A8Int8Layout.Params(
                 scale=sr_fp8,
                 orig_dtype=torch.float32,
                 orig_shape=(n, k),
@@ -174,8 +174,6 @@ def test_convrot_ldlq_hessian_scale_invariance_and_beats_rtn() -> None:
                 codebook=cb,
                 group_size=16,
                 convrot_groupsize=256,
-                symmetric=True,
-                bits=4,
             )
             w_hat = AsymW4A8Int8Layout.dequantize(q_i8, params).float()
         except Exception:
@@ -251,8 +249,8 @@ def test_streaming_quantizer_resume_and_stock_decode(tmp_path: Path) -> None:
         sch = f.get_tensor("blocks.0.attn.qkv_proj.weight_s_channel")
         cb = f.get_tensor("blocks.0.attn.qkv_proj.weight_codebook")
         assert sr.dtype == torch.float8_e4m3fn
-        if hasattr(ck, "AsymW4A8Int8Layout") and hasattr(ck, "TensorCoreAsymW4A8Params"):
-            params = ck.TensorCoreAsymW4A8Params(
+        if hasattr(ck, "AsymW4A8Int8Layout"):
+            params = ck.AsymW4A8Int8Layout.Params(
                 scale=sr,
                 orig_dtype=torch.bfloat16,
                 orig_shape=(64, 256),
@@ -260,8 +258,6 @@ def test_streaming_quantizer_resume_and_stock_decode(tmp_path: Path) -> None:
                 codebook=cb,
                 group_size=16,
                 convrot_groupsize=256,
-                symmetric=True,
-                bits=4,
             )
             w_dec = ck.AsymW4A8Int8Layout.dequantize(qdata, params)
             assert w_dec.shape == (64, 256)

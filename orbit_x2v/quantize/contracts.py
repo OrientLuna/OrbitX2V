@@ -62,6 +62,8 @@ class LayerDescriptor:
     in_features: int
     source_dtype: str = "BF16"
     block_idx: int | None = None
+    modality: str = "shared"
+    shared_input_group: str | None = None
     extra: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -248,6 +250,7 @@ def _ensure_builtin_solvers() -> None:
         return
     _BUILTINS_LOADED = True
     from . import solvers as _solvers  # noqa: F401
+    from . import solvers_nvfp4 as _solvers_nvfp4  # noqa: F401
 
 
 def register_solver(name: str, cls: type[Any]) -> None:
