@@ -33,12 +33,15 @@
 
 ### 3. 42 块剪枝 MiniMax-H3 兼容与配套量化权重
 - 新增纯 CPU 单测（`tests/test_v09_h3_42b.py`），并在 `RTX 4090 D 24 GB`、`RTX 5060 Ti 16 GB`（常驻 `99.24 s` DiT）与物理 `10 GB CMP 90HX`（`8.97 GiB` DiT 峰值，未锁页流式回退）跑通 42 块真实 BI 剪枝权重。
-- 将已有 **GPTAQ + SVDQuant (`r=32`)** 方法适配至 MiniMax-H3 产出的配套权重（`MiniMini-H3-Realita` 与 `MiniMini-H3-Singularity-V3`，`W4A8` `12.97 GiB` / `NVFP4` `11.94–11.95 GiB`）已暂存私有 Hugging Face / ModelScope 仓库，详细消融数据与 MiniMax H3 社区协议见对应模型卡。
+- 将已有 **GPTAQ + SVDQuant (`r=32`)** 方法适配至 MiniMax-H3 产出的配套权重（`OrientLuna/MiniMini-H3-Realita` 与 `OrientLuna/MiniMini-H3-Singularity-V3-4-bit`——ModelScope 沿用 `MiniMini-H3-Singularity-V3` 仓库名并配显示别名；`W4A8` `12.97 GiB` / `NVFP4` `11.94–11.95 GiB`）已暂存私有 Hugging Face / ModelScope 仓库，详细消融数据与 MiniMax H3 社区协议见对应模型卡。
+- 已完成 `MiniMini-H3-Singularity-V3-4-bit` **`NVFP4`** Blackwell 双平台端到端实测（`832×480 · 124 帧 · 20 步 · 原生精确注意力`，`0` NaN，`strict_ok=true`）：
+  - `RTX 5060 Ti 16 GB (sm_120)` · Scene B：DiT **`248.57 s`**（`12.29 s/it`），总计 `290.68 s`，DiT 峰值 `12.12 GiB`（`43/50` 块常驻），总峰值 `14.67 GiB`，`audio_rms=0.05507` / `clip=0.0`。
+  - `DGX Spark GB10 UMA (sm_121)` · Scene E（与 `llama-server` 共驻）：DiT **`191.33 s`**（`9.43 s/it`），总计 `574.58 s`（三阶段子进程隔离），CUDA 峰值 `14.09 GiB`（最低可用内存 `12.18 GiB` @ 32B TE / `19.58 GiB` @ DiT），`audio_rms=0.00669` / `peak=0.2865` / `clip=0.0`。
 - 新增外部 ComfyUI 解耦蓝图 [V09_COMFYUI_DECOUPLING_PLAN.md](V09_COMFYUI_DECOUPLING_PLAN.md)。
 
 ---
 
 ## 验证与已知限制
-- **测试状态**：`orbit-x2v` `332 passed, 2 skipped`；`ComfyUI-OrbitX2V` `87 passed`；`check_platform_imports.py --mode full` 通过（`modules=14 ast_violations=0`）。
-- **发版前待办**：`Realita` 与 `Singularity V3` 的 `NVFP4` 权重在公开前需补做 `RTX 5060 Ti` Blackwell 端到端冒烟。
+- **测试状态**：`orbit-x2v` 本地 `332 passed`、`ci/v0.9.0-precheck` 扩展矩阵全绿（`py3.11–3.13` Linux/Windows + portable）；`ComfyUI-OrbitX2V` `87 passed`；`check_platform_imports.py --mode full` 通过（`modules=14 ast_violations=0`）。
+- **发版前待办**：`MiniMini-H3-Singularity-V3-4-bit`（`W4A8` + `NVFP4`）已完成 `4090 D` / `RTX 5060 Ti` / `DGX Spark` 三平台端到端实测（待选定公开样片）；`MiniMini-H3-Realita` 的 `NVFP4` 权重在公开前仍待补做 `RTX 5060 Ti` 端到端冒烟。
 - **未纳入 / 暂缓项**：`FITQ` trellis 权重依赖外部自定义 `comfyui-fitq` 算子（原生 `comfy_kitchen` 与 `orbit-x2v` 均不支持）；Wave 3 的 42 块恢复 LoRA 仍待多提示词泛化验证后再决定是否公开。

@@ -33,12 +33,15 @@
 
 ### 3. 42-Block Pruned MiniMax-H3 Compatibility & Companion Checkpoints
 - Added pure-CPU unit tests (`tests/test_v09_h3_42b.py`) and verified 42-block real-BI pruned H3 checkpoints end to end across `RTX 4090 D 24 GB`, `RTX 5060 Ti 16 GB` (`resident_mode=true`, `99.24 s` DiT), and physical `10 GB CMP 90HX` (`8.97 GiB` DiT peak, unpinned streaming fallback).
-- Companion quantized weights adapted from existing **GPTAQ + SVDQuant (`r=32`)** methods are staged privately on Hugging Face / ModelScope (`MiniMini-H3-Realita` and `MiniMini-H3-Singularity-V3`, `W4A8` `12.97 GiB` / `NVFP4` `11.94–11.95 GiB`). See their model cards for full ablations and MiniMax H3 Community License terms.
+- Companion quantized weights adapted from existing **GPTAQ + SVDQuant (`r=32`)** methods are staged privately on Hugging Face / ModelScope (`OrientLuna/MiniMini-H3-Realita` and `OrientLuna/MiniMini-H3-Singularity-V3-4-bit` — ModelScope slug `MiniMini-H3-Singularity-V3` with display alias; `W4A8` `12.97 GiB` / `NVFP4` `11.94–11.95 GiB`). See their model cards for full ablations and MiniMax H3 Community License terms.
+- Verified `MiniMini-H3-Singularity-V3-4-bit` **`NVFP4`** end to end (`832×480 · 124 frames · 20 steps · native exact`, `0` NaN, `strict_ok=true`):
+  - `RTX 5060 Ti 16 GB (sm_120)` · Scene B: `248.57 s` DiT (`12.29 s/it`), `290.68 s` total, `12.12 GiB` DiT peak (`43/50` blocks resident), `14.67 GiB` overall peak, `audio_rms=0.05507` / `clip=0.0`.
+  - `DGX Spark GB10 UMA (sm_121)` · Scene E (co-resident with `llama-server`): `191.33 s` DiT (`9.43 s/it`), `574.58 s` total (subprocess-isolated stages), `14.09 GiB` CUDA peak (min `MemAvailable 12.18 GiB` during 32B TE / `19.58 GiB` during DiT), `audio_rms=0.00669` / `peak=0.2865` / `clip=0.0`.
 - Documented the external ComfyUI decoupling blueprint in [V09_COMFYUI_DECOUPLING_PLAN.md](V09_COMFYUI_DECOUPLING_PLAN.md).
 
 ---
 
 ## Verification & Known Limits
-- **Unit tests**: `orbit-x2v` `332 passed, 2 skipped`; `ComfyUI-OrbitX2V` `87 passed`; `check_platform_imports.py --mode full` passed (`modules=14 ast_violations=0`).
-- **Pre-release status**: `MiniMini-H3-Realita` and `MiniMini-H3-Singularity-V3` `NVFP4` builds are pending Blackwell `5060 Ti` E2E smoke tests before public weight release.
+- **Unit tests**: `orbit-x2v` `332 passed` (locally) / full `ci/v0.9.0-precheck` matrix green (`py3.11–3.13` Linux/Windows + portable); `ComfyUI-OrbitX2V` `87 passed`; `check_platform_imports.py --mode full` passed (`modules=14 ast_violations=0`).
+- **Pre-release status**: `MiniMini-H3-Singularity-V3-4-bit` (`W4A8` + `NVFP4`) is verified on `4090 D`, `RTX 5060 Ti`, and `DGX Spark` (awaiting demo clip selection before public release). `MiniMini-H3-Realita` `NVFP4` remains pending Blackwell `5060 Ti` E2E smoke testing before public weight release.
 - **Not included / deferred**: `FITQ` trellis checkpoints require external custom `comfyui-fitq` kernels (unsupported in stock `comfy_kitchen` / `orbit-x2v`). The experimental 42-block Wave 3 recovery LoRA remains on hold pending multi-prompt generalization testing.
