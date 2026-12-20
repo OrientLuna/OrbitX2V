@@ -26,7 +26,7 @@ All notable changes to **OrbitX2V (`orbit-x2v`)** are documented in this file.
 ### Added & Improved
 - **Budget-Aware Adaptive VAE Decode Scheduler (`orbit_x2v/vae_scheduler.py`, `orbit_x2v/perf_telemetry.py`)**: Added `OrbitX2VFastVAEDecode` capability discovery (`LTX-2.5` vs `MiniMax-H3`), VRAM budget planning preferring whole-clip or full-spatial temporal chunking over unnecessary spatial tiles, frame-safe `max_retries` CUDA OOM backoff, and explicit detection when `decode_tiled` ignores tiling hints.
 - **Unified Single-Line `[orbit:perf]` Telemetry (`orbit_x2v/perf_telemetry.py`)**: Added `format_perf_line()` and `emit_perf_line()` declaring explicit `fast_path=ON/OFF`, `backend`, `fallback` reason, `peak_vram_gib`, and `elapsed_s` so no optimization path degrades silently.
-- **Swiss Aperture Brand Assets & README Showcase (`assets/brand/`, `assets/grids/v061_*.jpg`)**: Added light/dark SVG `<picture>` brand assets and refreshed EN/ZH README showcases with verified RTX 5060 Ti `OrbitX2VFastVAEDecode` (`-28.9%` on LTX-2.5 `1536×896×97f`, `3.60×` / `2.47 GiB` on H3 `int8_convrot`) and Zero-Repack Multi-LoRA NVFP4 (`+3.7%` for 2 stacked LoRAs, `0 dequantize`) comparisons.
+- **Swiss Aperture Brand Assets & README Showcase (`assets/brand/`, `assets/grids/v061_*.jpg`)**: Added light/dark SVG `<picture>` brand assets and refreshed EN/ZH README showcases with verified RTX 5060 Ti `OrbitX2VFastVAEDecode` (`-28.9%` on LTX-2.5 `1536×896×97f`; H3 90f `Comfy-Org int8_convrot` VAE `3.85 s / 2.47 GiB` vs FP16 VAE `13.85 s / 5.40 GiB`) and 4-bit Multi-LoRA NVFP4 (`246.37 s → 255.46 s`, `+3.7%`, no full-base dequantization on attach) comparisons.
 
 [Release notes](docs/RELEASE_NOTES_v0.6.1.md) · [中文说明](docs/RELEASE_NOTES_v0.6.1_zh.md)
 

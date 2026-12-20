@@ -2,7 +2,7 @@
 
 [English](RELEASE_NOTES_v0.8.0.md) | **简体中文**
 
-> 本版在保留 `v0.7.0` 已验证的 10 GB 物理显存容量与量化联合加速能力的前提下，新增独立无头推理内核、像素风常驻 TUI、Agent 友好型 Playbooks 与统一性能遥测。沿用的 10 GB / 16 GB 性能基准见 [README](../README_zh.md)。
+> 本版保留已验证的 10 GB 物理显存工作流与量化权重支持，并新增独立无头推理内核、像素风常驻 TUI、Agent 友好型 Playbooks 与统一性能遥测。更新后的 10 GB / 16 GB 基准与解码器权重说明见 [README](../README_zh.md)。
 
 ---
 

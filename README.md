@@ -5,7 +5,7 @@
     <img alt="OrbitX2V" src="assets/brand/orbitx2v_logo_dark.png" width="420">
   </picture>
 
-  <p><strong>Run large video and audio-video models fast on consumer GPUs.</strong></p>
+  <p><strong>Run video and audio-video generation models on consumer GPUs.</strong></p>
 
   <p>
     <a href="docs/RELEASE_NOTES_v0.8.0.md">v0.8.0</a>
@@ -16,10 +16,21 @@
     &nbsp;·&nbsp;
     <a href="README_zh.md">简体中文</a>
   </p>
+
+  <a href="#benchmarks">
+    <picture>
+      <source media="(prefers-color-scheme: light)" srcset="assets/brand/orbit_hero_v080_light.png">
+      <source media="(prefers-color-scheme: dark)" srcset="assets/brand/orbit_hero_v080_dark.png">
+      <img src="assets/brand/orbit_hero_v080_dark.png"
+           width="840"
+           alt="Three model workflows completed on a physical 10 GB CMP 90HX; MiniMini-H3 FL2VA NVFP4 124-frame 20-step AV generation completed in 164.09 s end to end on RTX 5060 Ti 16 GB">
+    </picture>
+  </a>
 </div>
 
-- **Generates video down to 10 GB physical VRAM.** Verified on a physical 10 GB CMP 90HX across HunyuanVideo 1.5 FP8, Wan2.2 A14B FP8, and MiniMini-H3 + DWD, with automatic block streaming when memory is tight.
-- **Engine and quantized weights co-optimized across RTX 30 / 40 / 50 series and CUDA UMA platforms.** On a 16 GB RTX 5060 Ti, 124-frame MiniMini-H3 FL2VA end-to-end latency is **41.0% shorter** (278.27 s → **164.09 s**, 1.70× speedup); in a separate 90-frame FastVAE decode test, peak VRAM drops from 5.40 GiB to **2.47 GiB**.
+- **Generate video on a GPU with 10 GB of physical VRAM.** Block streaming ran HunyuanVideo 1.5, Wan2.2 A14B, and MiniMini-H3 FL2VA workflows end to end on a 10 GB CMP 90HX.
+- **Run multiple model families from ComfyUI, the CLI, or the terminal UI.** OrbitX2V supports the MiniMax-H3 family, LTX-2.5, HunyuanVideo 1.5, and Wan2.2. Community checkpoints work with supported architectures and checkpoint formats.
+- **Measured on a 16 GB RTX 5060 Ti.** MiniMini-H3 FL2VA NVFP4 generated a 124-frame, 832 × 480 video with audio in **164.09 s** end to end at 20 steps. For LTX-2.5 22B, tiled VAE decoding cut decode time from 39.93 s to **28.40 s** for 97 frames at 1536 × 896.
 
 ## Demos
 
@@ -30,7 +41,7 @@
 | Coastal Viaduct at Dawn (FL2VA) | Morning Terminal Arrival (Ref2VA A+V) |
 | :---: | :---: |
 | <img src="assets/gifs/v070_scene_d_dawn_bridge.gif" width="400" alt="Scene D MiniMini-H3-FL2VA NVFP4 preview"> | <img src="assets/gifs/v070_scene_e_sunrise_terminal.gif" width="400" alt="Scene E MiniMini-H3-Ref2VA NVFP4 English dialogue preview"> |
-| **164.09 s** (−41.0% latency · 1.70× E2E) | **166.07 s** (spoken English lip-sync A+V) |
+| **164.09 s** · SageFP8 + AV StepCache + Comfy-Org INT8-ConvRot VAE | **166.07 s** · English lip-sync; audio guard vetoed 6 skips |
 
 GIF previews omit audio. Full videos with audio are hosted on [Hugging Face](https://huggingface.co/OrientLuna/MiniMini-H3-NVFP4).
 
@@ -93,25 +104,35 @@ orbit-x2v tui
   <sub>Live diffusion preview, sampling progress, and hardware telemetry in the terminal</sub>
 </p>
 
+<a id="benchmarks"></a>
+
 ## Benchmarks
 
-### Physical 10 GB VRAM (Lowest Verified Capacity · CMP 90HX, comparable to RTX 3080 10 GB)
+### Physical 10 GB VRAM (CMP 90HX 10 GB)
 
 | Model &amp; Setup | Peak Metric &amp; Result |
 | :--- | :--- |
-| HunyuanVideo 1.5 FP8 · 832 × 480 · 33f | **6.33 GiB** sampling peak, 159.8 s E2E pass |
-| Wan2.2 A14B FP8 · 832 × 480 · 33f | **7.02 GiB** sampling peak, dual-expert E2E pass |
-| MiniMini-H3 SVDQ + pi-H3 DWD · 640 × 384 · 22f | **8.40 GiB** sampling peak, 50.73 s E2E pass |
-| MiniMini-H3 FL2VA SVDQ · 832 × 480 · 56f | **7.46 GiB** sampling peak, 241.13 s E2E pass |
+| HunyuanVideo 1.5 FP8 · 832 × 480 · 33f | **6.33 GiB** sampling peak · 159.8 s E2E |
+| Wan2.2 A14B FP8 · 832 × 480 · 33f | **7.02 GiB** sampling peak · dual-expert E2E pass |
+| MiniMini-H3 FL2VA SVDQ · 832 × 480 · 56f | **7.46 GiB** sampling peak · 241.13 s E2E |
+| MiniMini-H3 FL2VA SVDQ + pi-H3 DWD · 640 × 384 · 22f | **8.40 GiB** sampling peak · 50.73 s E2E |
 
-### 16 GB End-to-End and Decode Benchmarks (RTX 5060 Ti · 16 GB)
+### LoRA Attach, DiT Sampling, and VAE Decode (RTX 5060 Ti · 16 GB)
 
-| Workload | Baseline | Optimized | Measured Gain |
+| Test | Config A | Config B | Scope |
 | :--- | ---: | ---: | :--- |
-| MiniMini-H3 FL2VA (832 × 480, 124f, 20 steps) | 278.27 s | **164.09 s** | **41.0% shorter latency** (1.70× speedup · 0 fallbacks) |
-| MiniMini-H3 Ref2VA A+V (832 × 480, 124f) | 276.93 s | **166.07 s** | **40.0% shorter latency** (1.67× speedup) |
-| MiniMax-H3 FastVAE Decode (832 × 480, 90f) | 13.85 s (5.40 GiB) | **3.85 s (2.47 GiB)** | **3.60× speedup** (34.11 dB PSNR) |
-| LTX-2.5 22B VAE Decode (1536 × 896, 97f) | 39.93 s (14.77 GiB) | **28.40 s (8.63 GiB)** | **28.9% shorter latency** (−41.6% VRAM) |
+| MiniMini-H3 FL2VA NVFP4 (832×480, 124f, 20 steps) | 249.89 s (SDPA) | **197.02 s** (SageFP8) | DiT sampling only, same weights |
+| MiniMini-H3 FL2VA v1.0 (1024×576, 124f, 20 steps) | Baseline | **1.61×** (SageFP8 + AV StepCache) | End to end, same weights (28.73 dB PSNR) |
+| LTX-2.5 22B tiled VAE decode (1536×896, 97f) | 39.93 s (14.77 GiB) | **28.40 s (8.63 GiB)** | VAE decode only (−28.9% time, −41.6% decode VRAM) |
+
+### MiniMini-H3 NVFP4 End-to-End Time (RTX 5060 Ti · 16 GB)
+
+| Test | FP16 VAE Baseline | SageFP8 + AV StepCache + Comfy-Org INT8-ConvRot VAE | Notes |
+| :--- | ---: | ---: | :--- |
+| Scene D (FL2VA, 832×480, 124f, 20 steps) | 278.27 s | **164.09 s** | End to end |
+| Scene E (Ref2VA, 832×480, 124f, 20 steps) | 276.93 s | **166.07 s** | End to end, audio guard vetoed 6 skips |
+
+*H3, 90 frames, VAE decode only*: FP16 VAE takes 13.85 s / 5.40 GiB; Comfy-Org INT8-ConvRot VAE takes 3.85 s / 2.47 GiB.
 
 ### 24 GB Benchmarks (RTX 4090 D · 24 GB)
 
@@ -134,4 +155,4 @@ See the [full hardware matrix](docs/HARDWARE_MATRIX.md) for simulated VRAM caps 
 | [Playbooks Guide](playbooks/README.md) | [Hardware Matrix](docs/HARDWARE_MATRIX.md) |
 | [Compatibility Matrix](docs/COMPATIBILITY_MATRIX.md) | [Changelog](CHANGELOG.md) |
 
-Source code is licensed under [Apache-2.0](LICENSE). Loaded checkpoints remain subject to their upstream licenses.
+Source code is licensed under [Apache-2.0](LICENSE). Loaded checkpoints remain subject to their upstream licenses; browse companion checkpoints on [OrientLuna on Hugging Face](https://huggingface.co/OrientLuna).

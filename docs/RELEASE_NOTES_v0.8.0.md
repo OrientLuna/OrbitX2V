@@ -2,7 +2,7 @@
 
 **English** | [简体中文](RELEASE_NOTES_v0.8.0_zh.md)
 
-> This release preserves the `v0.7.0` lowest verified capacity (10 GB physical VRAM) and quantized co-optimization stack while adding a decoupled headless runtime, a persistent pixel TUI, agent-friendly Playbooks, and unified `[orbit:perf]` telemetry. Baseline 10 GB / 16 GB benchmarks remain in [README](../README.md).
+> This release preserves verified 10 GB physical VRAM workflows and quantized checkpoint support while adding a decoupled headless runtime, a persistent pixel TUI, agent-friendly Playbooks, and unified `[orbit:perf]` telemetry. Updated 10 GB / 16 GB benchmarks and decoder weight notes are in [README](../README.md).
 
 ---
 

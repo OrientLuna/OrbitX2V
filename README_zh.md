@@ -5,7 +5,7 @@
     <img alt="OrbitX2V" src="assets/brand/orbitx2v_logo_dark.png" width="420">
   </picture>
 
-  <p><strong>在消费级显卡上高速运行大型视频与音视频生成模型。</strong></p>
+  <p><strong>在消费级显卡上运行视频与音视频生成模型。</strong></p>
 
   <p>
     <a href="docs/RELEASE_NOTES_v0.8.0_zh.md">v0.8.0</a>
@@ -16,10 +16,21 @@
     &nbsp;·&nbsp;
     <a href="README.md">English</a>
   </p>
+
+  <a href="#benchmarks">
+    <picture>
+      <source media="(prefers-color-scheme: light)" srcset="assets/brand/orbit_hero_v080_light.png">
+      <source media="(prefers-color-scheme: dark)" srcset="assets/brand/orbit_hero_v080_dark.png">
+      <img src="assets/brand/orbit_hero_v080_dark.png"
+           width="840"
+           alt="10 GB 物理显存跑通三个模型工作流；RTX 5060 Ti 16 GB 生成 MiniMini-H3 FL2VA NVFP4 音视频（124 帧、20 步）端到端耗时 164.09 秒">
+    </picture>
+  </a>
 </div>
 
-- **最低 10 GB 物理显存即可生成视频。** 已在 10 GB 的 CMP 90HX 上跑通 HunyuanVideo 1.5 FP8、Wan2.2 A14B FP8 与 MiniMini-H3 + DWD，显存紧张时引擎可自动启用流式加载。
-- **推理引擎与量化模型权重联合优化，覆盖 RTX 30 / 40 / 50 系及 CUDA 统一内存平台。** 在 16 GB RTX 5060 Ti 上，124 帧 MiniMini-H3 FL2VA 端到端耗时缩短 **41.0%**（278.27 s → **164.09 s**，加速比 1.70×）；另在 90 帧 FastVAE 解码测试中，峰值显存由 5.40 GiB 降至 **2.47 GiB**。
+- **10 GB 物理显存也能生成视频。** 按块流式加载已在 10 GB 物理显存显卡（CMP 90HX）上跑通 HunyuanVideo 1.5、Wan2.2 A14B 和 MiniMini-H3 FL2VA 的指定工作流。
+- **一个引擎，多种模型和入口。** 在 ComfyUI、命令行或终端界面（TUI）运行 MiniMax-H3 家族、LTX-2.5、HunyuanVideo 1.5 和 Wan2.2。社区权重在架构与格式受支持时也可直接使用。
+- **RTX 5060 Ti 16 GB 实测。** MiniMini-H3 FL2VA NVFP4 生成 832 × 480、124 帧音视频，20 步端到端耗时 **164.09 秒**；LTX-2.5 22B 分块 VAE 解码 1536 × 896、97 帧，解码耗时从 39.93 秒降至 **28.40 秒**。
 
 <a id="demos"></a>
 
@@ -29,10 +40,10 @@
 
 832 × 480 · 124 帧 · 20 步
 
-| 晨曦海岸高架桥（FL2VA） | 旭日站台抵达（Ref2VA 音画对话） |
+| 晨曦海岸高架桥（FL2VA 首尾帧） | 旭日站台抵达（Ref2VA 角色参考音画） |
 | :---: | :---: |
 | <img src="assets/gifs/v070_scene_d_dawn_bridge.gif" width="400" alt="Scene D MiniMini-H3-FL2VA NVFP4 预览"> | <img src="assets/gifs/v070_scene_e_sunrise_terminal.gif" width="400" alt="Scene E MiniMini-H3-Ref2VA NVFP4 英文对话预览"> |
-| **164.09 s**（耗时 −41.0% · 1.70× 端到端） | **166.07 s**（英文语音唇形同步） |
+| **164.09 s** · SageFP8 + AV StepCache + Comfy-Org INT8-ConvRot VAE | **166.07 s** · 英文对白与口型同步；音频保护阻止了 6 次跳步 |
 
 GIF 不包含音轨，带声原片可前往 [Hugging Face 模型仓](https://huggingface.co/OrientLuna/MiniMini-H3-NVFP4) 查看。
 
@@ -99,23 +110,31 @@ orbit-x2v tui
 
 ## 实测性能
 
-### 物理 10 GB 显存实测（最低已验证容量 · CMP 90HX，约等于 RTX 3080 10 GB）
+### 物理 10 GB 显卡实测（CMP 90HX 10 GB）
 
-| 模型与配置 | 峰值口径与结果 |
+| 模型与配置 | 采样峰值与端到端耗时 |
 | :--- | :--- |
-| HunyuanVideo 1.5 FP8 · 832 × 480 · 33 帧 | **6.33 GiB** 采样峰值，159.8 s 端到端通过 |
-| Wan2.2 A14B FP8 · 832 × 480 · 33 帧 | **7.02 GiB** 采样峰值，双专家端到端通过 |
-| MiniMini-H3 SVDQ + pi-H3 DWD · 640 × 384 · 22 帧 | **8.40 GiB** 采样峰值，50.73 s 端到端通过 |
-| MiniMini-H3 FL2VA SVDQ · 832 × 480 · 56 帧 | **7.46 GiB** 采样峰值，241.13 s 端到端通过 |
+| HunyuanVideo 1.5 FP8 · 832 × 480 · 33 帧 | **6.33 GiB** 采样峰值 · 159.8 s 端到端 |
+| Wan2.2 A14B FP8 · 832 × 480 · 33 帧 | **7.02 GiB** 采样峰值 · 双专家端到端通过 |
+| MiniMini-H3 FL2VA SVDQ · 832 × 480 · 56 帧 | **7.46 GiB** 采样峰值 · 241.13 s 端到端 |
+| MiniMini-H3 FL2VA SVDQ + pi-H3 DWD · 640 × 384 · 22 帧 | **8.40 GiB** 采样峰值 · 50.73 s 端到端 |
 
-### 16 GB 端到端与解码性能（RTX 5060 Ti · 16 GB）
+### LoRA 挂载、DiT 采样与 VAE 解码（RTX 5060 Ti · 16 GB）
 
-| 实测项目 | 基线 | 优化后 | 实测收益 |
+| 测试项 | 配置 A | 配置 B | 测量范围 |
 | :--- | ---: | ---: | :--- |
-| MiniMini-H3 FL2VA（832 × 480，124 帧，20 步） | 278.27 s | **164.09 s** | **耗时缩短 41.0%**（加速比 1.70× · 0 回退） |
-| MiniMini-H3 Ref2VA 音画（832 × 480，124 帧） | 276.93 s | **166.07 s** | **耗时缩短 40.0%**（加速比 1.67×） |
-| MiniMax-H3 FastVAE 解码（832 × 480，90 帧） | 13.85 s（5.40 GiB） | **3.85 s（2.47 GiB）** | **加速比 3.60×**（34.11 dB PSNR） |
-| LTX-2.5 22B VAE 解码（1536 × 896，97 帧） | 39.93 s（14.77 GiB） | **28.40 s（8.63 GiB）** | **耗时缩短 28.9%**（显存 −41.6%） |
+| MiniMini-H3 FL2VA NVFP4（832×480，124 帧，20 步） | 249.89 s（SDPA） | **197.02 s**（SageFP8） | 仅 DiT 采样阶段，同权重对照 |
+| MiniMini-H3 FL2VA v1.0（1024×576，124 帧，20 步） | 基线 | **1.61×**（SageFP8 + AV StepCache） | 端到端，同权重对照（28.73 dB PSNR） |
+| LTX-2.5 22B 分块 VAE 解码（1536×896，97 帧） | 39.93 s（14.77 GiB） | **28.40 s（8.63 GiB）** | 仅 VAE 解码（耗时 −28.9%，解码阶段显存 −41.6%） |
+
+### MiniMini-H3 NVFP4 端到端耗时（RTX 5060 Ti · 16 GB）
+
+| 测试项 | FP16 VAE 基线 | SageFP8 + AV StepCache + Comfy-Org INT8-ConvRot VAE | 备注 |
+| :--- | ---: | ---: | :--- |
+| Scene D（FL2VA，832×480，124 帧，20 步） | 278.27 s | **164.09 s** | 端到端 |
+| Scene E（Ref2VA，832×480，124 帧，20 步） | 276.93 s | **166.07 s** | 端到端，音频保护阻止了 6 次跳步 |
+
+*H3，90 帧，仅 VAE 解码*：FP16 VAE 为 13.85 s / 5.40 GiB；Comfy-Org INT8-ConvRot VAE 为 3.85 s / 2.47 GiB。
 
 ### 24 GB 实测（RTX 4090 D · 24 GB）
 
@@ -138,4 +157,4 @@ orbit-x2v tui
 | [Playbooks 指南](playbooks/README.md) | [硬件矩阵](docs/HARDWARE_MATRIX_zh.md) |
 | [模型兼容性](docs/COMPATIBILITY_MATRIX_zh.md) | [更新日志](CHANGELOG.md) |
 
-源码采用 [Apache-2.0](LICENSE) 许可证。模型权重遵循各自的上游许可证。
+源码采用 [Apache-2.0](LICENSE) 许可证。模型权重遵循各自的上游许可证，配套量化权重见 [OrientLuna 模型页](https://huggingface.co/OrientLuna)。
