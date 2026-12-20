@@ -67,10 +67,106 @@ def _load_block_weights(sf: Any, keys: set[str], blk_idx: int, blk_mod: Any, key
             if w.dtype == torch.int8 and sk in keys and cqk in keys:
                 cq_raw = bytes(sf.get_tensor(cqk).tolist()).decode("utf-8", errors="ignore")
                 cq_obj = json.loads(cq_raw)
-                if cq_obj.get("format") == "int8_convrot":
-                    gs = int(cq_obj.get("convrot_groupsize", 256))
-                    w = dequantize_int8_convrot(w, sf.get_tensor(sk), group_size=gs, dtype=torch.bfloat16, device="cuda")
-            param.data.copy_(w.to(device=param.device, dtype=param.dtype))
+                cq_fmt = str(cq_obj.get("format", "")).strip().lower()
+                if cq_fmt in ("int8_convrot", "int8_tensorwise"):
+                    sc = sf.get_tensor(sk)
+                    target_dt = param.dtype if pname == "adaln_proj.linear.weight" else torch.bfloat16
+                    if bool(cq_obj.get("convrot", cq_fmt == "int8_convrot")):
+                        gs = int(cq_obj.get("convrot_groupsize", 256))
+                        w = dequantize_int8_convrot(w, sc, group_size=gs, dtype=target_dt, device="cuda")
+                    else:
+                        w = (w.to(device="cuda", dtype=torch.float32) * sc.to(device="cuda", dtype=torch.float32)).to(
+                            dtype=target_dt
+                        )
+                    param.data.copy_(w.to(device=param.device, dtype=param.dtype))
+                    continue
+            target_dt = w.dtype if "rope" in pname else (param.dtype if pname == "adaln_proj.linear.weight" else torch.bfloat16)
+            param.data.copy_(w.to(device=param.device, dtype=target_dt).to(dtype=param.dtype))
+
+
+def load_w6_layer_names(path: Path | str | None) -> set[str] | None:
+    """Load promoted W6 layer names from a JSON list or ``{"promoted_layers": [...]}`` file."""
+    if path is None:
+        return None
+    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    if isinstance(raw, list):
+        return {str(x) for x in raw}
+    if isinstance(raw, dict):
+        if "promoted_layers" in raw and isinstance(raw["promoted_layers"], list):
+            return {str(x) for x in raw["promoted_layers"]}
+        if "layers" in raw and isinstance(raw["layers"], list):
+            return {str(x) for x in raw["layers"]}
+    raise ValueError(f"Unsupported W6 layer JSON format in {path}")
+
+
+def encode_h3_calib_corpus(
+    scenes: list[tuple[str, str, str]],
+    refs_dir: Path | str,
+    calib_dir: Path | str,
+    *,
+    task: str = "fl2va",
+    clip_name: str = "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+    video_vae_name: str = "minimax_h3_video_vae_fp16.safetensors",
+    width: int = 832,
+    height: int = 480,
+    length: int = 124,
+) -> list[Path]:
+    """Encode MiniMax-H3 calibration scenes with strict holdout guard and ``malloc_trim(0)``."""
+    import numpy as np
+    import torch
+    from PIL import Image
+    import comfy.model_management as mm
+    import nodes as comfy_nodes
+    from comfy_extras.nodes_minimax_h3 import MiniMaxH3ImageToVideo, MiniMaxH3ReferenceToVideo
+
+    refs_p = Path(refs_dir)
+    calib_p = Path(calib_dir)
+    calib_p.mkdir(parents=True, exist_ok=True)
+    written: list[Path] = []
+
+    for sid, fname, base_prompt in scenes:
+        assert "scene_d" not in str(fname).lower(), f"Holdout leak detected in ref filename: {fname}"
+        assert "scene_d" not in str(sid).lower(), f"Holdout leak detected in scene id: {sid}"
+        ref_path = refs_p / fname
+        if not ref_path.is_file():
+            raise FileNotFoundError(f"Missing calibration reference image: {ref_path}")
+        out_pt = calib_p / f"{task}_scene_{sid}_cond.pt"
+
+        with torch.inference_mode():
+            clip_obj = comfy_nodes.CLIPLoader().load_clip(clip_name, type="minimax_h3")[0]
+            vvae = comfy_nodes.VAELoader().load_vae(video_vae_name)[0]
+            im = Image.open(ref_path).convert("RGB")
+            img_t = torch.from_numpy(np.asarray(im, dtype=np.float32) / 255.0).unsqueeze(0)
+            if task == "ref2va":
+                prompt = f"In this anime scene based on <Picture 1>, {base_prompt}"
+                cond, lat = MiniMaxH3ReferenceToVideo.execute(
+                    clip=clip_obj,
+                    vae=vvae,
+                    prompt=prompt,
+                    width=width,
+                    height=height,
+                    length=length,
+                    ref_image_size="match",
+                    ref_images={"ref_image_1": img_t},
+                )
+            else:
+                cond, lat = MiniMaxH3ImageToVideo.execute(
+                    clip=clip_obj,
+                    vae=vvae,
+                    prompt=base_prompt,
+                    width=width,
+                    height=height,
+                    length=length,
+                    first_frame=img_t,
+                )
+            _atomic_save_state(out_pt, {"cond": cond, "latent": lat, "task": task, "scene_id": sid, "ref": fname})
+            written.append(out_pt)
+            del clip_obj, vvae, cond, lat
+            mm.unload_all_models()
+            mm.soft_empty_cache()
+            _tight_cleanup()
+
+    return written
 
 
 def _atomic_save_state(path: Path, state: dict[str, Any]) -> None:
@@ -91,7 +187,10 @@ def _capture_block0_states(
     import comfy.model_management as mm
     import comfy.samplers as cs
     import comfy.sd
+    from comfy_extras.nodes_custom_sampler import BasicGuider, KSamplerSelect, RandomNoise, SamplerCustomAdvanced
 
+    if tmp_states_dir.exists():
+        shutil.rmtree(tmp_states_dir)
     tmp_states_dir.mkdir(parents=True, exist_ok=True)
     sample_paths: list[Path] = []
     spec: dict[str, Any] = {}
@@ -102,11 +201,11 @@ def _capture_block0_states(
         b0 = dm.blocks[0]
         spec = {
             "n_blocks": len(dm.blocks),
-            "hidden": int(b0.norm1.weight.shape[0]),
+            "hidden": int(b0.attn.qkv_proj.weight.shape[1]),
             "heads": int(b0.attn.heads),
             "head_dim": int(b0.attn.head_dim),
-            "ffn": int(b0.mlp.fc1.weight.shape[0]),
-            "t_dim": int(b0.adaln_proj.linear.in_features),
+            "ffn": int(b0.mlp.fc1.weight.shape[0] // 2),
+            "t_dim": int(b0.adaln_proj.linear.weight.shape[1]),
             "eps": float(getattr(b0.norm1, "eps", 1e-6)),
             "qk_eps": float(getattr(b0.attn.q_norm, "eps", 1e-6)),
             "apply_silu": bool(getattr(b0.adaln_proj, "apply_silu", True)),
@@ -114,68 +213,75 @@ def _capture_block0_states(
         }
 
         def _clone_seg(seg: Any) -> Any:
+            if seg is None:
+                return None
             if isinstance(seg, torch.Tensor):
-                return seg.detach().to(device="cpu")
-            if isinstance(seg, list):
-                return [_clone_seg(x) for x in seg]
-            if isinstance(seg, tuple):
-                return tuple(_clone_seg(x) for x in seg)
+                return seg.detach().cpu().clone()
+            if isinstance(seg, (list, tuple)):
+                return type(seg)(_clone_seg(x) for x in seg)
             if isinstance(seg, dict):
                 return {k: _clone_seg(v) for k, v in seg.items()}
             return seg
 
-        captured_holder: list[dict[str, Any]] = []
+        cur_scene_count = 0
 
         def _pre(_mod: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
-            x = args[0] if len(args) > 0 else kwargs.get("x")
-            t_emb = args[1] if len(args) > 1 else kwargs.get("t_emb")
-            mod_seg = args[2] if len(args) > 2 else kwargs.get("mod_segments")
-            rope = args[3] if len(args) > 3 else kwargs.get("rope_freqs")
-            captured_holder.append(
+            nonlocal cur_scene_count
+            if cur_scene_count >= steps_per_scene:
+                return
+            x = args[0] if len(args) > 0 else kwargs["x"]
+            t_emb = args[1] if len(args) > 1 else kwargs["t_emb"]
+            mod_seg = args[2] if len(args) > 2 else kwargs["mod_segments"]
+            rope = args[3] if len(args) > 3 else kwargs["rope_freqs"]
+            sp = tmp_states_dir / f"sample_{len(sample_paths):02d}.pt"
+            _atomic_save_state(
+                sp,
                 {
-                    "x": x.detach().to(device="cpu", dtype=torch.bfloat16),
-                    "t_emb": t_emb.detach().to(device="cpu"),
+                    "x": x.detach().to(device="cpu", dtype=torch.bfloat16).clone(),
+                    "t_emb": t_emb.detach().to(device="cpu", dtype=torch.bfloat16).clone(),
                     "mod_segments": _clone_seg(mod_seg),
-                    "rope_freqs": _clone_seg(rope),
-                }
+                    "rope_freqs": rope.detach().to(device="cpu").clone() if isinstance(rope, torch.Tensor) else rope,
+                },
             )
+            sample_paths.append(sp)
+            cur_scene_count += 1
 
         hook = b0.register_forward_pre_hook(_pre, with_kwargs=True)
         try:
-            sigmas = cs.calculate_sigmas(mp.get_model_object("model_sampling"), "simple", 20)
-            picks = [int(round(i * (len(sigmas) - 2) / max(1, steps_per_scene - 1))) for i in range(steps_per_scene)]
+            sigmas = cs.calculate_sigmas(mp.get_model_object("model_sampling"), "simple", steps_per_scene)
             for s_idx, cp in enumerate(cond_paths):
+                cur_scene_count = 0
                 pack = torch.load(cp, map_location="cpu", weights_only=False)
-                cond = pack["cond"]
-                lat = pack["latent"]["samples"]
-                for k_i in picks:
-                    captured_holder.clear()
-                    t_val = sigmas[k_i].unsqueeze(0).cuda()
-                    x_in = lat.cuda() if not hasattr(lat, "is_nested") else lat.to("cuda")
-                    mp.model.apply_model(x_in, t_val, c_crossattn=cond[0][0].cuda())
-                    if captured_holder:
-                        sp = tmp_states_dir / f"s{s_idx:02d}_k{k_i:02d}.pt"
-                        _atomic_save_state(sp, captured_holder[-1])
-                        sample_paths.append(sp)
+                _ = SamplerCustomAdvanced.execute(
+                    RandomNoise.execute(4207 + s_idx)[0],
+                    BasicGuider.execute(mp, pack["cond"])[0],
+                    KSamplerSelect.execute("euler")[0],
+                    sigmas,
+                    pack["latent"],
+                )
+                del pack
         finally:
             hook.remove()
             mp.detach(unpatch_all=True)
-            del mp, dm
+            del mp, dm, b0
             mm.unload_all_models()
             mm.soft_empty_cache()
             _tight_cleanup()
 
+    if not sample_paths:
+        raise RuntimeError("No block[0] samples captured for MiniMax-H3 Hessian calibration")
     return spec, sample_paths
 
 
 def run_h3_streaming_ldlq(
     src_path: Path | str,
     out_path: Path | str,
-    calib_dir: Path | str,
+    calib_dir: Path | str | None = None,
     *,
     task: str = "fl2va",
     solver_name: str = "convrot_ldlq",
     target_format: str = "w4a8",
+    scale_rule: str = "four_over_six",
     steps_per_scene: int = 4,
     w6_edge: int = 2,
     w6_tail: int = 10,
@@ -186,45 +292,107 @@ def run_h3_streaming_ldlq(
     max_ram_gib: float = 30.0,
     work_dir: Path | str | None = None,
     resume: bool = False,
+    hessian_cache_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Run full-rank streaming calibration + quantization on MiniMax-H3 checkpoints."""
     import torch
     from safetensors import safe_open
-    import comfy.ldm.minimax.model as mm_h3
-    import comfy.ops
+    from ..quantize.profiles import discover_model_layers
+    from ..quantize.streaming import read_safetensors_header_cpu
 
     src_p = Path(src_path)
     out_p = Path(out_path)
-    calib_p = Path(calib_dir)
-    cond_paths = sorted(calib_p.glob(f"{task}_scene_*_cond.pt"))
-    if len(cond_paths) < 1:
-        raise FileNotFoundError(f"No calibration cond files matching {task}_scene_*_cond.pt in {calib_p}")
+    hess_dir = Path(hessian_cache_dir) if hessian_cache_dir is not None else None
+    if hess_dir is not None:
+        hess_dir.mkdir(parents=True, exist_ok=True)
+
+    header, _meta = read_safetensors_header_cpu(src_p)
+    _family, key_prefix, layers = discover_model_layers(header)
+    block_ids = sorted({int(l.block_idx or 0) for l in layers})
+    all_hess_cached = hess_dir is not None and bool(block_ids) and all(
+        (hess_dir / f"block_{b:02d}_hess.pt").is_file() for b in block_ids
+    )
+
+    cond_paths: list[Path] = []
+    if not all_hess_cached:
+        if calib_dir is None:
+            raise ValueError("calib_dir is required unless all per-block Hessians exist in hessian_cache_dir")
+        calib_p = Path(calib_dir)
+        cond_paths = sorted(calib_p.glob(f"{task}_scene_*_cond.pt"))
+        if len(cond_paths) < 1:
+            raise FileNotFoundError(f"No calibration cond files matching {task}_scene_*_cond.pt in {calib_p}")
+        for cp in cond_paths:
+            assert "scene_d" not in cp.name.lower(), f"Holdout leak detected in calibration file: {cp}"
 
     tmp_states_dir = Path(tempfile.mkdtemp(prefix="orbit_h3_calib_"))
     t0 = time.perf_counter()
+    capture_s = 0.0
+    hess_hits = 0
+    hess_misses = 0
     try:
-        spec, sample_paths = _capture_block0_states(src_p, cond_paths, tmp_states_dir, steps_per_scene)
-        blk = mm_h3.DiTBlock(
-            hidden=spec["hidden"],
-            heads=spec["heads"],
-            head_dim=spec["head_dim"],
-            ffn=spec["ffn"],
-            t_dim=spec["t_dim"],
-            eps=spec["eps"],
-            qk_eps=spec["qk_eps"],
-            apply_silu=spec["apply_silu"],
-            adaln_dtype=spec["adaln_dtype"],
-            dtype=torch.bfloat16,
-            device="cuda",
-            operations=comfy.ops.disable_weight_init,
-        ).eval()
-        blk.requires_grad_(False)
+        blk = None
+        sample_paths: list[Path] = []
+        sf_handle = None
+        all_keys: set[str] = set()
 
-        sf_handle = safe_open(str(src_p), framework="pt", device="cpu")
-        all_keys = set(sf_handle.keys())
-        key_prefix = "model.diffusion_model." if any(k.startswith("model.diffusion_model.blocks.") for k in all_keys) else ""
+        if not all_hess_cached:
+            import comfy.ldm.minimax.model as mm_h3
+            import comfy.ops
+
+            tc0 = time.perf_counter()
+            spec, sample_paths = _capture_block0_states(src_p, cond_paths, tmp_states_dir, steps_per_scene)
+            capture_s = time.perf_counter() - tc0
+            blk = mm_h3.DiTBlock(
+                hidden=spec["hidden"],
+                heads=spec["heads"],
+                head_dim=spec["head_dim"],
+                ffn=spec["ffn"],
+                t_dim=spec["t_dim"],
+                eps=spec["eps"],
+                qk_eps=spec["qk_eps"],
+                apply_silu=spec["apply_silu"],
+                adaln_dtype=spec["adaln_dtype"],
+                dtype=torch.bfloat16,
+                device="cuda",
+                operations=comfy.ops.disable_weight_init,
+            ).eval()
+            blk.requires_grad_(False)
+            sf_handle = safe_open(str(src_p), framework="pt", device="cpu")
+            all_keys = set(sf_handle.keys())
 
         def _stats_provider(b_idx: int, b_layers: list[LayerDescriptor]) -> dict[str, HessianStats]:
+            nonlocal hess_hits, hess_misses
+            cache_file = (hess_dir / f"block_{b_idx:02d}_hess.pt") if hess_dir is not None else None
+            if cache_file is not None and cache_file.is_file():
+                cached = torch.load(cache_file, map_location="cpu", weights_only=False)
+                hess_hits += 1
+                if not all_hess_cached and blk is not None and sf_handle is not None:
+                    # Advance tmp_states through blk so subsequent uncached blocks stay aligned.
+                    _load_block_weights(sf_handle, all_keys, b_idx, blk, key_prefix=key_prefix)
+                    with torch.inference_mode():
+                        for sp in sample_paths:
+                            st = torch.load(sp, map_location="cpu", weights_only=False)
+                            x = st["x"].cuda()
+                            t_emb = st["t_emb"].cuda()
+                            mod_seg = _to_cuda_nested(st["mod_segments"])
+                            rope = st["rope_freqs"].cuda() if isinstance(st["rope_freqs"], torch.Tensor) else st["rope_freqs"]
+                            out = blk(x, t_emb, mod_seg, rope, transformer_options={})
+                            st["x"] = out.detach().to(device="cpu", dtype=torch.bfloat16)
+                            _atomic_save_state(sp, st)
+                            del st, x, t_emb, mod_seg, rope, out
+                    _tight_cleanup()
+                return {
+                    k: HessianStats(
+                        matrix=v["matrix"],
+                        n_tokens=int(v["n_tokens"]),
+                        basis="original",
+                        normalization="mean_token_outer_v1",
+                    )
+                    for k, v in cached.items()
+                }
+
+            assert blk is not None and sf_handle is not None
+            hess_misses += 1
             _load_block_weights(sf_handle, all_keys, b_idx, blk, key_prefix=key_prefix)
             accums: dict[str, HessianAccumulator] = {}
             hooks = []
@@ -261,10 +429,17 @@ def run_h3_streaming_ldlq(
                 h.remove()
             out_stats = {k: acc.finalize(to_cpu=True, basis="original") for k, acc in accums.items()}
             accums.clear()
+            if cache_file is not None:
+                _atomic_save_state(
+                    cache_file,
+                    {k: {"matrix": v.matrix, "n_tokens": int(v.n_tokens)} for k, v in out_stats.items()},
+                )
             _tight_cleanup()
             return out_stats
 
-        solver = get_solver(solver_name)
+        s_key = str(solver_name).strip().lower()
+        solver_kwargs = {"scale_rule": scale_rule} if s_key in ("nvfp4_rtn", "nvfp4_ldlq") else {}
+        solver = get_solver(s_key, **solver_kwargs)
         budget = MemoryBudget(max_vram_gib=max_vram_gib, max_ram_gib=max_ram_gib)
         quantizer = StreamingBlockQuantizer(
             solver,
@@ -273,19 +448,124 @@ def run_h3_streaming_ldlq(
             w6_edge=w6_edge,
             w6_tail=w6_tail,
             w6_layer_names=w6_layer_names,
+            scale_rule=scale_rule,
             damp=damp,
             panel_size=panel_size,
+        )
+        calib_sig: dict[str, Any] = (
+            {"mode": "hessian_cache", "task": task, "n_blocks": len(block_ids)}
+            if all_hess_cached
+            else {"task": task, "n_scenes": len(cond_paths), "steps_per_scene": steps_per_scene}
         )
         rep = quantizer.quantize(
             src_p,
             out_p,
             stats_provider=_stats_provider,
-            calib_signature={"task": task, "n_scenes": len(cond_paths), "steps_per_scene": steps_per_scene},
+            calib_signature=calib_sig,
             work_dir=work_dir,
             resume=resume,
         )
+        rep["capture_s"] = round(capture_s, 3)
+        rep["hessian_cache_hits"] = hess_hits
+        rep["hessian_cache_misses"] = hess_misses
+        rep["all_hessian_cached"] = all_hess_cached
         rep["elapsed_total_s"] = round(time.perf_counter() - t0, 3)
         return rep
     finally:
         shutil.rmtree(tmp_states_dir, ignore_errors=True)
         _tight_cleanup()
+
+
+def profile_h3_w6_sensitivity(
+    src_path: Path | str,
+    hessian_cache_dir: Path | str,
+    out_json: Path | str,
+    *,
+    damp: float = 0.01,
+    group_size: int = 16,
+    convrot_groupsize: int = 256,
+    panel_size: int = 128,
+    max_vram_gib: float = 16.0,
+    max_ram_gib: float = 30.0,
+) -> dict[str, Any]:
+    """Compute per-layer exact H-weighted W4 vs W6 proxy error from cached H3 Hessians."""
+    import torch
+    from safetensors import safe_open
+    from ..quantize.math_convrot import convrot_reverse_cholesky
+    from ..quantize.profiles import discover_model_layers
+    from ..quantize.streaming import (
+        _load_source_weight_float,
+        compute_layer_w4_w6_sensitivity,
+        read_safetensors_header_cpu,
+    )
+
+    src_p = Path(src_path)
+    hess_dir = Path(hessian_cache_dir)
+    out_p = Path(out_json)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    header, _meta = read_safetensors_header_cpu(src_p)
+    family, key_prefix, layers = discover_model_layers(header)
+    by_block: dict[int, list[LayerDescriptor]] = {}
+    for ld in layers:
+        by_block.setdefault(int(ld.block_idx or 0), []).append(ld)
+
+    budget = MemoryBudget(max_vram_gib=max_vram_gib, max_ram_gib=max_ram_gib)
+    records: list[dict[str, Any]] = []
+    t0 = time.perf_counter()
+    with safe_open(str(src_p), framework="pt", device="cpu") as sf:
+        all_keys = set(sf.keys())
+        for b_idx in sorted(by_block):
+            cf = hess_dir / f"block_{b_idx:02d}_hess.pt"
+            if not cf.is_file():
+                raise FileNotFoundError(f"Missing cached Hessian for block {b_idx}: {cf}")
+            cached = torch.load(cf, map_location="cpu", weights_only=False)
+            u_cache: dict[str, tuple[Any, Any]] = {}
+            for ld in by_block[b_idx]:
+                h_cpu = cached[ld.name]["matrix"]
+                u_cached = None
+                if ld.shared_input_group:
+                    if ld.shared_input_group not in u_cache:
+                        fdev = (
+                            torch.device("cuda", torch.cuda.current_device())
+                            if (torch.cuda.is_available() and (4 * ld.in_features * ld.in_features * 4 + (128 << 20)) <= budget.usable_vram_bytes)
+                            else torch.device("cpu")
+                        )
+                        u_cache[ld.shared_input_group] = convrot_reverse_cholesky(
+                            h_cpu,
+                            damp=damp,
+                            group_size=convrot_groupsize,
+                            out_dtype=torch.float64,
+                            keep_on_gpu=False,
+                            device=fdev,
+                        )
+                    u_cached = u_cache[ld.shared_input_group]
+                w_cpu = _load_source_weight_float(sf, all_keys, f"{key_prefix}{ld.name}", convrot_groupsize)
+                rec = compute_layer_w4_w6_sensitivity(
+                    w_cpu,
+                    h_cpu,
+                    ld,
+                    damp=damp,
+                    group_size=group_size,
+                    convrot_groupsize=convrot_groupsize,
+                    panel_size=panel_size,
+                    budget=budget,
+                    u_cached=u_cached,
+                )
+                records.append(rec)
+                del w_cpu
+            u_cache.clear()
+            del cached
+            _tight_cleanup()
+
+    payload = {
+        "family": family,
+        "source": str(src_p),
+        "hessian_cache_dir": str(hess_dir),
+        "damp": damp,
+        "elapsed_s": round(time.perf_counter() - t0, 3),
+        "layers": records,
+    }
+    tmp = out_p.with_suffix(out_p.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    os.replace(tmp, out_p)
+    return payload

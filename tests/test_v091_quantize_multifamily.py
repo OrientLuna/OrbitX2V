@@ -208,3 +208,192 @@ def test_nvfp4_four_over_six_ldlq_scale_invariance_and_stock_decode() -> None:
     h_ldlq, _ = _decode_err(o_l1)
     assert w_46 <= w_std * 1.0001, f"4/6 should never worsen per-block MSE: {w_46} vs {w_std}"
     assert h_ldlq < 0.85 * h_46, f"NVFP4 LDLQ should cut H-weighted error >=15%: {h_ldlq} vs {h_46}"
+
+
+def test_int8_tensorwise_convrot_and_plain_source_dequant(tmp_path: Path) -> None:
+    import torch
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+    from orbit_x2v.quantize.math_convrot import convrot_rotate_cols, regular_hadamard
+    from orbit_x2v.quantize.streaming import _load_source_weight_float
+
+    gen = torch.Generator(device="cpu").manual_seed(7)
+    w_rot_orig = torch.randn((128, 256), generator=gen, dtype=torch.float32) * 0.2
+    w_plain_orig = torch.randn((128, 256), generator=gen, dtype=torch.float32) * 0.2
+
+    h_reg = regular_hadamard(256, dtype=torch.float32, device="cpu")
+    w_rot = convrot_rotate_cols(w_rot_orig, h_reg, 256)
+    s_rot = (w_rot.abs().amax(dim=1, keepdim=True) / 127.0).clamp(min=1e-8)
+    q_rot = (w_rot / s_rot).round().clamp(-127, 127).to(torch.int8)
+
+    s_plain = (w_plain_orig.abs().amax(dim=1, keepdim=True) / 127.0).clamp(min=1e-8)
+    q_plain = (w_plain_orig / s_plain).round().clamp(-127, 127).to(torch.int8)
+
+    cq_rot = torch.tensor(
+        list(json.dumps({"format": "int8_tensorwise", "convrot": True, "convrot_groupsize": 256}).encode("utf-8")),
+        dtype=torch.uint8,
+    )
+    cq_plain = torch.tensor(
+        list(json.dumps({"format": "int8_tensorwise", "convrot": False}).encode("utf-8")),
+        dtype=torch.uint8,
+    )
+
+    p = tmp_path / "src_int8.safetensors"
+    save_file(
+        {
+            "model.diffusion_model.blocks.0.attn.qkv_proj.weight": q_rot,
+            "model.diffusion_model.blocks.0.attn.qkv_proj.weight_scale": s_rot,
+            "model.diffusion_model.blocks.0.attn.qkv_proj.comfy_quant": cq_rot,
+            "model.diffusion_model.blocks.0.attn.out_proj.weight": q_plain,
+            "model.diffusion_model.blocks.0.attn.out_proj.weight_scale": s_plain,
+            "model.diffusion_model.blocks.0.attn.out_proj.comfy_quant": cq_plain,
+        },
+        str(p),
+    )
+
+    with safe_open(str(p), framework="pt", device="cpu") as sf:
+        ks = set(sf.keys())
+        got_rot = _load_source_weight_float(sf, ks, "model.diffusion_model.blocks.0.attn.qkv_proj", 256)
+        got_plain = _load_source_weight_float(sf, ks, "model.diffusion_model.blocks.0.attn.out_proj", 256)
+
+    # Must match dequantized floats (~0.002), NOT raw INT8 integers (~0.2-127)!
+    assert (got_rot - w_rot_orig).abs().max().item() < 0.02
+    assert (got_plain - w_plain_orig).abs().max().item() < 0.02
+    assert got_rot.std().item() < 0.5
+    assert got_plain.std().item() < 0.5
+
+
+def test_hybrid_nvfp4_w6_streaming_ucache_and_sensitivity(tmp_path: Path) -> None:
+    import torch
+    from safetensors.torch import save_file
+    from orbit_x2v.quantize.allocator import LayerSensitivity, allocate_w6_budget
+    from orbit_x2v.quantize.contracts import HessianStats, LayerDescriptor, MemoryBudget, get_solver
+    from orbit_x2v.quantize.solvers_nvfp4 import _original_basis_reverse_cholesky
+    from orbit_x2v.quantize.streaming import (
+        StreamingBlockQuantizer,
+        compute_layer_w4_w6_sensitivity,
+        estimate_quantize_plan,
+        verify_quantized_checkpoint,
+    )
+
+    gen = torch.Generator(device="cpu").manual_seed(123)
+    tensors = {}
+    hess_by_block: dict[int, dict[str, HessianStats]] = {}
+    for b in range(3):
+        z = torch.randn((512, 32), generator=gen, dtype=torch.float32)
+        x = z @ torch.randn((32, 256), generator=gen, dtype=torch.float32) + 0.05 * torch.randn((512, 256), generator=gen)
+        h = (x.T @ x) / 512.0
+        hess_by_block[b] = {}
+        for sub in ("self_attn.q", "self_attn.k"):
+            w = torch.randn((128, 256), generator=gen, dtype=torch.float32) * 0.1
+            tensors[f"blocks.{b}.{sub}.weight"] = w.to(torch.bfloat16)
+            hess_by_block[b][f"blocks.{b}.{sub}"] = HessianStats(h, 512, basis="original")
+
+    src = tmp_path / "mini_wan_bf16.safetensors"
+    out = tmp_path / "mini_wan_hybrid_nvfp4_w6.safetensors"
+    save_file(tensors, str(src))
+
+    # Plan check with hybrid_nvfp4_w6 + w6_layer_names override
+    w6_override = {"blocks.0.self_attn.q", "blocks.2.self_attn.k"}
+    plan = estimate_quantize_plan(
+        src,
+        target_format="hybrid_nvfp4_w6",
+        solver_name="nvfp4_ldlq",
+        scale_rule="standard",
+        w6_layer_names=w6_override,
+        max_vram_gib=0.0,
+        max_ram_gib=8.0,
+    )
+    assert plan["n_skipped_incompatible"] == 0
+    assert plan["format_counts"] == {"w6a8_int8": 2, "nvfp4": 4}
+
+    # E2E streaming quantize with shared-input U cache for BOTH nvfp4_ldlq & convrot_ldlq
+    call_count = 0
+    orig_fn = __import__("orbit_x2v.quantize.solvers_nvfp4", fromlist=["_original_basis_reverse_cholesky"])._original_basis_reverse_cholesky
+
+    def _counting_chol(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        return orig_fn(*args, **kwargs)
+
+    import orbit_x2v.quantize.solvers_nvfp4 as snv
+
+    old_chol = snv._original_basis_reverse_cholesky
+    snv._original_basis_reverse_cholesky = _counting_chol
+    try:
+        q = StreamingBlockQuantizer(
+            get_solver("nvfp4_ldlq", scale_rule="four_over_six"),
+            MemoryBudget(max_vram_gib=0.0, max_ram_gib=8.0),
+            target_format="hybrid_nvfp4_w6",
+            w6_layer_names=w6_override,
+            scale_rule="four_over_six",
+        )
+        rep = q.quantize(
+            src,
+            out,
+            stats_provider=lambda b_idx, _layers: hess_by_block[b_idx],
+            calib_signature={"test": "hybrid"},
+        )
+    finally:
+        snv._original_basis_reverse_cholesky = old_chol
+
+    assert rep["n_quantized_layers"] == 6
+    # Blocks 0 and 2 have 1 NVFP4 layer each; block 1 has 2 NVFP4 layers sharing 1 U => total 3 calls, not 4.
+    assert call_count == 3, f"Expected shared-input U cache reuse (3 calls), got {call_count}"
+
+    v = verify_quantized_checkpoint(out, sample_layers=2, check_dequant=True)
+    assert v["ok"] is True
+    assert v["format_counts"] == {"nvfp4": 4, "w6a8_int8": 2}
+    # Verifier MUST decode at least one layer of each distinct format in a hybrid checkpoint.
+    checked_fmts = {d["fmt"] for d in v["dequant_checked"]}
+    assert checked_fmts == {"nvfp4", "w6a8_int8"}
+    assert all(d["finite"] for d in v["dequant_checked"])
+
+    # Sensitivity profiling + allocator roundtrip
+    sens_items = []
+    for b in range(2):
+        ld = LayerDescriptor(f"blocks.{b}.self_attn.q", 128, 256, block_idx=b, modality="video")
+        w_f = tensors[f"blocks.{b}.self_attn.q.weight"].float()
+        rec = compute_layer_w4_w6_sensitivity(
+            w_f,
+            hess_by_block[b][ld.name].matrix,
+            ld,
+            budget=MemoryBudget(max_vram_gib=0.0, max_ram_gib=8.0),
+        )
+        assert rec["err_w6"] < rec["err_w4"]
+        sens_items.append(
+            LayerSensitivity(
+                layer_name=rec["layer_name"],
+                block_idx=rec["block_idx"],
+                modality=rec["modality"],
+                num_elements=rec["num_elements"],
+                err_w4=rec["err_w4"],
+                err_w6=rec["err_w6"],
+                extra_bytes=rec["extra_bytes"],
+            )
+        )
+    alloc = allocate_w6_budget(sens_items, max_w6_layers=1)
+    assert len(alloc.promoted_layers) == 1
+    assert alloc.total_error_recovered > 0.0
+
+    # Zero-torch CLI plan check for hybrid_nvfp4_w6
+    w6_json = tmp_path / "w6.json"
+    w6_json.write_text(json.dumps({"promoted_layers": sorted(w6_override)}), encoding="utf-8")
+    r = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys; from orbit_x2v.cli import main; "
+                f"sys.argv=['orbit-x2v','quantize','plan',{str(src)!r},"
+                "'--format','hybrid_nvfp4_w6','--solver','nvfp4_ldlq','--scale-rule','standard',"
+                f"'--w6-layers-json',{str(w6_json)!r},'--json']; main()"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    pj = json.loads(r.stdout)
+    assert pj["format_counts"] == {"w6a8_int8": 2, "nvfp4": 4}
+    assert pj["n_skipped_incompatible"] == 0

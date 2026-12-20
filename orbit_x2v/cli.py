@@ -1436,6 +1436,20 @@ def _cmd_quantize_solvers(args: argparse.Namespace) -> None:
         print(f"- {s['name']} v{s['version']} ({hess}) [{fmts}]: {s['description']}")
 
 
+def _load_w6_layer_names_cli(path: str | None) -> set[str] | None:
+    if not path:
+        return None
+    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    if isinstance(raw, list):
+        return {str(x) for x in raw}
+    if isinstance(raw, dict):
+        if "promoted_layers" in raw and isinstance(raw["promoted_layers"], list):
+            return {str(x) for x in raw["promoted_layers"]}
+        if "layers" in raw and isinstance(raw["layers"], list):
+            return {str(x) for x in raw["layers"]}
+    raise ValueError(f"Unsupported --w6-layers-json payload in {path}")
+
+
 def _cmd_quantize_plan(args: argparse.Namespace) -> None:
     from .quantize import estimate_quantize_plan
 
@@ -1443,10 +1457,12 @@ def _cmd_quantize_plan(args: argparse.Namespace) -> None:
         args.src,
         target_format=args.format,
         solver_name=args.solver,
+        scale_rule=args.scale_rule,
         max_vram_gib=args.max_vram,
         max_ram_gib=args.max_ram,
         w6_edge=args.w6_edge,
         w6_tail=args.w6_tail,
+        w6_layer_names=_load_w6_layer_names_cli(args.w6_layers_json),
         damp=args.damp,
         panel_size=args.panel_size,
     )
@@ -1504,17 +1520,22 @@ def _cmd_quantize_run(args: argparse.Namespace) -> None:
     from .quantize.streaming import quantize_safetensors_standalone
 
     solver_name = str(args.solver).strip().lower()
+    w6_names = _load_w6_layer_names_cli(args.w6_layers_json)
     if solver_name in ("rtn", "nvfp4_rtn"):
-        fmt = "nvfp4" if solver_name == "nvfp4_rtn" else args.format
+        fmt = args.format
+        if solver_name == "nvfp4_rtn" and fmt not in ("nvfp4", "hybrid_nvfp4_w6"):
+            fmt = "nvfp4"
         rep = quantize_safetensors_standalone(
             args.src,
             args.output,
             solver_name=solver_name,
             target_format=fmt,
+            scale_rule=args.scale_rule,
             max_vram_gib=args.max_vram,
             max_ram_gib=args.max_ram,
             w6_edge=args.w6_edge,
             w6_tail=args.w6_tail,
+            w6_layer_names=w6_names,
             panel_size=args.panel_size,
             work_dir=args.work_dir,
             resume=args.resume,
@@ -1522,9 +1543,9 @@ def _cmd_quantize_run(args: argparse.Namespace) -> None:
         print(json.dumps({k: v for k, v in rep.items() if k != "blocks"}, indent=2, ensure_ascii=False))
         return
 
-    if not args.calib_dir:
+    if not args.calib_dir and not args.hessian_cache_dir:
         raise SystemExit(
-            f"Solver {solver_name!r} requires --calib-dir with pre-encoded conditioning scenes. "
+            f"Solver {solver_name!r} requires --calib-dir or --hessian-cache-dir with pre-encoded scenes/Hessians. "
             "Use `--solver rtn` or `--solver nvfp4_rtn` for zero-calibration standalone runs, or "
             "`orbit-x2v quantize plan` to inspect capacity first."
         )
@@ -1537,14 +1558,18 @@ def _cmd_quantize_run(args: argparse.Namespace) -> None:
         task=args.task,
         solver_name=solver_name,
         target_format=args.format,
+        scale_rule=args.scale_rule,
         steps_per_scene=args.steps_per_scene,
         w6_edge=args.w6_edge,
         w6_tail=args.w6_tail,
+        w6_layer_names=w6_names,
+        damp=args.damp,
         panel_size=args.panel_size,
         max_vram_gib=args.max_vram,
         max_ram_gib=args.max_ram,
         work_dir=args.work_dir,
         resume=args.resume,
+        hessian_cache_dir=args.hessian_cache_dir,
     )
     print(json.dumps({k: v for k, v in rep.items() if k != "blocks"}, indent=2, ensure_ascii=False))
 
@@ -1775,12 +1800,18 @@ def main() -> None:
 
     p_qp = q_sub.add_parser("plan", help="Pure-CPU capacity plan for a safetensors checkpoint (zero-torch)")
     p_qp.add_argument("src", help="Source safetensors checkpoint path")
-    p_qp.add_argument("--format", choices=["w3a8", "w4a8", "w5a8", "w6a8", "hybrid_w6", "nvfp4"], default="w4a8")
+    p_qp.add_argument(
+        "--format",
+        choices=["w3a8", "w4a8", "w5a8", "w6a8", "hybrid_w6", "nvfp4", "hybrid_nvfp4_w6"],
+        default="w4a8",
+    )
     p_qp.add_argument("--solver", default="convrot_ldlq")
+    p_qp.add_argument("--scale-rule", choices=["standard", "four_over_six"], default="four_over_six")
     p_qp.add_argument("--max-vram", type=float, default=16.0)
     p_qp.add_argument("--max-ram", type=float, default=30.0)
     p_qp.add_argument("--w6-edge", type=int, default=2)
     p_qp.add_argument("--w6-tail", type=int, default=10)
+    p_qp.add_argument("--w6-layers-json", default=None, help="JSON list or {'promoted_layers': [...]} override")
     p_qp.add_argument("--damp", type=float, default=0.01)
     p_qp.add_argument("--panel-size", type=int, default=128)
     p_qp.add_argument("--json", action="store_true", help="Print JSON output")
@@ -1789,9 +1820,15 @@ def main() -> None:
     p_qr = q_sub.add_parser("run", help="Run streaming block-wise quantization")
     p_qr.add_argument("src", help="Source safetensors checkpoint path")
     p_qr.add_argument("-o", "--output", required=True, help="Output safetensors path")
-    p_qr.add_argument("--format", choices=["w3a8", "w4a8", "w5a8", "w6a8", "hybrid_w6", "nvfp4"], default="w4a8")
+    p_qr.add_argument(
+        "--format",
+        choices=["w3a8", "w4a8", "w5a8", "w6a8", "hybrid_w6", "nvfp4", "hybrid_nvfp4_w6"],
+        default="w4a8",
+    )
     p_qr.add_argument("--solver", default="rtn")
+    p_qr.add_argument("--scale-rule", choices=["standard", "four_over_six"], default="four_over_six")
     p_qr.add_argument("--calib-dir", default=None, help="Calibration conditioning directory (required for Hessian solvers)")
+    p_qr.add_argument("--hessian-cache-dir", default=None, help="Optional directory to cache/reuse per-block FP32 Hessians")
     p_qr.add_argument("--task", choices=["fl2va", "ref2va"], default="fl2va")
     p_qr.add_argument("--steps-per-scene", type=int, default=4)
     p_qr.add_argument("--work-dir", default=None, help="Directory for atomic per-block resume shards")
@@ -1800,6 +1837,8 @@ def main() -> None:
     p_qr.add_argument("--max-ram", type=float, default=30.0)
     p_qr.add_argument("--w6-edge", type=int, default=2)
     p_qr.add_argument("--w6-tail", type=int, default=10)
+    p_qr.add_argument("--w6-layers-json", default=None, help="JSON list or {'promoted_layers': [...]} override")
+    p_qr.add_argument("--damp", type=float, default=0.01)
     p_qr.add_argument("--panel-size", type=int, default=128)
     p_qr.set_defaults(func=_cmd_quantize_run)
 

@@ -91,12 +91,13 @@ def _resolve_target_for_layer(
     panel_size: int,
 ) -> TargetSpec:
     fmt_key = str(target_format).strip().lower()
-    if fmt_key == "hybrid_w6":
+    if fmt_key in ("hybrid_w6", "hybrid_nvfp4_w6"):
+        base_fmt = "nvfp4" if fmt_key == "hybrid_nvfp4_w6" else "asym_w4a8_int8"
         if w6_layer_names is not None:
-            chosen = "w6a8_int8" if layer.name in w6_layer_names else "asym_w4a8_int8"
+            chosen = "w6a8_int8" if layer.name in w6_layer_names else base_fmt
         else:
             w6_set = set(range(0, max(0, w6_edge))) | set(range(max(0, n_blocks - max(0, w6_tail)), n_blocks))
-            chosen = "w6a8_int8" if (layer.block_idx in w6_set) else "asym_w4a8_int8"
+            chosen = "w6a8_int8" if (layer.block_idx in w6_set) else base_fmt
     else:
         chosen = normalize_target_format(fmt_key)
     convrot = chosen != "nvfp4"
@@ -110,11 +111,32 @@ def _resolve_target_for_layer(
     )
 
 
+def _select_solver_for_target(
+    primary_solver: QuantSolver,
+    target: TargetSpec,
+    *,
+    w6_solver: QuantSolver | None = None,
+    nvfp4_solver: QuantSolver | None = None,
+    scale_rule: str = "four_over_six",
+) -> QuantSolver:
+    supported = tuple(getattr(primary_solver, "supported_formats", ()))
+    if not supported or target.fmt in supported:
+        return primary_solver
+    if target.fmt == "nvfp4":
+        if nvfp4_solver is not None:
+            return nvfp4_solver
+        return get_solver("nvfp4_ldlq" if primary_solver.requires_hessian else "nvfp4_rtn", scale_rule=scale_rule)
+    if w6_solver is not None:
+        return w6_solver
+    return get_solver("convrot_ldlq" if primary_solver.requires_hessian else "rtn")
+
+
 def estimate_quantize_plan(
     src_path: Path | str,
     *,
     target_format: str = "w4a8",
     solver_name: str = "convrot_ldlq",
+    scale_rule: str = "four_over_six",
     max_vram_gib: float = 16.0,
     max_ram_gib: float = 30.0,
     w6_edge: int = 2,
@@ -133,7 +155,8 @@ def estimate_quantize_plan(
     block_indices = sorted({l.block_idx for l in layers if l.block_idx is not None})
     n_blocks = (max(block_indices) + 1) if block_indices else 0
 
-    solver = get_solver(solver_name)
+    solver_kwargs = {"scale_rule": scale_rule} if str(solver_name).strip().lower() in ("nvfp4_rtn", "nvfp4_ldlq") else {}
+    solver = get_solver(solver_name, **solver_kwargs)
     budget = MemoryBudget(max_vram_gib=max_vram_gib, max_ram_gib=max_ram_gib)
 
     quant_keys: set[str] = set()
@@ -160,8 +183,9 @@ def estimate_quantize_plan(
             damp=damp,
             panel_size=panel_size,
         )
+        active_solver = _select_solver_for_target(solver, target, scale_rule=scale_rule)
         try:
-            sp = solver.plan(layer, target, budget)
+            sp = active_solver.plan(layer, target, budget)
         except ValueError:
             skipped_layers.append(f"{layer.name} ({layer.out_features}x{layer.in_features})")
             continue
@@ -297,10 +321,13 @@ def _load_source_weight_float(sf: Any, keys: set[str], full_base: str, convrot_g
     if w.dtype == torch.int8 and sk in keys and cqk in keys:
         cq_raw = bytes(sf.get_tensor(cqk).tolist()).decode("utf-8", errors="ignore")
         cq_obj = json.loads(cq_raw)
-        if cq_obj.get("format") == "int8_convrot":
-            gs = int(cq_obj.get("convrot_groupsize", convrot_groupsize))
+        cq_fmt = str(cq_obj.get("format", "")).strip().lower()
+        if cq_fmt in ("int8_convrot", "int8_tensorwise"):
             sc = sf.get_tensor(sk)
-            return dequantize_int8_convrot(w, sc, group_size=gs, dtype=torch.float32, device="cpu")
+            if bool(cq_obj.get("convrot", cq_fmt == "int8_convrot")):
+                gs = int(cq_obj.get("convrot_groupsize", convrot_groupsize))
+                return dequantize_int8_convrot(w, sc, group_size=gs, dtype=torch.float32, device="cpu")
+            return w.detach().to(device="cpu", dtype=torch.float32) * sc.detach().to(device="cpu", dtype=torch.float32)
 
     f8 = getattr(torch, "float8_e4m3fn", None)
     f8_52 = getattr(torch, "float8_e5m2", None)
@@ -329,6 +356,9 @@ class StreamingBlockQuantizer:
         w6_edge: int = 2,
         w6_tail: int = 10,
         w6_layer_names: set[str] | None = None,
+        w6_solver: QuantSolver | None = None,
+        nvfp4_solver: QuantSolver | None = None,
+        scale_rule: str = "four_over_six",
         group_size: int = 16,
         convrot_groupsize: int = 256,
         damp: float = 0.01,
@@ -341,6 +371,9 @@ class StreamingBlockQuantizer:
         self.w6_edge = int(w6_edge)
         self.w6_tail = int(w6_tail)
         self.w6_layer_names = set(w6_layer_names) if w6_layer_names is not None else None
+        self.w6_solver = w6_solver
+        self.nvfp4_solver = nvfp4_solver
+        self.scale_rule = str(scale_rule)
         self.group_size = int(group_size)
         self.convrot_groupsize = int(convrot_groupsize)
         self.damp = float(damp)
@@ -362,6 +395,7 @@ class StreamingBlockQuantizer:
         import torch
         from safetensors import safe_open
         from .math_convrot import convrot_reverse_cholesky
+        from .solvers_nvfp4 import _original_basis_reverse_cholesky
 
         src_p = Path(src_path)
         out_p = Path(out_path)
@@ -383,6 +417,7 @@ class StreamingBlockQuantizer:
         target_sig = {
             "family": family,
             "target_format": self.target_format,
+            "scale_rule": self.scale_rule if "nvfp4" in (self.target_format, self.solver.name) else None,
             "w6_edge": self.w6_edge,
             "w6_tail": self.w6_tail,
             "w6_layer_names": sorted(self.w6_layer_names) if self.w6_layer_names is not None else None,
@@ -457,8 +492,15 @@ class StreamingBlockQuantizer:
                             damp=self.damp,
                             panel_size=self.panel_size,
                         )
+                        active_solver = _select_solver_for_target(
+                            self.solver,
+                            target,
+                            w6_solver=self.w6_solver,
+                            nvfp4_solver=self.nvfp4_solver,
+                            scale_rule=self.scale_rule,
+                        )
                         try:
-                            sp = self.solver.plan(l, target, self.budget)
+                            sp = active_solver.plan(l, target, self.budget)
                         except ValueError:
                             skipped_layers.append(l.name)
                             continue
@@ -470,26 +512,36 @@ class StreamingBlockQuantizer:
 
                         if (
                             l_stats is not None
-                            and self.solver.requires_hessian
+                            and active_solver.requires_hessian
                             and l.shared_input_group
-                            and self.solver.name == "convrot_ldlq"
+                            and active_solver.name in ("convrot_ldlq", "nvfp4_ldlq")
                             and "u_cached" not in (l_stats.extra or {})
                         ):
-                            ckey = (l.shared_input_group, True, target.convrot_groupsize)
+                            use_rot = active_solver.name == "convrot_ldlq"
+                            ckey = (l.shared_input_group, use_rot, target.convrot_groupsize if use_rot else 0)
                             if ckey not in u_cache:
                                 fdev = (
                                     torch.device("cuda", torch.cuda.current_device())
                                     if (torch.cuda.is_available() and sp.factor_device == "cuda")
                                     else torch.device("cpu")
                                 )
-                                u_cache[ckey] = convrot_reverse_cholesky(
-                                    l_stats.matrix,
-                                    damp=target.damp,
-                                    group_size=target.convrot_groupsize,
-                                    out_dtype=torch.float64,
-                                    keep_on_gpu=False,
-                                    device=fdev,
-                                )
+                                if use_rot:
+                                    u_cache[ckey] = convrot_reverse_cholesky(
+                                        l_stats.matrix,
+                                        damp=target.damp,
+                                        group_size=target.convrot_groupsize,
+                                        out_dtype=torch.float64,
+                                        keep_on_gpu=False,
+                                        device=fdev,
+                                    )
+                                else:
+                                    u_cache[ckey] = _original_basis_reverse_cholesky(
+                                        l_stats.matrix,
+                                        damp=target.damp,
+                                        out_dtype=torch.float64,
+                                        keep_on_gpu=False,
+                                        device=fdev,
+                                    )
                             l_stats = HessianStats(
                                 matrix=l_stats.matrix,
                                 n_tokens=l_stats.n_tokens,
@@ -498,7 +550,7 @@ class StreamingBlockQuantizer:
                                 extra={**(l_stats.extra or {}), "u_cached": u_cache[ckey]},
                             )
 
-                        rep = self.solver.solve(w_cpu, l_stats, sp, active_sink)
+                        rep = active_solver.solve(w_cpu, l_stats, sp, active_sink)
                         layer_reports.append(rep.to_dict())
                         del w_cpu
 
@@ -629,8 +681,21 @@ def verify_quantized_checkpoint(
         from .solvers_nvfp4 import dequantize_nvfp4_reference
 
         names = sorted(layers_meta)
+        picked: list[str] = []
+        seen_fmt: set[str] = set()
+        # Ensure every distinct format in a hybrid checkpoint gets decoded at least once.
+        for ln in names:
+            fmt = str(layers_meta[ln].get("format", ""))
+            if fmt not in seen_fmt:
+                seen_fmt.add(fmt)
+                picked.append(ln)
         step = max(1, len(names) // sample_layers)
-        picked = [names[i] for i in range(0, len(names), step)][:sample_layers]
+        for i in range(0, len(names), step):
+            if len(picked) >= max(sample_layers, len(seen_fmt)):
+                break
+            ln = names[i]
+            if ln not in picked:
+                picked.append(ln)
 
         with safe_open(str(p), framework="pt", device="cpu") as sf:
             for lname in picked:
@@ -731,6 +796,7 @@ def quantize_safetensors_standalone(
     *,
     solver_name: str = "rtn",
     target_format: str = "w4a8",
+    scale_rule: str = "four_over_six",
     max_vram_gib: float = 16.0,
     max_ram_gib: float = 30.0,
     w6_edge: int = 2,
@@ -743,7 +809,8 @@ def quantize_safetensors_standalone(
     resume: bool = False,
 ) -> dict[str, Any]:
     """Standalone zero-calibration streaming quantization helper (``rtn`` / ``nvfp4_rtn``)."""
-    solver = get_solver(solver_name)
+    solver_kwargs = {"scale_rule": scale_rule} if str(solver_name).strip().lower() in ("nvfp4_rtn", "nvfp4_ldlq") else {}
+    solver = get_solver(solver_name, **solver_kwargs)
     budget = MemoryBudget(max_vram_gib=max_vram_gib, max_ram_gib=max_ram_gib)
     q = StreamingBlockQuantizer(
         solver,
@@ -752,11 +819,95 @@ def quantize_safetensors_standalone(
         w6_edge=w6_edge,
         w6_tail=w6_tail,
         w6_layer_names=w6_layer_names,
+        scale_rule=scale_rule,
         group_size=group_size,
         convrot_groupsize=convrot_groupsize,
         panel_size=panel_size,
     )
     return q.quantize(src_path, out_path, work_dir=work_dir, resume=resume)
+
+
+def compute_layer_w4_w6_sensitivity(
+    w_cpu: Any,
+    h_cpu: Any,
+    layer: LayerDescriptor,
+    *,
+    damp: float = 0.01,
+    group_size: int = 16,
+    convrot_groupsize: int = 256,
+    panel_size: int = 128,
+    budget: MemoryBudget | None = None,
+    u_cached: tuple[Any, Any] | None = None,
+) -> dict[str, Any]:
+    """Compute exact H-weighted W4 vs W6 ConvRot-LDLQ proxy error for ``allocate_w6_budget``."""
+    import torch
+    from .allocator import estimate_w6_extra_bytes
+    from .math_convrot import (
+        convrot_reverse_cholesky,
+        convrot_rotate_cols,
+        default_asym_codebook,
+        regular_hadamard,
+        run_grouped_w4a8_panel_ldlq,
+    )
+
+    b = budget if budget is not None else MemoryBudget()
+    use_cuda = torch.cuda.is_available() and b.usable_vram_bytes > 0
+    run_dev = torch.device("cuda", torch.cuda.current_device()) if use_cuda else torch.device("cpu")
+    factor_dev = run_dev if (use_cuda and (4 * layer.in_features * layer.in_features * 4 + (128 << 20)) <= b.usable_vram_bytes) else torch.device("cpu")
+
+    if u_cached is not None:
+        u_mat, _dead = u_cached
+    else:
+        u_mat, _dead = convrot_reverse_cholesky(
+            h_cpu,
+            damp=damp,
+            group_size=convrot_groupsize,
+            out_dtype=torch.float64,
+            keep_on_gpu=False,
+            device=factor_dev,
+        )
+
+    with torch.no_grad():
+        w_f = w_cpu.detach().to(device="cpu", dtype=torch.float32)
+        h_reg = regular_hadamard(convrot_groupsize, dtype=torch.float32, device="cpu")
+        w_rot = convrot_rotate_cols(w_f, h_reg, convrot_groupsize)
+        h_dev = run_dev if (use_cuda and h_cpu.numel() * 4 + w_f.numel() * 8 + (128 << 20) <= torch.cuda.mem_get_info(run_dev)[0]) else torch.device("cpu")
+        h_t = h_cpu.detach().to(device=h_dev, dtype=torch.float32)
+
+        def _h_err(bits: int) -> tuple[float, float]:
+            lt, _cb = default_asym_codebook(bits, device="cpu")
+            _u, _sr, _sc, q_rot_hat = run_grouped_w4a8_panel_ldlq(
+                w_rot,
+                u_mat,
+                lt,
+                bits=bits,
+                group_size=group_size,
+                panel_size=panel_size,
+                run_dev=run_dev,
+            )
+            # Symmetric orthogonal Regular Hadamard => H_reg^T = H_reg.
+            d_orig = convrot_rotate_cols(w_rot - q_rot_hat, h_reg, convrot_groupsize)
+            d_t = d_orig.to(device=h_dev, dtype=torch.float32)
+            # tr(D H D^T) = sum((D @ H) * D)
+            he = float(((d_t @ h_t) * d_t).sum(dtype=torch.float64).item())
+            we = float((d_t * d_t).sum(dtype=torch.float64).item())
+            return he, we
+
+        err_w4, mse_w4 = _h_err(4)
+        err_w6, mse_w6 = _h_err(6)
+        del h_t
+
+    return {
+        "layer_name": layer.name,
+        "block_idx": layer.block_idx,
+        "modality": layer.modality,
+        "num_elements": layer.num_elements,
+        "err_w4": err_w4,
+        "err_w6": err_w6,
+        "mse_w4": mse_w4,
+        "mse_w6": mse_w6,
+        "extra_bytes": estimate_w6_extra_bytes(layer.num_elements),
+    }
 
 
 def quantize_safetensors_rtn(
