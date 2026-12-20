@@ -1,0 +1,21 @@
+OrbitX2V
+Copyright 2026 OrientLuna / OrbitX2V contributors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0
+
+Third-Party Attributions & Licensing Boundaries:
+
+- ConvRot-basis W3A8/W4A8/W5A8/W6A8 Panel-Blocked LDLQ Math Core (`orbit_x2v/quantize/math_convrot.py`):
+  Inspired by and compatible with the Apache-2.0 Python solver modules from
+  IHaBiS02/ComfyUI-FITQ (https://github.com/IHaBiS02/ComfyUI-FITQ) and
+  Morrowmake/fitq (https://github.com/Morrowmake/fitq), targeting standard
+  ComfyUI `AsymW4A8Int8Layout` / `w6a8_int8` weight exports.
+  Explicit exclusions:
+  - NO CC-BY-4.0 `FORMAT.md` specification, codec constants, ring/tile layout
+    rules, or Section 6.8 conformance test vectors are included.
+  - NO proprietary FITQ trellis codec or trellis custom runtime is included.
+  - NO GPL source code from Cornell-RelaxML/quip-sharp is included; Hessian
+    damping, Regular-Hadamard rotation, and reverse-Cholesky LDLQ feedback are
+    clean pure-PyTorch implementations based on public mathematical formulations.

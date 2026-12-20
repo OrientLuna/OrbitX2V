@@ -1423,6 +1423,89 @@ def _cmd_watch(args: argparse.Namespace) -> None:
     )
 
 
+def _cmd_quantize_solvers(args: argparse.Namespace) -> None:
+    from .quantize import list_solvers
+
+    solvers = list_solvers()
+    if args.json:
+        print(json.dumps({"solvers": solvers}, indent=2, ensure_ascii=False))
+        return
+    for s in solvers:
+        hess = "hessian" if s["requires_hessian"] else "zero-calib"
+        fmts = ", ".join(s["supported_formats"])
+        print(f"- {s['name']} v{s['version']} ({hess}) [{fmts}]: {s['description']}")
+
+
+def _cmd_quantize_plan(args: argparse.Namespace) -> None:
+    from .quantize import estimate_quantize_plan
+
+    plan = estimate_quantize_plan(
+        args.src,
+        target_format=args.format,
+        solver_name=args.solver,
+        max_vram_gib=args.max_vram,
+        max_ram_gib=args.max_ram,
+        w6_edge=args.w6_edge,
+        w6_tail=args.w6_tail,
+        damp=args.damp,
+        panel_size=args.panel_size,
+    )
+    if args.json:
+        print(json.dumps(plan, indent=2, ensure_ascii=False))
+        return
+    print(f"[orbit:quantize] source={plan['source']} ({plan['source_gib']:.2f} GiB)")
+    print(
+        f"  blocks={plan['n_blocks']} layers={plan['n_target_layers']} "
+        f"solver={plan['solver']}@{plan['solver_version']} format={plan['target_format']} "
+        f"counts={plan['format_counts']}"
+    )
+    print(
+        f"  est_out={plan['estimated_output_gib']:.2f} GiB | "
+        f"peak_vram={plan['peak_solver_vram_gib']:.2f} GiB | "
+        f"peak_ram={plan['peak_solver_ram_gib']:.2f} GiB | "
+        f"fits_ram={plan['budget']['fits_ram']}"
+    )
+    print(
+        f"  factor_dev={plan['recommended_factor_devices']} | "
+        f"run_dev={plan['recommended_run_devices']} | "
+        f"requires_hessian={plan['requires_hessian']}"
+    )
+
+
+def _cmd_quantize_run(args: argparse.Namespace) -> None:
+    from .quantize.streaming import quantize_safetensors_rtn
+
+    solver_name = str(args.solver).strip().lower()
+    if solver_name == "rtn":
+        rep = quantize_safetensors_rtn(
+            args.src,
+            args.output,
+            target_format=args.format,
+            max_vram_gib=args.max_vram,
+            max_ram_gib=args.max_ram,
+            w6_edge=args.w6_edge,
+            w6_tail=args.w6_tail,
+            panel_size=args.panel_size,
+            work_dir=args.work_dir,
+            resume=args.resume,
+        )
+        print(json.dumps({k: v for k, v in rep.items() if k != "blocks"}, indent=2, ensure_ascii=False))
+        return
+
+    if not args.calib_dir:
+        raise SystemExit(
+            f"Solver {solver_name!r} requires --calib-dir with pre-encoded conditioning scenes "
+            "and a model-specific activation stats provider. "
+            "Use `--solver rtn` for zero-calibration standalone runs, or use "
+            "`orbit-x2v quantize plan` to inspect capacity first."
+        )
+    raise SystemExit(
+        f"End-to-end Hessian calibration runner for solver {solver_name!r} is staged for the "
+        "next v0.9.1 integration step; use `StreamingBlockQuantizer` with a stats_provider "
+        "or run `--solver rtn` directly."
+    )
+
+
 def _cmd_tui(args: argparse.Namespace) -> None:
     from .core.discovery import discover_comfyui_dir, discover_models_dir
     from .tui.app import run_pixel_tui
@@ -1639,6 +1722,41 @@ def main() -> None:
     p_tui.add_argument("--lang", choices=["en", "zh", "ja"], default="en", help="TUI display language (default: en; press L to switch live)")
     p_tui.add_argument("--dev", action="store_true", help="Expose dev-only smoke/probe tasks in TASK selector")
     p_tui.set_defaults(func=_cmd_tui)
+
+    p_q = sub.add_parser("quantize", help="Consumer-GPU streaming quantization engine (ComfyUI-free core)")
+    q_sub = p_q.add_subparsers(dest="quantize_cmd", required=True)
+
+    p_qs = q_sub.add_parser("solvers", help="List registered quantization solvers (zero-torch)")
+    p_qs.add_argument("--json", action="store_true", help="Print JSON output")
+    p_qs.set_defaults(func=_cmd_quantize_solvers)
+
+    p_qp = q_sub.add_parser("plan", help="Pure-CPU capacity plan for a safetensors checkpoint (zero-torch)")
+    p_qp.add_argument("src", help="Source safetensors checkpoint path")
+    p_qp.add_argument("--format", choices=["w3a8", "w4a8", "w5a8", "w6a8", "hybrid_w6"], default="w4a8")
+    p_qp.add_argument("--solver", default="convrot_ldlq")
+    p_qp.add_argument("--max-vram", type=float, default=16.0)
+    p_qp.add_argument("--max-ram", type=float, default=30.0)
+    p_qp.add_argument("--w6-edge", type=int, default=2)
+    p_qp.add_argument("--w6-tail", type=int, default=10)
+    p_qp.add_argument("--damp", type=float, default=0.01)
+    p_qp.add_argument("--panel-size", type=int, default=128)
+    p_qp.add_argument("--json", action="store_true", help="Print JSON output")
+    p_qp.set_defaults(func=_cmd_quantize_plan)
+
+    p_qr = q_sub.add_parser("run", help="Run streaming block-wise quantization")
+    p_qr.add_argument("src", help="Source safetensors checkpoint path")
+    p_qr.add_argument("-o", "--output", required=True, help="Output safetensors path")
+    p_qr.add_argument("--format", choices=["w3a8", "w4a8", "w5a8", "w6a8", "hybrid_w6"], default="w4a8")
+    p_qr.add_argument("--solver", default="rtn")
+    p_qr.add_argument("--calib-dir", default=None, help="Calibration conditioning directory (required for Hessian solvers)")
+    p_qr.add_argument("--work-dir", default=None, help="Directory for atomic per-block resume shards")
+    p_qr.add_argument("--resume", action="store_true", help="Resume from existing matching journal in --work-dir")
+    p_qr.add_argument("--max-vram", type=float, default=16.0)
+    p_qr.add_argument("--max-ram", type=float, default=30.0)
+    p_qr.add_argument("--w6-edge", type=int, default=2)
+    p_qr.add_argument("--w6-tail", type=int, default=10)
+    p_qr.add_argument("--panel-size", type=int, default=128)
+    p_qr.set_defaults(func=_cmd_quantize_run)
 
     args = parser.parse_args()
     args.func(args)

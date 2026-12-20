@@ -24,6 +24,7 @@ CORE_FREE_TARGETS = [
     PKG_ROOT / "core",
     PKG_ROOT / "worker",
     PKG_ROOT / "tui",
+    PKG_ROOT / "quantize",
     PKG_ROOT / "backends" / "torch_runtime.py",
     PKG_ROOT / "dense" / "loader_core.py",
     PKG_ROOT / "dense" / "runner_core.py",
@@ -47,6 +48,12 @@ CORE_FREE_MODULES = [
     "orbit_x2v.tui.preview",
     "orbit_x2v.tui.hud",
     "orbit_x2v.tui.app",
+    "orbit_x2v.quantize",
+    "orbit_x2v.quantize.contracts",
+    "orbit_x2v.quantize.writer",
+    "orbit_x2v.quantize.math_convrot",
+    "orbit_x2v.quantize.solvers",
+    "orbit_x2v.quantize.streaming",
 ]
 
 
