@@ -8,7 +8,7 @@
   <p><strong>在消费级显卡上运行视频与音视频生成模型。</strong></p>
 
   <p>
-    <a href="docs/RELEASE_NOTES_v0.8.0_zh.md">v0.8.0</a>
+    <a href="docs/RELEASE_NOTES_v0.9.0_zh.md">v0.9.0 (预发布)</a>
     &nbsp;·&nbsp;
     <a href="#quickstart">快速开始</a>
     &nbsp;·&nbsp;
@@ -19,18 +19,18 @@
 
   <a href="#benchmarks">
     <picture>
-      <source media="(prefers-color-scheme: light)" srcset="assets/brand/orbit_hero_v080_light.png">
-      <source media="(prefers-color-scheme: dark)" srcset="assets/brand/orbit_hero_v080_dark.png">
-      <img src="assets/brand/orbit_hero_v080_dark.png"
+      <source media="(prefers-color-scheme: light)" srcset="assets/brand/orbit_hero_v090_light.png">
+      <source media="(prefers-color-scheme: dark)" srcset="assets/brand/orbit_hero_v090_dark.png">
+      <img src="assets/brand/orbit_hero_v090_dark.png"
            width="840"
-           alt="10 GB 物理显存跑通三个模型工作流；RTX 5060 Ti 16 GB 生成 MiniMini-H3 FL2VA NVFP4 音视频（124 帧、20 步）端到端耗时 164.09 秒">
+           alt="OrbitX2V v0.9.0 Sol-Attn DiT 仅采样耗时对比：RTX 5060 Ti 16 GB 249.89 s → 117.05 s，RTX 4090 D 24 GB 89.35 s → 42.82 s">
     </picture>
   </a>
 </div>
 
+- **新增 `Sol-Attn` / `SLA` / `VSA2` 稀疏注意力（`DiT only`）。** 同权重 `832×480`、124 帧、20 步：`RTX 5060 Ti` `249.89 s → 117.05 s`、`RTX 4090 D` `89.35 s → 42.82 s`、`RTX 3080 20 GB`（Harness）`571.79 s → 106.35 s`（注意：稀疏注意力可能改变构图与运动轨迹）。
 - **10 GB 物理显存也能生成视频。** 按块流式加载已在 10 GB 物理显存显卡（CMP 90HX）上跑通 HunyuanVideo 1.5、Wan2.2 A14B 和 MiniMini-H3 FL2VA 的指定工作流。
 - **一个引擎，多种模型和入口。** 在 ComfyUI、命令行或终端界面（TUI）运行 MiniMax-H3 家族、LTX-2.5、HunyuanVideo 1.5 和 Wan2.2。社区权重在架构与格式受支持时也可直接使用。
-- **RTX 5060 Ti 16 GB 实测。** MiniMini-H3 FL2VA NVFP4 生成 832 × 480、124 帧音视频，20 步端到端耗时 **164.09 秒**；LTX-2.5 22B 分块 VAE 解码 1536 × 896、97 帧，解码耗时从 39.93 秒降至 **28.40 秒**。
 
 <a id="demos"></a>
 
@@ -109,6 +109,14 @@ orbit-x2v tui
 <a id="benchmarks"></a>
 
 ## 实测性能
+
+### `v0.9.0` 稀疏注意力同权重实测（`DiT only` · 832×480 · 124 帧 · 20 步）
+
+| 显卡与权重 | SDPA 基线 | `Sol-Attn (tau=1.0)` | 峰值显存 | 备注 |
+| :--- | ---: | ---: | ---: | :--- |
+| `RTX 5060 Ti 16 GB` · `FL2VA NVFP4` | 249.89 s | **117.05 s** | 13.11 GiB | `dense_blocks=0–1`，`20.72 dB` PSNR |
+| `RTX 4090 D 24 GB` · `FL2VA SVDQ` | 89.35 s | **42.82 s** | 11.36 GiB | `12.83 dB` PSNR（存在构图/轨迹漂移） |
+| `RTX 3080 20 GB` · `FL2VA SVDQ`（Harness） | 571.79 s | **106.35 s** | 11.50 GiB | Harness 对照 |
 
 ### 物理 10 GB 显卡实测（CMP 90HX 10 GB）
 

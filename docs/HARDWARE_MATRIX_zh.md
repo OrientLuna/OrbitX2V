@@ -118,3 +118,15 @@
 | **`LTX-2.5-22B`**（`Mixed-W6W4` / `INT8-ConvRot`） | **`16 GB` / `24 GB` / `48 GB` 已验** | `Mixed-W6W4` 已在 `16 GB` RTX 5060 Ti 完成 `1536×896 × 97f` 两阶段端到端（`111.42s`，VAE `8.63 GiB`）；`INT8-ConvRot` 已在 `24 GB` RTX 4090 D（Playbook `83.86s @ 20.32 GiB` 及 `keep=35/48` `17.65 GiB`）与 `48 GB`（`20.29 GiB`，`3.47 it/s`）通过端到端 |
 | **非 CUDA 加速卡（`ROCm` / `NPU` / `MPS` / `XPU`）** | **暂不可用（远期路线图）** | 仅保留 `DeviceRuntime` / `HostMemoryManager` / `KernelDispatcher` 抽象接口与探针 |
 | **`UlyssesSP`（`SP=2`，物理双 `48 GB`）** | **物理双卡 NCCL 已验** | 可整除与非整除序列数值误差均 `0.0`；无 P2P PCIe 实测加速 **`1.125×`**（`32k`）、**`1.431×`**（`65k`）、**`1.671×`**（`131k` tokens）；`StageRPC` `cuda:1↔cuda:0` 误差 `0.0` |
+
+---
+
+## 6. `v0.9.0` 稀疏注意力实测增补（`DiT only` · `832×480 · 124 帧 · 20 步`）
+
+| 显卡 | 权重 | SDPA 基线 | `Sol-Attn (tau=1.0)` | 峰值显存 | 备注 |
+| :--- | :--- | ---: | ---: | ---: | :--- |
+| `RTX 5060 Ti 16 GB`（`sm_120`） | `FL2VA NVFP4` | `249.89 s` | **`117.05 s`**（`2.13×`） | `13.11 GiB` | `dense_blocks=0–1`，`20.72 dB` PSNR |
+| `RTX 4090 D 24 GB`（`sm_89`） | `FL2VA SVDQ` | `89.35 s` | **`42.82 s`**（`2.09×`） | `11.36 GiB` | `12.83 dB` PSNR（构图/轨迹漂移） |
+| `RTX 3080 20 GB`（`sm_86`，Harness） | `FL2VA SVDQ` | `571.79 s` | **`106.35 s`**（`5.38×`） | `11.50 GiB` | Harness 基线 |
+
+另：`FastH3-Omni` + `VSA2` 在 `RTX 5060 Ti`（`cu130`）测得 `64.51 s`（`1.68×`）；42 块剪枝 `FL2VA v2` 在物理 `10 GB CMP 90HX` 测得 `8.97 GiB` DiT 峰值（未锁页流式回退通过）。

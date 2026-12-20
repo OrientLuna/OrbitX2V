@@ -2,6 +2,15 @@
 
 All notable changes to **OrbitX2V (`orbit-x2v`)** are documented in this file.
 
+## [0.9.0] - Unreleased (Pre-release)
+
+### Added & Improved
+- **Sparse Attention Backends (`orbit_x2v/dense/fast_attention.py`, `orbit_x2v/kernels_vsa.py`)**: Integrated `Sol-Attn`, `SLA` (`kof=None`), and `VSA2` (`comfy_kitchen.sol_attn` / `vsa2_attn`) with `dense_blocks=(0, 1)` protection, `Path-1` VSA2 gate/sequence checks, refcounted `_orbit_bidx_tracker`, and unified `[orbit:perf]` telemetry. Verified `DiT only` (`832×480×124f`, 20 steps): `RTX 5060 Ti` `249.89 s → 117.05 s`, `RTX 4090 D` `89.35 s → 42.82 s`, `RTX 3080 20 GB` (harness) `571.79 s → 106.35 s` (sparse attention can change composition and motion trajectories).
+- **Atomic Mixed-Adapter LoRA Helper & Unpinned Streaming Safety (`orbit_x2v/dense/loader.py`, `orbit_x2v/dense/streaming.py`)**: Added key-overlap rejection, `meta` tensor pre-checks, atomic Phase 4 rollback, and unpinned host-stream `wait_event` guards; verified against `CodecOPSD` (`296/296`), `lightx2v/Minimax-h3-Turbo` (`208/208`), `DWD_Ultraframe`, and `Character-Swap v1.5` (`208/208`).
+- **42-Block Pruned MiniMax-H3 & Decoupling Blueprint (`tests/test_v09_h3_42b.py`, `docs/V09_COMFYUI_DECOUPLING_PLAN.md`)**: Verified 42-block real-BI pruned checkpoints across `RTX 4090 D`, `RTX 5060 Ti` (`resident_mode=true`, `99.24 s` DiT), and physical `10 GB CMP 90HX` (`8.97 GiB` DiT peak).
+
+[Release notes](docs/RELEASE_NOTES_v0.9.0.md) · [中文说明](docs/RELEASE_NOTES_v0.9.0_zh.md)
+
 ## [0.8.0] - 2026-12-20
 
 ### Added & Improved

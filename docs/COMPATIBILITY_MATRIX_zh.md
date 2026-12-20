@@ -53,5 +53,7 @@
 | **`Dense SageFP8 Attention`** | 安全回退 `exact_sdpa`（`unsupported_device_or_dtype`） | **已验零回退（`755/755`，`1.629×` E2E）** | **已验零回退（`5060 Ti 1.72×` / `Spark 1.425×` DiT）** | `cc >= (8, 9)` 启用 `triton_sage_fp8_attn`，`sm_86` 自动无损回退；叠加 `StepCache` 与 `FastVAEDecode` 实测显著提速 |
 | **`linear_2slot` 细粒度流式（`SUBBLOCK` / `LINEAR_GROUP`）** | 支持（Arena 降 `22–48%`） | 支持 | `uma_resident` 自动直通 | 保证紧显存离散卡稳定驻留不 OOM |
 | **`UlyssesSP`（`SP=2` / 多卡 `DP=2` / `PP=2`）** | 支持 | **实测（`4.36×` DP / `1.671×` SP）** | 支持 | 物理双卡 NCCL 误差 `0.0` |
+| **`Sol-Attn` / `SLA` / `VSA2`（`v0.9.0`）** | `Sol-Attn` 已验（`3080 20G` Harness） | `Sol-Attn` / `SLA` 已验（`4090 D`） | `Sol-Attn` / `SLA` / `VSA2` 已验（`5060 Ti cu130`） | 内置 `dense_blocks=(0,1)` 与 `cu128`/CPU 回退守卫；稀疏注意力可能改变构图与运动轨迹 |
+| **社区适配器挂接（`v0.9.0`）** | — | `CodecOPSD` (`296/296`)、`Turbo` (`208/208`)、`DWD`、`CharSwap` (`208/208`) | `CodecOPSD`、`DWD` 已验 | 剪枝底座挂接 `fl2v_turbo_8step_v1.2` / `DWD_Ultraframe` 时需跳过未剪枝 `.adaln_proj.` |
 
 > 各档位显卡详细硬件指标见 [HARDWARE_MATRIX_zh.md](HARDWARE_MATRIX_zh.md)。

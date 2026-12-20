@@ -121,3 +121,15 @@ This matrix summarizes verified **complete single-machine end-to-end generation 
 | **`LTX-2.5-22B`** (`Mixed-W6W4` / `INT8-ConvRot`) | **`16 GB` / `24 GB` / `48 GB` Verified** | `Mixed-W6W4` `1536×896×97f` 2-stage A+V E2E verified on `16 GB` (`111.42s`, VAE `8.63 GiB`); `INT8-ConvRot` verified on `24 GB` RTX 4090 D (Playbook `83.86s @ 20.32 GiB` and `keep=35/48` `17.65 GiB`) and `48 GB` (`20.29 GiB`, `3.47 it/s`) |
 | **Non-CUDA (`ROCm` / `NPU` / `MPS` / `XPU`)** | **Unavailable (Roadmap)** | Standardized `DeviceRuntime` / `HostMemoryManager` / `KernelDispatcher` contracts only; live execution targets CUDA |
 | **`UlyssesSP` (`SP=2`, physical 2× `48 GB`)** | **2-GPU NCCL Verified** | Exact parity (`max_abs_diff=0.0`, incl. non-divisible seq); non-P2P PCIe scaling: **`1.125×`** (`32k`), **`1.431×`** (`65k`), **`1.671×`** (`131k` tokens); `StageRPC` `cuda:1↔cuda:0` `0.0` diff |
+
+---
+
+## 6. `v0.9.0` Sparse Attention Addendum (`DiT only` · `832×480 · 124f · 20 steps`)
+
+| GPU | Weight | SDPA Baseline | `Sol-Attn (tau=1.0)` | Peak VRAM | Notes |
+| :--- | :--- | ---: | ---: | ---: | :--- |
+| `RTX 5060 Ti 16 GB` (`sm_120`) | `FL2VA NVFP4` | `249.89 s` | **`117.05 s`** (`2.13×`) | `13.11 GiB` | `dense_blocks=0–1`, `20.72 dB` PSNR |
+| `RTX 4090 D 24 GB` (`sm_89`) | `FL2VA SVDQ` | `89.35 s` | **`42.82 s`** (`2.09×`) | `11.36 GiB` | `12.83 dB` PSNR (framing/trajectory drift) |
+| `RTX 3080 20 GB` (`sm_86`, harness) | `FL2VA SVDQ` | `571.79 s` | **`106.35 s`** (`5.38×`) | `11.50 GiB` | Harness baseline |
+
+Also verified: `FastH3-Omni` + `VSA2` on `RTX 5060 Ti` (`cu130`, `64.51 s`, `1.68×`) and 42-block pruned `FL2VA v2` on physical `10 GB CMP 90HX` (`8.97 GiB` DiT peak, unpinned streaming fallback).

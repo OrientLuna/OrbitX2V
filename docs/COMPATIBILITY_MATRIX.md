@@ -53,5 +53,7 @@ This matrix documents **only checkpoints, adapters, encoders, and hardware confi
 | **`Dense SageFP8 Attention`** | Safe fallback to `exact_sdpa` (`unsupported_device_or_dtype`) | **Verified `0` fallbacks (`755/755`, `1.629×` E2E)** | **Verified `0` fallbacks (`5060 Ti 1.72×` / `Spark 1.425×` DiT)** | Uses `triton_sage_fp8_attn` on `cc >= (8, 9)` and falls back losslessly on `sm_86`; stacks cleanly with `StepCache` + `FastVAEDecode` |
 | **`linear_2slot` Streaming (`BLOCK` / `SUBBLOCK` / `LINEAR_GROUP`)** | Supported (`22–48%` arena cut) | Supported | Bypassed on `uma_resident` | Allows heavy blocks on `8–16 GB` discrete cards without OOM |
 | **`UlyssesSP` (`SP=2` / Multi-GPU `DP=2` / `PP=2`)** | Supported | **Verified (`4.36×` DP / `1.671×` SP)** | Supported | Physical 2-GPU NCCL `max_abs_diff=0.0` |
+| **`Sol-Attn` / `SLA` / `VSA2` (`v0.9.0`)** | `Sol-Attn` verified (`3080 20G` harness) | `Sol-Attn` / `SLA` verified (`4090 D`) | `Sol-Attn` / `SLA` / `VSA2` verified (`5060 Ti cu130`) | `dense_blocks=(0,1)` & `cu128`/CPU fallback guards; sparse attention can alter composition and trajectories |
+| **Community Adapters (`v0.9.0`)** | — | `CodecOPSD` (`296/296`), `Turbo` (`208/208`), `DWD`, `CharSwap` (`208/208`) | `CodecOPSD`, `DWD` verified | Skip unpruned `.adaln_proj.` keys when attaching `fl2v_turbo_8step_v1.2` / `DWD_Ultraframe` to pruned bases |
 
 > See [HARDWARE_MATRIX.md](HARDWARE_MATRIX.md) for per-tier hardware breakdown (`10 GB` to `128 GB+ UMA`).

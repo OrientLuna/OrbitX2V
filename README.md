@@ -8,7 +8,7 @@
   <p><strong>Run video and audio-video generation models on consumer GPUs.</strong></p>
 
   <p>
-    <a href="docs/RELEASE_NOTES_v0.8.0.md">v0.8.0</a>
+    <a href="docs/RELEASE_NOTES_v0.9.0.md">v0.9.0 (pre-release)</a>
     &nbsp;·&nbsp;
     <a href="#quickstart">Quick Start</a>
     &nbsp;·&nbsp;
@@ -19,18 +19,18 @@
 
   <a href="#benchmarks">
     <picture>
-      <source media="(prefers-color-scheme: light)" srcset="assets/brand/orbit_hero_v080_light.png">
-      <source media="(prefers-color-scheme: dark)" srcset="assets/brand/orbit_hero_v080_dark.png">
-      <img src="assets/brand/orbit_hero_v080_dark.png"
+      <source media="(prefers-color-scheme: light)" srcset="assets/brand/orbit_hero_v090_light.png">
+      <source media="(prefers-color-scheme: dark)" srcset="assets/brand/orbit_hero_v090_dark.png">
+      <img src="assets/brand/orbit_hero_v090_dark.png"
            width="840"
-           alt="Three model workflows completed on a physical 10 GB CMP 90HX; MiniMini-H3 FL2VA NVFP4 124-frame 20-step AV generation completed in 164.09 s end to end on RTX 5060 Ti 16 GB">
+           alt="OrbitX2V v0.9.0 Sol-Attn DiT-only benchmarks: RTX 5060 Ti 16 GB 249.89 s to 117.05 s, RTX 4090 D 24 GB 89.35 s to 42.82 s">
     </picture>
   </a>
 </div>
 
+- **Adds `Sol-Attn`, `SLA`, and `VSA2` sparse attention (`DiT only`).** Same weights, `832×480`, 124 frames, 20 steps: `RTX 5060 Ti` `249.89 s → 117.05 s`, `RTX 4090 D` `89.35 s → 42.82 s`, `RTX 3080 20 GB` (harness) `571.79 s → 106.35 s`. Note: sparse attention can change composition and motion trajectories.
 - **Generate video on a GPU with 10 GB of physical VRAM.** Block streaming ran HunyuanVideo 1.5, Wan2.2 A14B, and MiniMini-H3 FL2VA workflows end to end on a 10 GB CMP 90HX.
 - **Run multiple model families from ComfyUI, the CLI, or the terminal UI.** OrbitX2V supports the MiniMax-H3 family, LTX-2.5, HunyuanVideo 1.5, and Wan2.2. Community checkpoints work with supported architectures and checkpoint formats.
-- **Measured on a 16 GB RTX 5060 Ti.** MiniMini-H3 FL2VA NVFP4 generated a 124-frame, 832 × 480 video with audio in **164.09 s** end to end at 20 steps. For LTX-2.5 22B, tiled VAE decoding cut decode time from 39.93 s to **28.40 s** for 97 frames at 1536 × 896.
 
 ## Demos
 
@@ -107,6 +107,14 @@ orbit-x2v tui
 <a id="benchmarks"></a>
 
 ## Benchmarks
+
+### `v0.9.0` Sparse Attention (Same Weights, `DiT only` · 832×480 · 124f · 20 steps)
+
+| GPU &amp; Weight | SDPA Baseline | `Sol-Attn (tau=1.0)` | Peak VRAM | Notes |
+| :--- | ---: | ---: | ---: | :--- |
+| `RTX 5060 Ti 16 GB` · `FL2VA NVFP4` | 249.89 s | **117.05 s** | 13.11 GiB | `dense_blocks=0–1`, `20.72 dB` PSNR |
+| `RTX 4090 D 24 GB` · `FL2VA SVDQ` | 89.35 s | **42.82 s** | 11.36 GiB | `12.83 dB` PSNR (framing/trajectory drift) |
+| `RTX 3080 20 GB` · `FL2VA SVDQ` (harness) | 571.79 s | **106.35 s** | 11.50 GiB | Harness baseline |
 
 ### Physical 10 GB VRAM (CMP 90HX 10 GB)
 
