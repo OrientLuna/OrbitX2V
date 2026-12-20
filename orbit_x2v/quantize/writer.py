@@ -76,10 +76,13 @@ class IncrementalSafetensorsWriter:
     """
 
     def __init__(self, out_path: Path | str) -> None:
+        import secrets
+
         self.out_path = Path(out_path)
         self.out_path.parent.mkdir(parents=True, exist_ok=True)
-        self._body_path = self.out_path.with_name(f".{self.out_path.name}.body.tmp")
-        self._final_tmp = self.out_path.with_name(f".{self.out_path.name}.tmp")
+        tok = f"{os.getpid()}.{secrets.token_hex(6)}"
+        self._body_path = self.out_path.with_name(f".{self.out_path.name}.{tok}.body.tmp")
+        self._final_tmp = self.out_path.with_name(f".{self.out_path.name}.{tok}.tmp")
         self._body_fh = open(self._body_path, "wb")
         self._offset = 0
         self._entries: dict[str, dict[str, Any]] = {}
@@ -202,6 +205,27 @@ class MemoryCollectingSink(QuantSink):
         self.payloads.append(payload)
 
 
+def compute_source_content_id(path: Path | str, *, sample_bytes: int = 1024 * 1024) -> str:
+    """Fast SHA-256 content ID over safetensors header + head/tail samples + size."""
+    p = Path(path)
+    sz = int(p.stat().st_size)
+    h = hashlib.sha256()
+    h.update(struct.pack("<Q", sz))
+    with open(p, "rb") as fh:
+        raw_len = fh.read(8)
+        h.update(raw_len)
+        if len(raw_len) == 8:
+            hdr_len = struct.unpack("<Q", raw_len)[0]
+            if 0 < hdr_len <= min(128 * 1024 * 1024, max(0, sz - 8)):
+                h.update(fh.read(hdr_len))
+        fh.seek(0)
+        h.update(fh.read(min(sample_bytes, sz)))
+        if sz > sample_bytes:
+            fh.seek(max(0, sz - sample_bytes))
+            h.update(fh.read(sample_bytes))
+    return h.hexdigest()
+
+
 def compute_resume_fingerprint(
     *,
     source_size: int,
@@ -210,10 +234,12 @@ def compute_resume_fingerprint(
     target_signature: dict[str, Any],
     calib_signature: dict[str, Any],
     hessian_norm_version: str = "mean_token_outer_v1",
+    source_content_id: str | None = None,
 ) -> str:
     """Compute a deterministic SHA-256 fingerprint guarding checkpoint resume."""
     obj = {
         "source_size": int(source_size),
+        "source_content_id": source_content_id,
         "solver_name": str(solver_name),
         "solver_version": str(solver_version),
         "target_signature": target_signature,
@@ -260,7 +286,9 @@ class QuantizeCheckpointJournal:
             self._save_atomic()
 
     def _save_atomic(self) -> None:
-        tmp = self.journal_path.with_suffix(".json.tmp")
+        import secrets
+
+        tmp = self.journal_path.with_name(f".{self.journal_path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp")
         tmp.write_text(json.dumps(self._state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         os.replace(tmp, self.journal_path)
 

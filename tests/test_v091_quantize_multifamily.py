@@ -397,3 +397,118 @@ def test_hybrid_nvfp4_w6_streaming_ucache_and_sensitivity(tmp_path: Path) -> Non
     pj = json.loads(r.stdout)
     assert pj["format_counts"] == {"w6a8_int8": 2, "nvfp4": 4}
     assert pj["n_skipped_incompatible"] == 0
+
+
+def test_codex_review_regressions(tmp_path: Path) -> None:
+    import struct
+    import torch
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+    from orbit_x2v.comfy_bridge.quantize_h3 import _check_not_holdout, load_w6_layer_names
+    from orbit_x2v.quantize.contracts import MemoryBudget, get_solver
+    from orbit_x2v.quantize.solvers_nvfp4 import _E2M1_POS_LEVELS, _quantize_vals_to_e2m1
+    from orbit_x2v.quantize.streaming import (
+        StreamingBlockQuantizer,
+        _load_source_weight_float,
+        read_safetensors_header_cpu,
+        verify_quantized_checkpoint,
+    )
+
+    # 1) E2M1 IEEE ties-to-even (0.75 -> code 2 (1.0), 1.25 -> code 2 (1.0))
+    pos_lv = torch.tensor(_E2M1_POS_LEVELS, dtype=torch.float32)
+    codes, vals = _quantize_vals_to_e2m1(torch.tensor([0.75, 1.25, 1.75]), pos_lv)
+    assert vals.tolist() == [1.0, 1.0, 2.0], (codes.tolist(), vals.tolist())
+
+    # 2) Equal-size different-weights checkpoint MUST fail resume fingerprint
+    gen1 = torch.Generator(device="cpu").manual_seed(1)
+    gen2 = torch.Generator(device="cpu").manual_seed(2)
+    src1 = tmp_path / "m1.safetensors"
+    src2 = tmp_path / "m2.safetensors"
+    save_file({"blocks.0.attn.qkv_proj.weight": torch.randn((128, 256), generator=gen1, dtype=torch.bfloat16)}, str(src1))
+    save_file({"blocks.0.attn.qkv_proj.weight": torch.randn((128, 256), generator=gen2, dtype=torch.bfloat16)}, str(src2))
+    assert src1.stat().st_size == src2.stat().st_size
+
+    wdir = tmp_path / "j_work"
+    q_std = StreamingBlockQuantizer(
+        get_solver("nvfp4_rtn", scale_rule="standard"),
+        MemoryBudget(max_vram_gib=0.0, max_ram_gib=8.0),
+        target_format="hybrid_nvfp4_w6",
+        scale_rule="standard",
+    )
+    q_std.quantize(src1, tmp_path / "out1.safetensors", work_dir=wdir, resume=False)
+    with pytest.raises(ValueError, match="fingerprint mismatch"):
+        q_std.quantize(src2, tmp_path / "out2.safetensors", work_dir=wdir, resume=True)
+
+    # 3) Changing scale_rule on hybrid_nvfp4_w6 MUST fail resume fingerprint
+    q_46 = StreamingBlockQuantizer(
+        get_solver("nvfp4_rtn", scale_rule="four_over_six"),
+        MemoryBudget(max_vram_gib=0.0, max_ram_gib=8.0),
+        target_format="hybrid_nvfp4_w6",
+        scale_rule="four_over_six",
+    )
+    with pytest.raises(ValueError, match="fingerprint mismatch"):
+        q_46.quantize(src1, tmp_path / "out3.safetensors", work_dir=wdir, resume=True)
+
+    # 4) resume=True without work_dir raises ValueError
+    with pytest.raises(ValueError, match="requires work_dir"):
+        q_std.quantize(src1, tmp_path / "out4.safetensors", work_dir=None, resume=True)
+
+    # 5) on_resumed_block callback runs for committed blocks during resume
+    seen_resumed: list[int] = []
+    q_std.quantize(
+        src1,
+        tmp_path / "out5.safetensors",
+        work_dir=wdir,
+        resume=True,
+        on_resumed_block=lambda b, _ls: seen_resumed.append(b),
+    )
+    assert seen_resumed == [0]
+
+    # 6) Source loader refuses missing scale on int8_tensorwise and raw uint8 packed weights
+    bad_src = tmp_path / "bad_src.safetensors"
+    cq = torch.tensor(list(json.dumps({"format": "int8_tensorwise", "convrot": True}).encode()), dtype=torch.uint8)
+    save_file(
+        {
+            "blocks.0.a.weight": torch.randint(-10, 10, (64, 256), dtype=torch.int8),
+            "blocks.0.a.comfy_quant": cq,
+            "blocks.0.b.weight": torch.randint(0, 255, (64, 128), dtype=torch.uint8),
+        },
+        str(bad_src),
+    )
+    with safe_open(str(bad_src), framework="pt", device="cpu") as sf:
+        ks = set(sf.keys())
+        with pytest.raises(ValueError, match="missing required .weight_scale"):
+            _load_source_weight_float(sf, ks, "blocks.0.a")
+        with pytest.raises(ValueError, match="packed uint8"):
+            _load_source_weight_float(sf, ks, "blocks.0.b")
+
+    # 7) Header bounds + truncated body detection with check_dequant=False
+    bad_hdr = tmp_path / "bad_hdr.safetensors"
+    bad_hdr.write_bytes(struct.pack("<Q", 999999999) + b"{}")
+    with pytest.raises(ValueError, match="Invalid safetensors header length"):
+        read_safetensors_header_cpu(bad_hdr)
+
+    trunc = tmp_path / "trunc.safetensors"
+    trunc.write_bytes((tmp_path / "out1.safetensors").read_bytes()[:-128])
+    vt = verify_quantized_checkpoint(trunc, check_dequant=False)
+    assert vt["ok"] is False and any("Truncated" in e for e in vt["errors"])
+
+    # 8) Unknown format fails verifier even with check_dequant=False
+    unk = tmp_path / "unk.safetensors"
+    save_file(
+        {"b.weight": torch.zeros((4, 4), dtype=torch.int8), "b.comfy_quant": cq},
+        str(unk),
+        metadata={"_quantization_metadata": json.dumps({"layers": {"b": {"format": "mystery_fmt"}}})},
+    )
+    vu = verify_quantized_checkpoint(unk, check_dequant=False)
+    assert vu["ok"] is False and any("Unsupported/unknown format" in e for e in vu["errors"])
+
+    # 9) Sensitivity report dicts rejected as promoted W6 layer names; holdout guard throws without assert
+    prof = tmp_path / "sens.json"
+    prof.write_text(json.dumps({"layers": [{"layer_name": "blocks.0.mlp.fc1"}]}), encoding="utf-8")
+    with pytest.raises(ValueError, match="sensitivity profiles"):
+        load_w6_layer_names(prof)
+    with pytest.raises(ValueError, match="Holdout leak"):
+        _check_not_holdout("scene id", "d")
+    with pytest.raises(ValueError, match="Holdout leak"):
+        _check_not_holdout("ref", "foo_scene_d_v4.png")

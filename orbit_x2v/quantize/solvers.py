@@ -221,6 +221,8 @@ class RTNGroupedSolver:
                 f"{self.name} does not support format {target.fmt!r}; "
                 f"supported: {self.supported_formats}"
             )
+        if not target.convrot:
+            raise ValueError(f"{self.name} requires convrot=True for exact layout parity")
         if layer.in_features % target.group_size != 0:
             raise ValueError(
                 f"Layer {layer.name}: in_features={layer.in_features} not divisible by group_size={target.group_size}"

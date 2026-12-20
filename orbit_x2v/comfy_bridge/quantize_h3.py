@@ -51,6 +51,12 @@ def _to_cuda_nested(seg: Any) -> Any:
     return seg
 
 
+def _check_not_holdout(label: str, value: str) -> None:
+    low = str(value).strip().lower()
+    if "scene_d" in low or low == "d":
+        raise ValueError(f"Holdout leak detected in {label}: {value!r} is strictly excluded from calibration")
+
+
 def _load_block_weights(sf: Any, keys: set[str], blk_idx: int, blk_mod: Any, key_prefix: str = "") -> None:
     import torch
     from ..quantize.math_convrot import dequantize_int8_convrot
@@ -59,18 +65,25 @@ def _load_block_weights(sf: Any, keys: set[str], blk_idx: int, blk_mod: Any, key
         for pname, param in blk_mod.named_parameters():
             wk = f"{key_prefix}blocks.{blk_idx}.{pname}"
             if wk not in keys:
-                continue
+                raise KeyError(f"Missing required parameter {wk!r} while loading H3 block {blk_idx}")
             w = sf.get_tensor(wk)
             base = wk[: -len(".weight")] if wk.endswith(".weight") else wk
             sk = f"{base}.weight_scale"
+            swk = f"{base}.scale_weight"
             cqk = f"{base}.comfy_quant"
-            if w.dtype == torch.int8 and sk in keys and cqk in keys:
-                cq_raw = bytes(sf.get_tensor(cqk).tolist()).decode("utf-8", errors="ignore")
+            target_dt = (
+                w.dtype
+                if "rope" in pname
+                else (param.dtype if pname == "adaln_proj.linear.weight" else torch.bfloat16)
+            )
+            if cqk in keys:
+                cq_raw = bytes(sf.get_tensor(cqk).tolist()).decode("utf-8", errors="strict")
                 cq_obj = json.loads(cq_raw)
                 cq_fmt = str(cq_obj.get("format", "")).strip().lower()
                 if cq_fmt in ("int8_convrot", "int8_tensorwise"):
+                    if sk not in keys:
+                        raise ValueError(f"Quantized parameter {wk!r} ({cq_fmt}) missing .weight_scale")
                     sc = sf.get_tensor(sk)
-                    target_dt = param.dtype if pname == "adaln_proj.linear.weight" else torch.bfloat16
                     if bool(cq_obj.get("convrot", cq_fmt == "int8_convrot")):
                         gs = int(cq_obj.get("convrot_groupsize", 256))
                         w = dequantize_int8_convrot(w, sc, group_size=gs, dtype=target_dt, device="cuda")
@@ -80,7 +93,25 @@ def _load_block_weights(sf: Any, keys: set[str], blk_idx: int, blk_mod: Any, key
                         )
                     param.data.copy_(w.to(device=param.device, dtype=param.dtype))
                     continue
-            target_dt = w.dtype if "rope" in pname else (param.dtype if pname == "adaln_proj.linear.weight" else torch.bfloat16)
+                raise ValueError(f"Unsupported pre-quantized H3 source format {cq_fmt!r} at {wk!r}")
+
+            f8_types = tuple(x for x in (getattr(torch, "float8_e4m3fn", None), getattr(torch, "float8_e5m2", None)) if x is not None)
+            if w.dtype in f8_types:
+                w_f = w.to(device="cuda", dtype=torch.float32)
+                if swk in keys:
+                    w_f = w_f * sf.get_tensor(swk).to(device="cuda", dtype=torch.float32)
+                elif sk in keys:
+                    w_f = w_f * sf.get_tensor(sk).to(device="cuda", dtype=torch.float32)
+                param.data.copy_(w_f.to(dtype=target_dt).to(device=param.device, dtype=param.dtype))
+                continue
+
+            if w.dtype == torch.int8:
+                if sk not in keys:
+                    raise ValueError(f"INT8 parameter {wk!r} missing .weight_scale")
+                w_f = w.to(device="cuda", dtype=torch.float32) * sf.get_tensor(sk).to(device="cuda", dtype=torch.float32)
+                param.data.copy_(w_f.to(dtype=target_dt).to(device=param.device, dtype=param.dtype))
+                continue
+
             param.data.copy_(w.to(device=param.device, dtype=target_dt).to(dtype=param.dtype))
 
 
@@ -90,13 +121,18 @@ def load_w6_layer_names(path: Path | str | None) -> set[str] | None:
         return None
     raw = json.loads(Path(path).read_text(encoding="utf-8"))
     if isinstance(raw, list):
-        return {str(x) for x in raw}
-    if isinstance(raw, dict):
-        if "promoted_layers" in raw and isinstance(raw["promoted_layers"], list):
-            return {str(x) for x in raw["promoted_layers"]}
-        if "layers" in raw and isinstance(raw["layers"], list):
-            return {str(x) for x in raw["layers"]}
-    raise ValueError(f"Unsupported W6 layer JSON format in {path}")
+        if not all(isinstance(x, str) for x in raw):
+            raise ValueError(f"Expected list of layer-name strings in {path}")
+        return set(raw)
+    if isinstance(raw, dict) and isinstance(raw.get("promoted_layers"), list):
+        items = raw["promoted_layers"]
+        if not all(isinstance(x, str) for x in items):
+            raise ValueError(f"Expected 'promoted_layers' to be a list of strings in {path}")
+        return set(items)
+    raise ValueError(
+        f"Unsupported W6 layer JSON format in {path}; expected list[str] or {{'promoted_layers': list[str]}} "
+        "(unallocated sensitivity profiles are not accepted directly)"
+    )
 
 
 def encode_h3_calib_corpus(
@@ -125,42 +161,48 @@ def encode_h3_calib_corpus(
     written: list[Path] = []
 
     for sid, fname, base_prompt in scenes:
-        assert "scene_d" not in str(fname).lower(), f"Holdout leak detected in ref filename: {fname}"
-        assert "scene_d" not in str(sid).lower(), f"Holdout leak detected in scene id: {sid}"
+        _check_not_holdout("ref filename", fname)
+        _check_not_holdout("scene id", sid)
         ref_path = refs_p / fname
         if not ref_path.is_file():
             raise FileNotFoundError(f"Missing calibration reference image: {ref_path}")
         out_pt = calib_p / f"{task}_scene_{sid}_cond.pt"
 
-        with torch.inference_mode():
-            clip_obj = comfy_nodes.CLIPLoader().load_clip(clip_name, type="minimax_h3")[0]
-            vvae = comfy_nodes.VAELoader().load_vae(video_vae_name)[0]
-            im = Image.open(ref_path).convert("RGB")
-            img_t = torch.from_numpy(np.asarray(im, dtype=np.float32) / 255.0).unsqueeze(0)
-            if task == "ref2va":
-                prompt = f"In this anime scene based on <Picture 1>, {base_prompt}"
-                cond, lat = MiniMaxH3ReferenceToVideo.execute(
-                    clip=clip_obj,
-                    vae=vvae,
-                    prompt=prompt,
-                    width=width,
-                    height=height,
-                    length=length,
-                    ref_image_size="match",
-                    ref_images={"ref_image_1": img_t},
-                )
-            else:
-                cond, lat = MiniMaxH3ImageToVideo.execute(
-                    clip=clip_obj,
-                    vae=vvae,
-                    prompt=base_prompt,
-                    width=width,
-                    height=height,
-                    length=length,
-                    first_frame=img_t,
-                )
-            _atomic_save_state(out_pt, {"cond": cond, "latent": lat, "task": task, "scene_id": sid, "ref": fname})
-            written.append(out_pt)
+        clip_obj = None
+        vvae = None
+        cond = None
+        lat = None
+        try:
+            with torch.inference_mode():
+                clip_obj = comfy_nodes.CLIPLoader().load_clip(clip_name, type="minimax_h3")[0]
+                vvae = comfy_nodes.VAELoader().load_vae(video_vae_name)[0]
+                im = Image.open(ref_path).convert("RGB")
+                img_t = torch.from_numpy(np.asarray(im, dtype=np.float32) / 255.0).unsqueeze(0)
+                if task == "ref2va":
+                    prompt = f"In this anime scene based on <Picture 1>, {base_prompt}"
+                    cond, lat = MiniMaxH3ReferenceToVideo.execute(
+                        clip=clip_obj,
+                        vae=vvae,
+                        prompt=prompt,
+                        width=width,
+                        height=height,
+                        length=length,
+                        ref_image_size="match",
+                        ref_images={"ref_image_1": img_t},
+                    )
+                else:
+                    cond, lat = MiniMaxH3ImageToVideo.execute(
+                        clip=clip_obj,
+                        vae=vvae,
+                        prompt=base_prompt,
+                        width=width,
+                        height=height,
+                        length=length,
+                        first_frame=img_t,
+                    )
+                _atomic_save_state(out_pt, {"cond": cond, "latent": lat, "task": task, "scene_id": sid, "ref": fname})
+                written.append(out_pt)
+        finally:
             del clip_obj, vvae, cond, lat
             mm.unload_all_models()
             mm.soft_empty_cache()
@@ -299,12 +341,35 @@ def run_h3_streaming_ldlq(
     from safetensors import safe_open
     from ..quantize.profiles import discover_model_layers
     from ..quantize.streaming import read_safetensors_header_cpu
+    from ..quantize.writer import compute_source_content_id
 
     src_p = Path(src_path)
     out_p = Path(out_path)
+    src_cid = compute_source_content_id(src_p)
     hess_dir = Path(hessian_cache_dir) if hessian_cache_dir is not None else None
+    manifest_path = (hess_dir / "manifest.json") if hess_dir is not None else None
     if hess_dir is not None:
         hess_dir.mkdir(parents=True, exist_ok=True)
+        expected_manifest = {
+            "source_content_id": src_cid,
+            "task": str(task),
+            "steps_per_scene": int(steps_per_scene),
+            "normalization": "mean_token_outer_v1",
+        }
+        if manifest_path is not None and manifest_path.is_file():
+            existing = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if existing.get("source_content_id") != src_cid or existing.get("task") != str(task) or int(existing.get("steps_per_scene", -1)) != int(steps_per_scene):
+                raise ValueError(
+                    f"Hessian cache manifest mismatch in {hess_dir}: expected {expected_manifest}, found {existing}"
+                )
+        elif manifest_path is not None and any(hess_dir.glob("block_*_hess.pt")):
+            raise ValueError(
+                f"Hessian cache directory {hess_dir} contains unverified block_*_hess.pt files without manifest.json"
+            )
+        elif manifest_path is not None:
+            tmp_m = manifest_path.with_suffix(".json.tmp")
+            tmp_m.write_text(json.dumps(expected_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            os.replace(tmp_m, manifest_path)
 
     header, _meta = read_safetensors_header_cpu(src_p)
     _family, key_prefix, layers = discover_model_layers(header)
@@ -322,7 +387,7 @@ def run_h3_streaming_ldlq(
         if len(cond_paths) < 1:
             raise FileNotFoundError(f"No calibration cond files matching {task}_scene_*_cond.pt in {calib_p}")
         for cp in cond_paths:
-            assert "scene_d" not in cp.name.lower(), f"Holdout leak detected in calibration file: {cp}"
+            _check_not_holdout("calibration cond file", cp.name)
 
     tmp_states_dir = Path(tempfile.mkdtemp(prefix="orbit_h3_calib_"))
     t0 = time.perf_counter()
@@ -360,27 +425,30 @@ def run_h3_streaming_ldlq(
             sf_handle = safe_open(str(src_p), framework="pt", device="cpu")
             all_keys = set(sf_handle.keys())
 
+        def _advance_states_through_block(b_idx: int) -> None:
+            if all_hess_cached or blk is None or sf_handle is None:
+                return
+            _load_block_weights(sf_handle, all_keys, b_idx, blk, key_prefix=key_prefix)
+            with torch.inference_mode():
+                for sp in sample_paths:
+                    st = torch.load(sp, map_location="cpu", weights_only=False)
+                    x = st["x"].cuda()
+                    t_emb = st["t_emb"].cuda()
+                    mod_seg = _to_cuda_nested(st["mod_segments"])
+                    rope = st["rope_freqs"].cuda() if isinstance(st["rope_freqs"], torch.Tensor) else st["rope_freqs"]
+                    out = blk(x, t_emb, mod_seg, rope, transformer_options={})
+                    st["x"] = out.detach().to(device="cpu", dtype=torch.bfloat16)
+                    _atomic_save_state(sp, st)
+                    del st, x, t_emb, mod_seg, rope, out
+            _tight_cleanup()
+
         def _stats_provider(b_idx: int, b_layers: list[LayerDescriptor]) -> dict[str, HessianStats]:
             nonlocal hess_hits, hess_misses
             cache_file = (hess_dir / f"block_{b_idx:02d}_hess.pt") if hess_dir is not None else None
             if cache_file is not None and cache_file.is_file():
-                cached = torch.load(cache_file, map_location="cpu", weights_only=False)
+                cached = torch.load(cache_file, map_location="cpu", weights_only=True)
                 hess_hits += 1
-                if not all_hess_cached and blk is not None and sf_handle is not None:
-                    # Advance tmp_states through blk so subsequent uncached blocks stay aligned.
-                    _load_block_weights(sf_handle, all_keys, b_idx, blk, key_prefix=key_prefix)
-                    with torch.inference_mode():
-                        for sp in sample_paths:
-                            st = torch.load(sp, map_location="cpu", weights_only=False)
-                            x = st["x"].cuda()
-                            t_emb = st["t_emb"].cuda()
-                            mod_seg = _to_cuda_nested(st["mod_segments"])
-                            rope = st["rope_freqs"].cuda() if isinstance(st["rope_freqs"], torch.Tensor) else st["rope_freqs"]
-                            out = blk(x, t_emb, mod_seg, rope, transformer_options={})
-                            st["x"] = out.detach().to(device="cpu", dtype=torch.bfloat16)
-                            _atomic_save_state(sp, st)
-                            del st, x, t_emb, mod_seg, rope, out
-                    _tight_cleanup()
+                _advance_states_through_block(b_idx)
                 return {
                     k: HessianStats(
                         matrix=v["matrix"],
@@ -440,6 +508,7 @@ def run_h3_streaming_ldlq(
         s_key = str(solver_name).strip().lower()
         solver_kwargs = {"scale_rule": scale_rule} if s_key in ("nvfp4_rtn", "nvfp4_ldlq") else {}
         solver = get_solver(s_key, **solver_kwargs)
+        w6_solver = get_solver("convrot_ldlq") if target_format == "hybrid_nvfp4_w6" else None
         budget = MemoryBudget(max_vram_gib=max_vram_gib, max_ram_gib=max_ram_gib)
         quantizer = StreamingBlockQuantizer(
             solver,
@@ -448,15 +517,18 @@ def run_h3_streaming_ldlq(
             w6_edge=w6_edge,
             w6_tail=w6_tail,
             w6_layer_names=w6_layer_names,
+            w6_solver=w6_solver,
             scale_rule=scale_rule,
             damp=damp,
             panel_size=panel_size,
         )
-        calib_sig: dict[str, Any] = (
-            {"mode": "hessian_cache", "task": task, "n_blocks": len(block_ids)}
-            if all_hess_cached
-            else {"task": task, "n_scenes": len(cond_paths), "steps_per_scene": steps_per_scene}
-        )
+        calib_sig: dict[str, Any] = {
+            "task": str(task),
+            "steps_per_scene": int(steps_per_scene),
+            "normalization": "mean_token_outer_v1",
+            "n_blocks": len(block_ids),
+            "source_content_id": src_cid,
+        }
         rep = quantizer.quantize(
             src_p,
             out_p,
@@ -464,6 +536,7 @@ def run_h3_streaming_ldlq(
             calib_signature=calib_sig,
             work_dir=work_dir,
             resume=resume,
+            on_resumed_block=(lambda b_idx, _bl: _advance_states_through_block(b_idx)) if not all_hess_cached else None,
         )
         rep["capture_s"] = round(capture_s, 3)
         rep["hessian_cache_hits"] = hess_hits
@@ -518,7 +591,7 @@ def profile_h3_w6_sensitivity(
             cf = hess_dir / f"block_{b_idx:02d}_hess.pt"
             if not cf.is_file():
                 raise FileNotFoundError(f"Missing cached Hessian for block {b_idx}: {cf}")
-            cached = torch.load(cf, map_location="cpu", weights_only=False)
+            cached = torch.load(cf, map_location="cpu", weights_only=True)
             u_cache: dict[str, tuple[Any, Any]] = {}
             for ld in by_block[b_idx]:
                 h_cpu = cached[ld.name]["matrix"]

@@ -112,7 +112,11 @@ def _quantize_vals_to_e2m1(vals: Any, pos_levels: Any) -> tuple[Any, Any]:
     hi = pos.clamp(0, last)
     v_lo = pos_levels[lo]
     v_hi = pos_levels[hi]
-    use_hi = (mag - v_hi).abs() < (mag - v_lo).abs()
+    d_lo = (mag - v_lo).abs()
+    d_hi = (mag - v_hi).abs()
+    # IEEE round-to-nearest ties-to-even (even code index wins on exact midpoint).
+    tie = d_hi == d_lo
+    use_hi = (d_hi < d_lo) | (tie & ((lo & 1) == 1))
     idx_pos = torch.where(use_hi, hi, lo).to(torch.uint8)
     val_pos = torch.where(use_hi, v_hi, v_lo)
     codes = idx_pos | (neg.to(torch.uint8) << 3)
@@ -143,16 +147,16 @@ def _pick_nvfp4_block_scale(
     def _eval_div(divisor: float) -> tuple[Any, Any, Any, Any, Any]:
         raw_s = (amax / (divisor * g_s)).clamp(max=F8_E4M3_MAX)
         s_fp8 = raw_s.to(torch.float8_e4m3fn)
-        eff = (s_fp8.float() * g_s).clamp(min=1e-12)
-        normed = group_w / eff
-        codes, q_norm = _quantize_vals_to_e2m1(normed, pos_levels)
-        dec = q_norm * eff
-        # Guard zero blocks cleanly (avoid inf/nan if scale rounded to 0).
         zero_s = s_fp8.float() == 0.0
+        eff_raw = s_fp8.float() * g_s
+        eff_safe = torch.where(zero_s, torch.ones_like(eff_raw), eff_raw)
+        normed = group_w / eff_safe
+        codes, q_norm = _quantize_vals_to_e2m1(normed, pos_levels)
+        dec = q_norm * eff_raw
         dec = torch.where(zero_s, torch.zeros_like(dec), dec)
         codes = torch.where(zero_s, torch.zeros_like(codes), codes)
         err = (dec - group_w).pow_(2).sum(dim=-1)
-        return s_fp8.squeeze(-1), codes, dec, eff.squeeze(-1), err
+        return s_fp8.squeeze(-1), codes, dec, eff_raw.squeeze(-1), err
 
     s6, c6, d6, e6, err6 = _eval_div(6.0)
     if scale_rule == "standard":
@@ -298,14 +302,14 @@ def run_nvfp4_panel_ldlq(
                     g_w, global_scale, pos_levels, scale_rule=scale_rule
                 )
                 bscale_raw[:, g_idx] = s_fp8
-                eff_col = eff_s.clamp(min=1e-12)
                 zero_s = s_fp8.float() == 0.0
+                eff_col = torch.where(zero_s, torch.ones_like(eff_s), eff_s)
 
                 for jj in range(NVFP4_GROUP_SIZE):
                     j = off + jj
                     w_col = wp[j]
                     c_j, q_norm = _quantize_vals_to_e2m1(w_col / eff_col, pos_levels)
-                    q_val = q_norm * eff_col
+                    q_val = q_norm * eff_s
                     q_val = torch.where(zero_s, torch.zeros_like(q_val), q_val)
                     c_j = torch.where(zero_s, torch.zeros_like(c_j), c_j)
                     codes_t[j] = c_j

@@ -31,7 +31,10 @@ from .writer import (
     MemoryCollectingSink,
     QuantizeCheckpointJournal,
     compute_resume_fingerprint,
+    compute_source_content_id,
 )
+
+_MAX_ST_HEADER_BYTES = 128 * 1024 * 1024
 
 _DTYPE_BYTES = {
     "F64": 8,
@@ -58,15 +61,23 @@ _SOURCE_SCALE_SUFFIXES = (
 
 def read_safetensors_header_cpu(path: Path | str) -> tuple[dict[str, Any], dict[str, str]]:
     """Pure-Python safetensors header reader requiring zero ``torch`` or ``safetensors``."""
-    with open(path, "rb") as fh:
+    p = Path(path)
+    file_size = int(p.stat().st_size)
+    with open(p, "rb") as fh:
         raw_len = fh.read(8)
         if len(raw_len) != 8:
             raise ValueError(f"Invalid safetensors file (too short): {path}")
         hdr_len = struct.unpack("<Q", raw_len)[0]
+        if hdr_len > _MAX_ST_HEADER_BYTES or 8 + hdr_len > file_size:
+            raise ValueError(
+                f"Invalid safetensors header length {hdr_len} for file size {file_size}: {path}"
+            )
         hdr_bytes = fh.read(hdr_len)
         if len(hdr_bytes) != hdr_len:
             raise ValueError(f"Truncated safetensors header: {path}")
     header = json.loads(hdr_bytes.decode("utf-8"))
+    if not isinstance(header, dict):
+        raise ValueError(f"Invalid safetensors header payload: {path}")
     meta = {str(k): str(v) for k, v in (header.pop("__metadata__", None) or {}).items()}
     return header, meta
 
@@ -307,27 +318,45 @@ class HessianAccumulator:
         )
 
 
-def _load_source_weight_float(sf: Any, keys: set[str], full_base: str, convrot_groupsize: int) -> Any:
+def _load_source_weight_float(sf: Any, keys: set[str], full_base: str, convrot_groupsize: int = 256) -> Any:
     """Load a linear weight matrix, transparently dequantizing INT8-ConvRot or FP8-Scaled."""
     import torch
     from .math_convrot import dequantize_int8_convrot
 
+    del convrot_groupsize  # Source INT8 layout defaults strictly to 256 independent of target config.
     wk = f"{full_base}.weight"
     w = sf.get_tensor(wk)
     sk = f"{full_base}.weight_scale"
     swk = f"{full_base}.scale_weight"
     cqk = f"{full_base}.comfy_quant"
 
-    if w.dtype == torch.int8 and sk in keys and cqk in keys:
-        cq_raw = bytes(sf.get_tensor(cqk).tolist()).decode("utf-8", errors="ignore")
+    if cqk in keys:
+        cq_raw = bytes(sf.get_tensor(cqk).tolist()).decode("utf-8", errors="strict")
         cq_obj = json.loads(cq_raw)
         cq_fmt = str(cq_obj.get("format", "")).strip().lower()
         if cq_fmt in ("int8_convrot", "int8_tensorwise"):
+            if sk not in keys:
+                raise ValueError(f"Source quantized layer {full_base!r} ({cq_fmt}) is missing required .weight_scale")
             sc = sf.get_tensor(sk)
             if bool(cq_obj.get("convrot", cq_fmt == "int8_convrot")):
-                gs = int(cq_obj.get("convrot_groupsize", convrot_groupsize))
+                gs = int(cq_obj.get("convrot_groupsize", 256))
                 return dequantize_int8_convrot(w, sc, group_size=gs, dtype=torch.float32, device="cpu")
             return w.detach().to(device="cpu", dtype=torch.float32) * sc.detach().to(device="cpu", dtype=torch.float32)
+        if cq_fmt:
+            raise ValueError(
+                f"Unsupported pre-quantized source format {cq_fmt!r} for layer {full_base!r}; "
+                "refusing to silently reinterpret packed codes as float weights"
+            )
+
+    if w.dtype == torch.int8:
+        if sk not in keys:
+            raise ValueError(f"Source INT8 layer {full_base!r} is missing .weight_scale / .comfy_quant")
+        sc = sf.get_tensor(sk)
+        return w.detach().to(device="cpu", dtype=torch.float32) * sc.detach().to(device="cpu", dtype=torch.float32)
+    if w.dtype == torch.uint8:
+        raise ValueError(
+            f"Source layer {full_base!r} has packed uint8 dtype without a supported dequantizer; refusing to re-quantize raw codes"
+        )
 
     f8 = getattr(torch, "float8_e4m3fn", None)
     f8_52 = getattr(torch, "float8_e5m2", None)
@@ -390,12 +419,16 @@ class StreamingBlockQuantizer:
         work_dir: Path | str | None = None,
         resume: bool = False,
         after_block_hook: Callable[[int], None] | None = None,
+        on_resumed_block: Callable[[int, list[LayerDescriptor]], None] | None = None,
     ) -> dict[str, Any]:
         """Quantize ``src_path`` block by block into ``out_path`` via incremental streaming."""
         import torch
         from safetensors import safe_open
         from .math_convrot import convrot_reverse_cholesky
         from .solvers_nvfp4 import _original_basis_reverse_cholesky
+
+        if resume and work_dir is None:
+            raise ValueError("resume=True requires work_dir to be specified")
 
         src_p = Path(src_path)
         out_p = Path(out_path)
@@ -414,10 +447,44 @@ class StreamingBlockQuantizer:
         if self.solver.requires_hessian and stats_provider is None:
             raise ValueError(f"Solver {self.solver.name!r} requires stats_provider for Hessian calibration")
 
+        # Record effective per-format solvers (including hybrid secondary solver + scale_rule).
+        effective_solvers: dict[str, dict[str, Any]] = {}
+        for l in layers:
+            tgt = _resolve_target_for_layer(
+                l,
+                n_blocks,
+                self.target_format,
+                w6_layer_names=self.w6_layer_names,
+                w6_edge=self.w6_edge,
+                w6_tail=self.w6_tail,
+                group_size=self.group_size,
+                convrot_groupsize=self.convrot_groupsize,
+                damp=self.damp,
+                panel_size=self.panel_size,
+            )
+            if tgt.fmt not in effective_solvers:
+                aslv = _select_solver_for_target(
+                    self.solver,
+                    tgt,
+                    w6_solver=self.w6_solver,
+                    nvfp4_solver=self.nvfp4_solver,
+                    scale_rule=self.scale_rule,
+                )
+                effective_solvers[tgt.fmt] = {
+                    "name": aslv.name,
+                    "version": aslv.version,
+                    "scale_rule": getattr(aslv, "scale_rule", None),
+                }
+
         target_sig = {
             "family": family,
             "target_format": self.target_format,
-            "scale_rule": self.scale_rule if "nvfp4" in (self.target_format, self.solver.name) else None,
+            "scale_rule": (
+                self.scale_rule
+                if ("nvfp4" in self.target_format or "nvfp4" in self.solver.name)
+                else None
+            ),
+            "effective_solvers": effective_solvers,
             "w6_edge": self.w6_edge,
             "w6_tail": self.w6_tail,
             "w6_layer_names": sorted(self.w6_layer_names) if self.w6_layer_names is not None else None,
@@ -428,6 +495,7 @@ class StreamingBlockQuantizer:
         }
         fp = compute_resume_fingerprint(
             source_size=int(src_p.stat().st_size),
+            source_content_id=compute_source_content_id(src_p),
             solver_name=self.solver.name,
             solver_version=self.solver.version,
             target_signature=target_sig,
@@ -455,6 +523,8 @@ class StreamingBlockQuantizer:
                     b_layers = by_block[b_idx]
                     if journal is not None and journal.is_block_done(b_idx):
                         tensors, layers_meta, brep = journal.load_block(b_idx)
+                        if on_resumed_block is not None:
+                            on_resumed_block(b_idx, b_layers)
                         for lname in layers_meta:
                             full_base = f"{key_prefix}{lname}"
                             replaced_keys.update(f"{full_base}{suf}" for suf in _SOURCE_SCALE_SUFFIXES)
@@ -581,10 +651,25 @@ class StreamingBlockQuantizer:
                     writer.write(out_k, t_pass)
                     del t_pass
 
+            if not sink.layers_meta:
+                raise RuntimeError(f"Zero layers were quantized for {src_p}; refusing to write empty checkpoint")
+
+            # Preserve untouched pre-quantized layer metadata when rewriting a partial checkpoint.
+            preserved_layers: dict[str, Any] = {}
+            if "_quantization_metadata" in orig_meta:
+                try:
+                    orig_qm = json.loads(orig_meta["_quantization_metadata"]).get("layers") or {}
+                    for k, v in orig_qm.items():
+                        out_k = k[len(key_prefix) :] if (key_prefix and k.startswith(key_prefix)) else k
+                        if out_k not in sink.layers_meta and f"{out_k}.weight" not in replaced_keys:
+                            preserved_layers[out_k] = v
+                except Exception:
+                    pass
+            merged_layers = {**preserved_layers, **sink.layers_meta}
             base_meta = {k: v for k, v in orig_meta.items() if k != "_quantization_metadata"}
             out_meta = {
                 **base_meta,
-                "_quantization_metadata": json.dumps({"layers": sink.layers_meta}),
+                "_quantization_metadata": json.dumps({"layers": merged_layers}),
                 "orbit_x2v_quant_solver": f"{self.solver.name}@{self.solver.version}",
                 "orbit_x2v_quant_family": family,
             }
@@ -615,16 +700,37 @@ def verify_quantized_checkpoint(
 ) -> dict[str, Any]:
     """Validate a quantized safetensors checkpoint for stock ComfyUI integrity."""
     p = Path(path)
+    file_size = int(p.stat().st_size)
     header, meta = read_safetensors_header_cpu(p)
     errors: list[str] = []
     warnings: list[str] = []
+
+    # Validate data_offsets against actual tensor payload size (catches truncated files even with --no-dequant).
+    with open(p, "rb") as fh:
+        hdr_len = struct.unpack("<Q", fh.read(8))[0]
+    body_size = max(0, file_size - (8 + hdr_len))
+    for tk, info in header.items():
+        if not isinstance(info, dict):
+            continue
+        offsets = info.get("data_offsets")
+        if not (isinstance(offsets, list) and len(offsets) == 2):
+            errors.append(f"Invalid data_offsets for tensor {tk!r}")
+            break
+        s0, s1 = int(offsets[0]), int(offsets[1])
+        if s0 < 0 or s1 < s0 or s1 > body_size:
+            errors.append(f"Truncated/out-of-bounds tensor {tk!r}: [{s0}, {s1}] > body_size={body_size}")
+            break
 
     qmeta_raw = meta.get("_quantization_metadata")
     if not qmeta_raw:
         errors.append("Missing _quantization_metadata in safetensors header")
         return {"ok": False, "path": str(p), "errors": errors, "warnings": warnings}
 
-    qmeta = json.loads(qmeta_raw)
+    try:
+        qmeta = json.loads(qmeta_raw)
+    except Exception as exc:
+        errors.append(f"Malformed _quantization_metadata JSON: {exc}")
+        return {"ok": False, "path": str(p), "errors": errors, "warnings": warnings}
     layers_meta = qmeta.get("layers") or {}
     if not layers_meta:
         errors.append("_quantization_metadata.layers is empty")
@@ -633,6 +739,7 @@ def verify_quantized_checkpoint(
     stale_scales: list[str] = []
     missing_keys: list[str] = []
     bad_dtypes: list[str] = []
+    unknown_formats: list[str] = []
 
     for lname, linfo in sorted(layers_meta.items()):
         fmt = str(linfo.get("format", ""))
@@ -663,6 +770,11 @@ def verify_quantized_checkpoint(
                 bad_dtypes.append(f"{sk}={header[sk].get('dtype')}")
             if s2k not in header:
                 missing_keys.append(s2k)
+        else:
+            unknown_formats.append(f"{lname}={fmt!r}")
+
+    if unknown_formats:
+        errors.append(f"Unsupported/unknown format entries (e.g. {unknown_formats[:4]})")
 
     if missing_keys:
         errors.append(f"Missing {len(missing_keys)} expected tensors (e.g. {missing_keys[:4]})")
@@ -706,6 +818,12 @@ def verify_quantized_checkpoint(
                 if cq_obj.get("format") != fmt:
                     errors.append(f"comfy_quant mismatch for {lname}: {cq_obj.get('format')} vs {fmt}")
                     continue
+                if fmt != "nvfp4":
+                    for mk in ("group_size", "convrot_groupsize"):
+                        if mk in cq_obj and mk in linfo and int(cq_obj[mk]) != int(linfo[mk]):
+                            errors.append(f"comfy_quant {mk} mismatch for {lname}: {cq_obj[mk]} vs {linfo[mk]}")
+                    if any(lname in e for e in errors):
+                        continue
                 if fmt == "nvfp4":
                     qdata = sf.get_tensor(f"{lname}.weight")
                     ws = sf.get_tensor(f"{lname}.weight_scale")
@@ -714,18 +832,22 @@ def verify_quantized_checkpoint(
                     in_f = int(qdata.shape[1]) * 2
                     try:
                         from comfy_kitchen.tensor import TensorCoreNVFP4Layout
-
+                    except ImportError:
+                        w_dec = dequantize_nvfp4_reference(qdata, ws, ws2, out_f, in_f)
+                        backend = "reference"
+                    else:
                         params = TensorCoreNVFP4Layout.Params(
                             scale=ws2,
                             orig_dtype=torch.bfloat16,
                             orig_shape=(out_f, in_f),
                             block_scale=ws,
                         )
-                        w_dec = TensorCoreNVFP4Layout.dequantize(qdata, params).float()
-                        backend = "comfy_kitchen"
-                    except Exception:
-                        w_dec = dequantize_nvfp4_reference(qdata, ws, ws2, out_f, in_f)
-                        backend = "reference"
+                        try:
+                            w_dec = TensorCoreNVFP4Layout.dequantize(qdata, params).float()
+                            backend = "comfy_kitchen"
+                        except Exception as exc:
+                            errors.append(f"comfy_kitchen NVFP4 decode failed for {lname}: {exc}")
+                            continue
                 else:
                     qdata = sf.get_tensor(f"{lname}.weight")
                     sr = sf.get_tensor(f"{lname}.weight_s_rel")
@@ -738,19 +860,7 @@ def verify_quantized_checkpoint(
                     cb = sf.get_tensor(f"{lname}.weight_codebook") if f"{lname}.weight_codebook" in header else None
                     try:
                         from comfy_kitchen.tensor import AsymW4A8Int8Layout
-
-                        params = AsymW4A8Int8Layout.Params(
-                            scale=sr,
-                            orig_dtype=torch.bfloat16,
-                            orig_shape=(out_f, in_f),
-                            s_channel=sch,
-                            codebook=cb,
-                            group_size=gs,
-                            convrot_groupsize=cgs,
-                        )
-                        w_dec = AsymW4A8Int8Layout.dequantize(qdata, params).float()
-                        backend = "comfy_kitchen"
-                    except Exception:
+                    except ImportError:
                         from comfy_kitchen.tensor.w4a8_packed import _unpack_codes
 
                         lv, _ = default_asym_codebook(bits, device="cpu")
@@ -761,6 +871,22 @@ def verify_quantized_checkpoint(
                             u_codes, sr, sch, lv, bits=bits, group_size=gs, convrot_groupsize=cgs
                         )
                         backend = "reference"
+                    else:
+                        params = AsymW4A8Int8Layout.Params(
+                            scale=sr,
+                            orig_dtype=torch.bfloat16,
+                            orig_shape=(out_f, in_f),
+                            s_channel=sch,
+                            codebook=cb,
+                            group_size=gs,
+                            convrot_groupsize=cgs,
+                        )
+                        try:
+                            w_dec = AsymW4A8Int8Layout.dequantize(qdata, params).float()
+                            backend = "comfy_kitchen"
+                        except Exception as exc:
+                            errors.append(f"comfy_kitchen W*A8 decode failed for {lname}: {exc}")
+                            continue
 
                 finite = bool(torch.isfinite(w_dec).all().item())
                 if not finite:
@@ -851,6 +977,9 @@ def compute_layer_w4_w6_sensitivity(
     )
 
     b = budget if budget is not None else MemoryBudget()
+    from .solvers import _select_panel_size
+
+    aligned_panel = _select_panel_size(layer.in_features, group_size, panel_size)
     use_cuda = torch.cuda.is_available() and b.usable_vram_bytes > 0
     run_dev = torch.device("cuda", torch.cuda.current_device()) if use_cuda else torch.device("cpu")
     factor_dev = run_dev if (use_cuda and (4 * layer.in_features * layer.in_features * 4 + (128 << 20)) <= b.usable_vram_bytes) else torch.device("cpu")
@@ -882,7 +1011,7 @@ def compute_layer_w4_w6_sensitivity(
                 lt,
                 bits=bits,
                 group_size=group_size,
-                panel_size=panel_size,
+                panel_size=aligned_panel,
                 run_dev=run_dev,
             )
             # Symmetric orthogonal Regular Hadamard => H_reg^T = H_reg.

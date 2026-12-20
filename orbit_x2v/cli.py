@@ -1441,13 +1441,17 @@ def _load_w6_layer_names_cli(path: str | None) -> set[str] | None:
         return None
     raw = json.loads(Path(path).read_text(encoding="utf-8"))
     if isinstance(raw, list):
-        return {str(x) for x in raw}
-    if isinstance(raw, dict):
-        if "promoted_layers" in raw and isinstance(raw["promoted_layers"], list):
-            return {str(x) for x in raw["promoted_layers"]}
-        if "layers" in raw and isinstance(raw["layers"], list):
-            return {str(x) for x in raw["layers"]}
-    raise ValueError(f"Unsupported --w6-layers-json payload in {path}")
+        if not all(isinstance(x, str) for x in raw):
+            raise ValueError(f"Expected list of layer-name strings in {path}")
+        return set(raw)
+    if isinstance(raw, dict) and isinstance(raw.get("promoted_layers"), list):
+        items = raw["promoted_layers"]
+        if not all(isinstance(x, str) for x in items):
+            raise ValueError(f"Expected 'promoted_layers' to be a list of strings in {path}")
+        return set(items)
+    raise ValueError(
+        f"Unsupported --w6-layers-json payload in {path}; expected list[str] or {{'promoted_layers': list[str]}}"
+    )
 
 
 def _cmd_quantize_plan(args: argparse.Namespace) -> None:
@@ -1519,12 +1523,12 @@ def _cmd_quantize_verify(args: argparse.Namespace) -> None:
 def _cmd_quantize_run(args: argparse.Namespace) -> None:
     from .quantize.streaming import quantize_safetensors_standalone
 
+    if args.resume and not args.work_dir:
+        raise SystemExit("--resume requires --work-dir pointing to an existing journal directory.")
     solver_name = str(args.solver).strip().lower()
     w6_names = _load_w6_layer_names_cli(args.w6_layers_json)
     if solver_name in ("rtn", "nvfp4_rtn"):
         fmt = args.format
-        if solver_name == "nvfp4_rtn" and fmt not in ("nvfp4", "hybrid_nvfp4_w6"):
-            fmt = "nvfp4"
         rep = quantize_safetensors_standalone(
             args.src,
             args.output,
