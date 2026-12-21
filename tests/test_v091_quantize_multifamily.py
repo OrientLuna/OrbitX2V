@@ -664,3 +664,50 @@ def test_nvfp4_row_chunk_ulp_group_act_order_and_ucache_guard() -> None:
     srec = compute_layer_w4_w6_sensitivity(w, h, ld, budget=budget)
     assert abs(srec["mse_w4"] - srec["sse_w4"] / float(n * k)) < 1e-12
     assert abs(srec["mse_w6"] - srec["sse_w6"] / float(n * k)) < 1e-12
+
+
+def test_codex_p1_guards_nan_group_perm_and_pack_alignment() -> None:
+    """Regression tests for Codex final-review P1 guards."""
+    import torch
+
+    from orbit_x2v.quantize.contracts import HessianStats, LayerDescriptor, MemoryBudget, TargetSpec
+    from orbit_x2v.quantize.math_convrot import pack_w4a8_codes_pure, unpack_w4a8_codes
+    from orbit_x2v.quantize.solvers_nvfp4 import NVFP4LDLQSolver, NVFP4RTNSolver
+    from orbit_x2v.quantize.writer import MemoryCollectingSink
+
+    # 1) NVFP4RTNSolver rejects NaN chunk in pass 1 instead of poisoning amax_all
+    n, k = 32, 64
+    ld = LayerDescriptor("b.0.lin", n, k, block_idx=0, modality="video")
+    tgt = TargetSpec(fmt="nvfp4", convrot=False, damp=0.01)
+    budget = MemoryBudget(max_vram_gib=0.0, max_ram_gib=8.0)
+    w_nan = torch.randn(n, k)
+    w_nan[5, 10] = float("nan")
+    s_rtn = NVFP4RTNSolver(scale_rule="four_over_six_ulp", row_chunk=16)
+    with pytest.raises(ValueError, match="Non-finite weights"):
+        s_rtn.solve(w_nan, None, s_rtn.plan(ld, tgt, budget), MemoryCollectingSink())
+
+    # 2) NVFP4LDLQSolver rejects missing/duplicate group_perm and bad u/dead shapes
+    w = torch.randn(n, k)
+    h = torch.eye(k)
+    s_gao = NVFP4LDLQSolver(scale_rule="four_over_six_ulp", group_act_order=True)
+    for bad_meta, bad_u, bad_dead, err_re in [
+        ({"basis": "original", "k": k, "damp": 0.01, "group_act_order": True}, torch.eye(k), torch.zeros(k, dtype=torch.bool), "missing 'group_perm'"),
+        ({"basis": "original", "k": k, "damp": 0.01, "group_act_order": True, "group_perm": torch.tensor([0, 0, 1, 2])}, torch.eye(k), torch.zeros(k, dtype=torch.bool), "not a valid permutation"),
+        ({"basis": "original", "k": k, "damp": 0.01, "group_act_order": True, "group_perm": torch.tensor([0, 1, 2, 3])}, torch.eye(k // 2), torch.zeros(k, dtype=torch.bool), "shape mismatch"),
+        ({"basis": "original", "k": k, "damp": 0.01, "group_act_order": True, "group_perm": torch.tensor([0, 1, 2, 3])}, torch.eye(k), torch.zeros(k // 2, dtype=torch.bool), "shape mismatch"),
+    ]:
+        with pytest.raises(ValueError, match=err_re):
+            s_gao.solve(
+                w,
+                HessianStats(h, 128, extra={"u_cached": {"u": bad_u, "dead": bad_dead, "meta": bad_meta}}),
+                s_gao.plan(ld, tgt, budget),
+                MemoryCollectingSink(),
+            )
+
+    # 3) pack_w4a8_codes_pure / unpack_w4a8_codes reject misaligned K and wrong byte width
+    with pytest.raises(ValueError, match="in_features % 2"):
+        pack_w4a8_codes_pure(torch.zeros((4, 3), dtype=torch.int32), 4)
+    with pytest.raises(ValueError, match="in_features % 8"):
+        pack_w4a8_codes_pure(torch.zeros((4, 4), dtype=torch.int32), 3)
+    with pytest.raises(ValueError, match="expected 4 packed bytes"):
+        unpack_w4a8_codes(torch.zeros((4, 5), dtype=torch.int8), 8, 4)

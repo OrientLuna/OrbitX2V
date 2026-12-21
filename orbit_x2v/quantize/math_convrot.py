@@ -403,16 +403,27 @@ def pack_w4a8_codes_pure(unsigned_codes: Any, bits: int) -> Any:
     import torch
 
     u = unsigned_codes.detach().to(device="cpu", dtype=torch.int32).contiguous()
+    if u.ndim != 2:
+        raise ValueError(f"Expected 2D unsigned_codes tensor, got shape {tuple(u.shape)}")
+    k = int(u.shape[1])
     if bits == 3:
+        if k % 8 != 0:
+            raise ValueError(f"3-bit pack requires in_features % 8 == 0, got {k}")
         return torch.cat([_pack_bit_plane(u, 0, 2), _pack_bit_plane(u, 2, 1)], dim=1).contiguous()
+    if bits not in (4, 5, 6):
+        raise ValueError(f"Unsupported bit width for packing: {bits}")
+    if k % 2 != 0:
+        raise ValueError(f"{bits}-bit pack requires in_features % 2 == 0, got {k}")
     low = ((u[:, 0::2] & 0x0F) | ((u[:, 1::2] & 0x0F) << 4)).to(torch.int8)
     if bits == 4:
         return low.contiguous()
     if bits == 5:
+        if k % 8 != 0:
+            raise ValueError(f"5-bit pack requires in_features % 8 == 0, got {k}")
         return torch.cat([low, _pack_bit_plane(u, 4, 1)], dim=1).contiguous()
-    if bits == 6:
-        return torch.cat([low, _pack_bit_plane(u, 4, 2)], dim=1).contiguous()
-    raise ValueError(f"Unsupported bit width for packing: {bits}")
+    if k % 4 != 0:
+        raise ValueError(f"6-bit pack requires in_features % 4 == 0, got {k}")
+    return torch.cat([low, _pack_bit_plane(u, 4, 2)], dim=1).contiguous()
 
 
 def unpack_w4a8_codes(packed_i8: Any, in_features: int, bits: int) -> Any:
@@ -420,24 +431,26 @@ def unpack_w4a8_codes(packed_i8: Any, in_features: int, bits: int) -> Any:
     import torch
 
     u = packed_i8.detach().to(device="cpu").view(torch.uint8).contiguous()
+    if u.ndim != 2:
+        raise ValueError(f"Expected 2D packed tensor, got shape {tuple(u.shape)}")
     n = int(u.shape[0])
     k = int(in_features)
-    if bits == 3:
-        if k % 8 != 0:
-            raise ValueError(f"3-bit unpack requires in_features % 8 == 0, got {k}")
-        return _unpack_bit_plane(u[:, : k // 4], n, k, 2) | (_unpack_bit_plane(u[:, k // 4 :], n, k, 1) << 2)
-    if bits not in (4, 5, 6):
+    expected_bytes = {3: (3 * k) // 8, 4: k // 2, 5: (5 * k) // 8, 6: (3 * k) // 4}
+    if bits not in expected_bytes:
         raise ValueError(f"Unsupported bit width for unpacking: {bits}")
-    if k % 2 != 0:
-        raise ValueError(f"{bits}-bit unpack requires in_features % 2 == 0, got {k}")
+    align = {3: 8, 4: 2, 5: 8, 6: 4}[bits]
+    if k % align != 0:
+        raise ValueError(f"{bits}-bit unpack requires in_features % {align} == 0, got {k}")
+    if int(u.shape[1]) != expected_bytes[bits]:
+        raise ValueError(
+            f"{bits}-bit unpack expected {expected_bytes[bits]} packed bytes for in_features={k}, got {int(u.shape[1])}"
+        )
+    if bits == 3:
+        return _unpack_bit_plane(u[:, : k // 4], n, k, 2) | (_unpack_bit_plane(u[:, k // 4 :], n, k, 1) << 2)
     codes = _unpack_bit_plane(u[:, : k // 2], n, k, 4)
     if bits == 5:
-        if k % 8 != 0:
-            raise ValueError(f"5-bit unpack requires in_features % 8 == 0, got {k}")
         codes = codes | (_unpack_bit_plane(u[:, k // 2 :], n, k, 1) << 4)
     elif bits == 6:
-        if k % 4 != 0:
-            raise ValueError(f"6-bit unpack requires in_features % 4 == 0, got {k}")
         codes = codes | (_unpack_bit_plane(u[:, k // 2 :], n, k, 2) << 4)
     return codes
 

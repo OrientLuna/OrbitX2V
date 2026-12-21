@@ -649,7 +649,7 @@ class StreamingBlockQuantizer:
                                     h_mat = l_stats.matrix
                                     if g_ao:
                                         ng = int(l.in_features) // 16
-                                        gd = h_mat.detach().to(device="cpu", dtype=torch.float64).diagonal().reshape(ng, 16).sum(dim=1)
+                                        gd = h_mat.detach().diagonal().to(device="cpu", dtype=torch.float64).reshape(ng, 16).sum(dim=1)
                                         g_perm = torch.argsort(gd, descending=True)
                                         cp = (g_perm.unsqueeze(-1) * 16 + torch.arange(16, dtype=g_perm.dtype)).reshape(-1)
                                         h_mat = h_mat.detach().cpu()[cp][:, cp].contiguous()

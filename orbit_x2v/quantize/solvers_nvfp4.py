@@ -471,7 +471,12 @@ class NVFP4RTNSolver:
             amax_all = 0.0
             for r0 in range(0, n, self.row_chunk):
                 r1 = min(r0 + self.row_chunk, n)
-                val = float(w_cpu[r0:r1].abs().amax().item())
+                chunk = w_cpu[r0:r1]
+                if not bool(torch.isfinite(chunk).all().item()):
+                    raise ValueError(
+                        f"Non-finite weights encountered in {plan.layer.name!r} rows [{r0}:{r1})"
+                    )
+                val = float(chunk.abs().amax().item())
                 if val > amax_all:
                     amax_all = val
             global_scale_cpu = torch.tensor(amax_all / (F8_E4M3_MAX * F4_E2M1_MAX), dtype=torch.float32).clamp(min=1e-12)
@@ -612,12 +617,36 @@ class NVFP4LDLQSolver:
                         f"u_cached metadata mismatch for {plan.layer.name!r}: {mk}={meta.get(mk)!r} != {mv!r}"
                     )
             u_mat, dead_mask = u_cached["u"], u_cached.get("dead")
+            if tuple(u_mat.shape) != (k, k):
+                raise ValueError(
+                    f"u_cached['u'] shape mismatch for {plan.layer.name!r}: {tuple(u_mat.shape)} != {(k, k)}"
+                )
+            if dead_mask is not None and tuple(dead_mask.shape) != (k,):
+                raise ValueError(
+                    f"u_cached['dead'] shape mismatch for {plan.layer.name!r}: {tuple(dead_mask.shape)} != {(k,)}"
+                )
             group_perm = meta.get("group_perm")
+            if self.group_act_order:
+                n_groups = k // NVFP4_GROUP_SIZE
+                if group_perm is None:
+                    raise ValueError(
+                        f"u_cached missing 'group_perm' for {plan.layer.name!r} with group_act_order=True"
+                    )
+                gp_cpu = group_perm.detach().to(device="cpu")
+                if gp_cpu.ndim != 1 or gp_cpu.numel() != n_groups or gp_cpu.is_floating_point() or gp_cpu.dtype == torch.bool:
+                    raise ValueError(
+                        f"u_cached['group_perm'] invalid shape/dtype for {plan.layer.name!r}: {tuple(gp_cpu.shape)} {gp_cpu.dtype}"
+                    )
+                if not bool(torch.equal(torch.sort(gp_cpu.to(torch.int64)).values, torch.arange(n_groups, dtype=torch.int64))):
+                    raise ValueError(
+                        f"u_cached['group_perm'] is not a valid permutation of 0..{n_groups - 1} for {plan.layer.name!r}"
+                    )
+                group_perm = gp_cpu.to(torch.int64)
         else:
             h_mat = stats.matrix
             if self.group_act_order:
                 n_groups = k // NVFP4_GROUP_SIZE
-                g_diag = h_mat.detach().to(device="cpu", dtype=torch.float64).diagonal().reshape(n_groups, NVFP4_GROUP_SIZE).sum(dim=1)
+                g_diag = h_mat.detach().diagonal().to(device="cpu", dtype=torch.float64).reshape(n_groups, NVFP4_GROUP_SIZE).sum(dim=1)
                 group_perm = torch.argsort(g_diag, descending=True)
                 col_perm = (
                     group_perm.unsqueeze(-1) * NVFP4_GROUP_SIZE
