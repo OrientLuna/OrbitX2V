@@ -27,6 +27,7 @@ from .contracts import (
 from .allocator import AllocationResult, LayerSensitivity, allocate_w6_budget, estimate_w6_extra_bytes
 from .profiles import detect_dit_family, discover_model_layers
 from .streaming import estimate_quantize_plan, verify_quantized_checkpoint
+from .writer import SafetensorsStreamReader
 
 __all__ = [
     "FORMAT_TO_BITS",
@@ -40,6 +41,7 @@ __all__ = [
     "QuantSink",
     "QuantSolver",
     "QuantizedLayerPayload",
+    "SafetensorsStreamReader",
     "SolvePlan",
     "SolveReport",
     "TargetSpec",

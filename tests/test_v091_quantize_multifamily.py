@@ -711,3 +711,214 @@ def test_codex_p1_guards_nan_group_perm_and_pack_alignment() -> None:
         pack_w4a8_codes_pure(torch.zeros((4, 4), dtype=torch.int32), 3)
     with pytest.raises(ValueError, match="expected 4 packed bytes"):
         unpack_w4a8_codes(torch.zeros((4, 5), dtype=torch.int8), 8, 4)
+
+
+def test_polish_fp64_scale_disk_preflight_provenance_source_dtype_and_compare_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Tests for fp64 NVFP4 scale error, disk preflight, provenance, source_dtype, telemetry & source comparison."""
+    import json
+    import shutil
+    import subprocess
+    import sys
+    from types import SimpleNamespace
+
+    import torch
+    from safetensors.torch import save_file
+
+    from orbit_x2v.quantize import estimate_quantize_plan, verify_quantized_checkpoint
+    from orbit_x2v.quantize.solvers_nvfp4 import F4_E2M1_MAX, F8_E4M3_MAX, _pick_nvfp4_block_scale, _E2M1_POS_LEVELS
+    from orbit_x2v.quantize.streaming import quantize_safetensors_standalone
+
+    # 1) fp64 squared-error matches explicit fp64 candidate winner on extreme finite weights (where fp32 overflows to inf)
+    gw = torch.full((2, 16), 1e20, dtype=torch.float32)
+    gw[0, 0] = 3e20
+    gw[0, 1] = 2.1e20
+    gs = (gw.abs().amax() / (F8_E4M3_MAX * F4_E2M1_MAX)).clamp(min=1e-12)
+    pos = torch.tensor(_E2M1_POS_LEVELS, dtype=torch.float32)
+    s_fp8, _c, dec, _eff = _pick_nvfp4_block_scale(gw, gs, pos, scale_rule="four_over_six_ulp")
+    assert torch.isfinite(dec).all()
+    assert torch.isfinite(s_fp8.float()).all()
+    # Independently check candidate winners in fp64 (s6, s4 and +/-1 ULP neighbors)
+    from orbit_x2v.quantize.solvers_nvfp4 import _e4m3_ulp_neighbor, _quantize_vals_to_e2m1
+    amax = gw.abs().amax(dim=-1, keepdim=True)
+    s6 = (amax / (6.0 * gs)).clamp(max=F8_E4M3_MAX).to(torch.float8_e4m3fn)
+    s4 = (amax / (4.0 * gs)).clamp(max=F8_E4M3_MAX).to(torch.float8_e4m3fn)
+    cands = [s6, s4, _e4m3_ulp_neighbor(s6, -1), _e4m3_ulp_neighbor(s6, 1), _e4m3_ulp_neighbor(s4, -1), _e4m3_ulp_neighbor(s4, 1)]
+    chosen_err = (dec.double() - gw.double()).pow(2).sum(dim=-1)
+    for cand in cands:
+        eff_c = cand.float() * gs
+        _cc, qn = _quantize_vals_to_e2m1(gw / eff_c, pos)
+        cand_err = (qn.double() * eff_c.double() - gw.double()).pow(2).sum(dim=-1)
+        assert bool((chosen_err <= cand_err + 1e-12).all().item())
+
+    # Build a tiny synthetic MiniMax-H3-like BF16/FP32 checkpoint (>=256x256 for profile discovery)
+    gen = torch.Generator(device="cpu").manual_seed(7)
+    w0 = torch.randn((256, 256), generator=gen, dtype=torch.float32) * 0.05
+    src_p = tmp_path / "src.safetensors"
+    save_file({"blocks.0.attn.qkv_proj.weight": w0}, str(src_p))
+
+    # 2) Zero-torch estimate_quantize_plan with output_dir disk preflight
+    plan_json = subprocess.check_output(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import json, sys; "
+                "from orbit_x2v.quantize import estimate_quantize_plan; "
+                f"p = estimate_quantize_plan({str(src_p)!r}, solver_name='rtn', target_format='w4a8', "
+                f"output_dir={str(tmp_path)!r}, has_work_dir=True); "
+                "assert 'torch' not in sys.modules; print(json.dumps(p))"
+            ),
+        ],
+        text=True,
+    )
+    plan_obj = json.loads(plan_json)
+    assert plan_obj["disk"]["multiplier"] == 3
+    assert plan_obj["disk"]["fits_disk"] is True
+
+    # 3) Disk preflight fails fast when free space is too small
+    out_p = tmp_path / "out_w4.safetensors"
+    monkeypatch.setattr(shutil, "disk_usage", lambda _p: SimpleNamespace(total=100, used=99, free=1024))
+    with pytest.raises(OSError, match="Insufficient disk space"):
+        quantize_safetensors_standalone(src_p, out_p, solver_name="rtn", target_format="w4a8", max_vram_gib=0.0)
+    monkeypatch.undo()
+
+    # 4) Standalone run emits provenance, timings, memory & source_dtype
+    wdir = tmp_path / "journal"
+    rep_f32 = quantize_safetensors_standalone(
+        src_p,
+        out_p,
+        solver_name="rtn",
+        target_format="w4a8",
+        source_dtype="fp32",
+        max_vram_gib=0.0,
+        work_dir=wdir,
+    )
+    assert rep_f32["provenance"]["w4a8_pack_layout"] == "comfy_bitplane_v2"
+    assert rep_f32["source_dtype"] == "fp32"
+    for tk in ("read_s", "solve_s", "write_s", "passthrough_s", "total_s"):
+        assert tk in rep_f32["timings"] and rep_f32["timings"][tk] >= 0.0
+    for mk in ("peak_rss_gib", "min_mem_avail_gib", "swap_delta_mib", "peak_vram_gib"):
+        assert mk in rep_f32["memory"]
+
+    # 5) Switching source_dtype invalidates resume journal fingerprint
+    with pytest.raises(ValueError, match="fingerprint"):
+        quantize_safetensors_standalone(
+            src_p,
+            tmp_path / "out_bf16.safetensors",
+            solver_name="rtn",
+            target_format="w4a8",
+            source_dtype="bf16",
+            max_vram_gib=0.0,
+            work_dir=wdir,
+            resume=True,
+        )
+
+    # 6) verify_quantized_checkpoint with compare_source returns SQNR/cosine
+    ver = verify_quantized_checkpoint(out_p, sample_layers=2, check_dequant=True, compare_source=src_p, source_dtype="fp32")
+    assert ver["ok"] is True
+    assert ver["provenance"]["w4a8_pack_layout"] == "comfy_bitplane_v2"
+    sc = ver["source_comparison"]
+    assert sc["n_compared"] == 1
+    assert sc["mean_sqnr_db"] is not None and sc["mean_sqnr_db"] > 10.0
+    assert sc["mean_cosine"] > 0.9
+
+    # 7) Legacy non-4-bit checkpoint without provenance triggers clear warning
+    out_w6 = tmp_path / "out_w6.safetensors"
+    quantize_safetensors_standalone(src_p, out_w6, solver_name="rtn", target_format="w6a8", max_vram_gib=0.0)
+    from safetensors import safe_open
+    with safe_open(str(out_w6), framework="pt", device="cpu") as sf:
+        tensors = {k: sf.get_tensor(k) for k in sf.keys()}
+        meta = dict(sf.metadata() or {})
+    meta.pop("_orbit_quant_engine", None)
+    legacy_w6 = tmp_path / "legacy_w6.safetensors"
+    save_file(tensors, str(legacy_w6), metadata=meta)
+    ver_leg = verify_quantized_checkpoint(legacy_w6, sample_layers=1, check_dequant=False)
+    assert ver_leg["ok"] is True
+    assert any("comfy_bitplane_v2" in w for w in ver_leg["warnings"])
+
+
+def test_safetensors_stream_reader_parity_and_bounds(tmp_path: Path) -> None:
+    """Zero-mmap SafetensorsStreamReader must match safetensors.safe_open bit-for-bit."""
+    import json
+    import struct
+
+    import torch
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+
+    from orbit_x2v.quantize.writer import SafetensorsStreamReader
+
+    tensors = {
+        "f64": torch.randn((3, 5), dtype=torch.float64),
+        "f32": torch.randn((7, 11), dtype=torch.float32),
+        "f16": torch.randn((4, 8), dtype=torch.float16),
+        "bf16": torch.randn((6, 9), dtype=torch.bfloat16),
+        "f8": torch.randn((8, 16), dtype=torch.float32).to(torch.float8_e4m3fn),
+        "i64": torch.tensor([1, -2, 3000000000], dtype=torch.int64),
+        "i32": torch.tensor([-7, 0, 42], dtype=torch.int32),
+        "i16": torch.tensor([-3, 12], dtype=torch.int16),
+        "i8": torch.tensor([-128, 0, 127], dtype=torch.int8),
+        "u8": torch.tensor([0, 17, 255], dtype=torch.uint8),
+        "b": torch.tensor([True, False, True], dtype=torch.bool),
+        "scalar": torch.tensor(3.25, dtype=torch.float32),
+        "empty": torch.empty((0, 4), dtype=torch.float32),
+    }
+    st_path = tmp_path / "parity.safetensors"
+    save_file(tensors, str(st_path), metadata={"hello": "world"})
+
+    with safe_open(str(st_path), framework="pt", device="cpu") as ref, SafetensorsStreamReader(st_path) as sr:
+        assert set(sr.keys()) == set(ref.keys())
+        assert sr.metadata() == ref.metadata()
+        for k in ref.keys():
+            a = ref.get_tensor(k)
+            b = sr.get_tensor(k)
+            assert b.shape == a.shape
+            assert b.dtype == a.dtype
+            if a.numel() > 0:
+                assert torch.equal(b.reshape(-1).view(torch.uint8), a.reshape(-1).view(torch.uint8)), k
+
+    # Truncated body must raise ValueError at open
+    trunc = tmp_path / "trunc.safetensors"
+    hdr = json.dumps({"t": {"dtype": "F32", "shape": [4], "data_offsets": [0, 16]}}).encode("utf-8")
+    trunc.write_bytes(struct.pack("<Q", len(hdr)) + hdr + b"\x00" * 8)
+    with pytest.raises(ValueError, match="Out-of-bounds"):
+        SafetensorsStreamReader(trunc)
+
+    # Byte-size mismatch must raise ValueError
+    bad_sz = tmp_path / "bad_sz.safetensors"
+    hdr2 = json.dumps({"t": {"dtype": "F32", "shape": [4], "data_offsets": [0, 8]}}).encode("utf-8")
+    bad_sz.write_bytes(struct.pack("<Q", len(hdr2)) + hdr2 + b"\x00" * 16)
+    with SafetensorsStreamReader(bad_sz) as sr:
+        with pytest.raises(ValueError, match="Byte-size mismatch"):
+            sr.get_tensor("t")
+
+    # Overlapping data_offsets must be rejected at open
+    ov = tmp_path / "overlap.safetensors"
+    hdr3 = json.dumps({
+        "a": {"dtype": "F32", "shape": [4], "data_offsets": [0, 16]},
+        "b": {"dtype": "F32", "shape": [4], "data_offsets": [8, 24]},
+    }).encode("utf-8")
+    ov.write_bytes(struct.pack("<Q", len(hdr3)) + hdr3 + b"\x00" * 24)
+    with pytest.raises(ValueError, match="Overlapping"):
+        SafetensorsStreamReader(ov)
+
+    # verify --compare-source fails when 0 sampled layers match
+    from orbit_x2v.quantize import verify_quantized_checkpoint
+    from orbit_x2v.quantize.streaming import quantize_safetensors_standalone
+    src_a = tmp_path / "a.safetensors"
+    src_b = tmp_path / "b.safetensors"
+    out_a = tmp_path / "out_a.safetensors"
+    save_file({"blocks.0.attn.qkv_proj.weight": torch.randn((256, 256))}, str(src_a))
+    save_file({"blocks.1.attn.qkv_proj.weight": torch.randn((256, 256))}, str(src_b))
+    quantize_safetensors_standalone(src_a, out_a, solver_name="rtn", target_format="w4a8", max_vram_gib=0.0)
+    v_miss = verify_quantized_checkpoint(out_a, sample_layers=1, check_dequant=True, compare_source=src_b)
+    assert v_miss["ok"] is False
+    assert v_miss["source_comparison"]["n_compared"] == 0
+    assert any("matched 0" in e for e in v_miss["errors"])
+
+    # CLI --report-json conflict guard rejects overwriting --src or --output
+    from orbit_x2v.cli import _check_report_json_conflict
+    with pytest.raises(SystemExit, match="same file as --src"):
+        _check_report_json_conflict(str(src_a), str(src_a), str(out_a))
+    with pytest.raises(SystemExit, match="same file as --output"):
+        _check_report_json_conflict(str(out_a), str(src_a), str(out_a))

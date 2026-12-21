@@ -1469,6 +1469,8 @@ def _cmd_quantize_plan(args: argparse.Namespace) -> None:
         w6_layer_names=_load_w6_layer_names_cli(args.w6_layers_json),
         damp=args.damp,
         panel_size=args.panel_size,
+        output_dir=args.output_dir,
+        has_work_dir=args.with_work_dir,
     )
     if args.json:
         print(json.dumps(plan, indent=2, ensure_ascii=False))
@@ -1493,6 +1495,12 @@ def _cmd_quantize_plan(args: argparse.Namespace) -> None:
         f"run_dev={plan['recommended_run_devices']} | "
         f"requires_hessian={plan['requires_hessian']}"
     )
+    if "disk" in plan:
+        dk = plan["disk"]
+        print(
+            f"  disk={dk['path']} free={dk['free_gib']:.2f} GiB "
+            f"required={dk['required_gib']:.2f} GiB ({dk['multiplier']}x+1G) fits_disk={dk['fits_disk']}"
+        )
 
 
 def _cmd_quantize_verify(args: argparse.Namespace) -> None:
@@ -1502,6 +1510,8 @@ def _cmd_quantize_verify(args: argparse.Namespace) -> None:
         args.ckpt,
         sample_layers=args.sample_layers,
         check_dequant=not args.no_dequant,
+        compare_source=args.compare_source,
+        source_dtype=args.source_dtype,
     )
     if args.json:
         print(json.dumps(rep, indent=2, ensure_ascii=False))
@@ -1513,11 +1523,36 @@ def _cmd_quantize_verify(args: argparse.Namespace) -> None:
             f"comfy_attn={rep.get('comfy_attention_configs', 0)}"
         )
         for d in rep.get("dequant_checked", []):
-            print(f"  - {d['layer']} [{d['fmt']}] shape={d['shape']} finite={d['finite']} std={d['std']} ({d['backend']})")
+            sq = f" sqnr={d['sqnr_db']:.2f}dB cos={d['cosine']:.5f}" if "sqnr_db" in d else ""
+            print(f"  - {d['layer']} [{d['fmt']}] shape={d['shape']} finite={d['finite']} std={d['std']}{sq} ({d['backend']})")
+        if "source_comparison" in rep:
+            sc = rep["source_comparison"]
+            print(
+                f"  SOURCE_CMP: n={sc['n_compared']} mean_sqnr={sc['mean_sqnr_db']} dB "
+                f"min_sqnr={sc['min_sqnr_db']} dB worst={sc['worst_layer']} mean_cos={sc['mean_cosine']}"
+            )
+        for w in rep.get("warnings", []):
+            print(f"  WARN: {w}")
         for e in rep.get("errors", []):
             print(f"  ERROR: {e}")
     if not rep["ok"]:
         raise SystemExit(1)
+
+
+def _check_report_json_conflict(report_json: str | None, src: str, output: str) -> None:
+    if not report_json:
+        return
+    rp = Path(report_json).expanduser().resolve()
+    for label, other in (("--src", src), ("--output", output)):
+        op = Path(other).expanduser().resolve()
+        same = rp == op
+        if not same and rp.exists() and op.exists():
+            try:
+                same = os.path.samefile(rp, op)
+            except OSError:
+                same = False
+        if same:
+            raise SystemExit(f"--report-json ({report_json!r}) must not point to the same file as {label} ({other!r}).")
 
 
 def _cmd_quantize_run(args: argparse.Namespace) -> None:
@@ -1525,6 +1560,7 @@ def _cmd_quantize_run(args: argparse.Namespace) -> None:
 
     if args.resume and not args.work_dir:
         raise SystemExit("--resume requires --work-dir pointing to an existing journal directory.")
+    _check_report_json_conflict(args.report_json, args.src, args.output)
     solver_name = str(args.solver).strip().lower()
     w6_names = _load_w6_layer_names_cli(args.w6_layers_json)
     if solver_name in ("rtn", "nvfp4_rtn"):
@@ -1540,11 +1576,17 @@ def _cmd_quantize_run(args: argparse.Namespace) -> None:
             w6_edge=args.w6_edge,
             w6_tail=args.w6_tail,
             w6_layer_names=w6_names,
+            source_dtype=args.source_dtype,
             panel_size=args.panel_size,
             work_dir=args.work_dir,
             resume=args.resume,
         )
-        print(json.dumps({k: v for k, v in rep.items() if k != "blocks"}, indent=2, ensure_ascii=False))
+        summary = {k: v for k, v in rep.items() if k != "blocks"}
+        if args.report_json:
+            rp = Path(args.report_json)
+            rp.parent.mkdir(parents=True, exist_ok=True)
+            rp.write_text(json.dumps(rep, indent=2, ensure_ascii=False), encoding="utf-8")
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
         return
 
     if not args.calib_dir and not args.hessian_cache_dir:
@@ -1565,6 +1607,7 @@ def _cmd_quantize_run(args: argparse.Namespace) -> None:
         scale_rule=args.scale_rule,
         group_act_order=args.group_act_order,
         zero_dead_channels=not args.no_zero_dead_channels,
+        source_dtype=args.source_dtype,
         steps_per_scene=args.steps_per_scene,
         w6_edge=args.w6_edge,
         w6_tail=args.w6_tail,
@@ -1577,7 +1620,12 @@ def _cmd_quantize_run(args: argparse.Namespace) -> None:
         resume=args.resume,
         hessian_cache_dir=args.hessian_cache_dir,
     )
-    print(json.dumps({k: v for k, v in rep.items() if k != "blocks"}, indent=2, ensure_ascii=False))
+    summary = {k: v for k, v in rep.items() if k != "blocks"}
+    if args.report_json:
+        rp = Path(args.report_json)
+        rp.parent.mkdir(parents=True, exist_ok=True)
+        rp.write_text(json.dumps(rep, indent=2, ensure_ascii=False), encoding="utf-8")
+    print(json.dumps(summary, indent=2, ensure_ascii=False))
 
 
 def _cmd_tui(args: argparse.Namespace) -> None:
@@ -1820,6 +1868,8 @@ def main() -> None:
     p_qp.add_argument("--w6-layers-json", default=None, help="JSON list or {'promoted_layers': [...]} override")
     p_qp.add_argument("--damp", type=float, default=0.01)
     p_qp.add_argument("--panel-size", type=int, default=128)
+    p_qp.add_argument("--output-dir", default=None, help="Optional output directory to run disk free-space preflight")
+    p_qp.add_argument("--with-work-dir", action="store_true", help="Account for journal shard disk overhead (3x)")
     p_qp.add_argument("--json", action="store_true", help="Print JSON output")
     p_qp.set_defaults(func=_cmd_quantize_plan)
 
@@ -1835,6 +1885,7 @@ def main() -> None:
     p_qr.add_argument("--scale-rule", choices=["standard", "four_over_six", "four_over_six_ulp"], default="four_over_six")
     p_qr.add_argument("--group-act-order", action="store_true", help="Permute 16-col NVFP4 groups by descending diag(H)")
     p_qr.add_argument("--no-zero-dead-channels", action="store_true", help="Skip zeroing dead Hessian channels before LDLQ")
+    p_qr.add_argument("--source-dtype", choices=["auto", "fp32", "bf16"], default="auto", help="Optional source weight rounding before solving")
     p_qr.add_argument("--calib-dir", default=None, help="Calibration conditioning directory (required for Hessian solvers)")
     p_qr.add_argument("--hessian-cache-dir", default=None, help="Optional directory to cache/reuse per-block FP32 Hessians")
     p_qr.add_argument("--task", choices=["fl2va", "ref2va"], default="fl2va")
@@ -1848,12 +1899,15 @@ def main() -> None:
     p_qr.add_argument("--w6-layers-json", default=None, help="JSON list or {'promoted_layers': [...]} override")
     p_qr.add_argument("--damp", type=float, default=0.01)
     p_qr.add_argument("--panel-size", type=int, default=128)
+    p_qr.add_argument("--report-json", default=None, help="Optional path to write the full JSON run report (incl. timings/memory)")
     p_qr.set_defaults(func=_cmd_quantize_run)
 
     p_qv = q_sub.add_parser("verify", help="Verify stock-ComfyUI integrity of a quantized checkpoint")
     p_qv.add_argument("ckpt", help="Quantized safetensors checkpoint path")
     p_qv.add_argument("--sample-layers", type=int, default=4)
     p_qv.add_argument("--no-dequant", action="store_true")
+    p_qv.add_argument("--compare-source", default=None, help="Optional source safetensors to compute per-layer FP64 SQNR/cosine")
+    p_qv.add_argument("--source-dtype", choices=["auto", "fp32", "bf16"], default="auto")
     p_qv.add_argument("--json", action="store_true")
     p_qv.set_defaults(func=_cmd_quantize_verify)
 

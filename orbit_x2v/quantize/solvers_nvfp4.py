@@ -167,7 +167,7 @@ def _pick_nvfp4_block_scale(
         dec = q_norm * eff_raw
         dec = torch.where(zero_s, torch.zeros_like(dec), dec)
         codes = torch.where(zero_s, torch.zeros_like(codes), codes)
-        err = (dec - group_w).pow_(2).sum(dim=-1)
+        err = (dec.double() - group_w.double()).pow(2).sum(dim=-1)
         return s_fp8.squeeze(-1), codes, dec, eff_raw.squeeze(-1), err
 
     s6_fp8 = (amax / (6.0 * g_s)).clamp(max=F8_E4M3_MAX).to(torch.float8_e4m3fn)

@@ -334,16 +334,16 @@ def run_h3_streaming_ldlq(
     panel_size: int = 128,
     max_vram_gib: float = 16.0,
     max_ram_gib: float = 30.0,
+    source_dtype: str = "auto",
     work_dir: Path | str | None = None,
     resume: bool = False,
     hessian_cache_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Run full-rank streaming calibration + quantization on MiniMax-H3 checkpoints."""
     import torch
-    from safetensors import safe_open
     from ..quantize.profiles import discover_model_layers
     from ..quantize.streaming import read_safetensors_header_cpu
-    from ..quantize.writer import compute_source_content_id
+    from ..quantize.writer import SafetensorsStreamReader, compute_source_content_id
 
     src_p = Path(src_path)
     out_p = Path(out_path)
@@ -424,7 +424,7 @@ def run_h3_streaming_ldlq(
                 operations=comfy.ops.disable_weight_init,
             ).eval()
             blk.requires_grad_(False)
-            sf_handle = safe_open(str(src_p), framework="pt", device="cpu")
+            sf_handle = SafetensorsStreamReader(src_p)
             all_keys = set(sf_handle.keys())
 
         def _advance_states_through_block(b_idx: int) -> None:
@@ -466,13 +466,26 @@ def run_h3_streaming_ldlq(
             _load_block_weights(sf_handle, all_keys, b_idx, blk, key_prefix=key_prefix)
             accums: dict[str, HessianAccumulator] = {}
             hooks = []
-            # Budget-check simultaneous Hessian accumulator footprint; spill to CPU on tight VRAM cards.
+            # Budget-check simultaneous Hessian accumulator footprint against live GPU VRAM and host RAM.
             total_acc_bytes = sum(4 * int(ld.in_features) * int(ld.in_features) for ld in b_layers)
-            acc_dev = (
-                "cuda"
-                if (torch.cuda.is_available() and total_acc_bytes + (1536 << 20) <= int(max_vram_gib * (1024**3)))
-                else "cpu"
-            )
+            acc_dev = "cpu"
+            if torch.cuda.is_available():
+                free_vram, _ = torch.cuda.mem_get_info()
+                eff_vram_cap = min(int(max_vram_gib * (1024**3)), int(free_vram))
+                if total_acc_bytes + (1536 << 20) <= eff_vram_cap:
+                    acc_dev = "cuda"
+            if acc_dev == "cpu":
+                import psutil as _psutil
+
+                avail_ram = int(_psutil.virtual_memory().available)
+                eff_ram_cap = min(avail_ram, int(max_ram_gib * (1024**3)))
+                need_ram = total_acc_bytes + (1024 << 20)
+                if eff_ram_cap < need_ram:
+                    raise MemoryError(
+                        f"Insufficient memory for block {b_idx} Hessian accumulators: need "
+                        f"{need_ram / (1024**3):.2f} GiB, effective host RAM budget {eff_ram_cap / (1024**3):.2f} GiB "
+                        f"(live_avail={avail_ram / (1024**3):.2f} GiB, max_ram_gib={max_ram_gib:.2f})"
+                    )
             for ld in b_layers:
                 sub_path = ld.name.split(f"blocks.{b_idx}.", 1)[-1]
                 mod = blk
@@ -545,6 +558,7 @@ def run_h3_streaming_ldlq(
             scale_rule=scale_rule,
             group_act_order=group_act_order,
             zero_dead_channels=zero_dead_channels,
+            source_dtype=source_dtype,
             damp=damp,
             panel_size=panel_size,
         )
@@ -571,6 +585,8 @@ def run_h3_streaming_ldlq(
         rep["elapsed_total_s"] = round(time.perf_counter() - t0, 3)
         return rep
     finally:
+        if "sf_handle" in locals() and sf_handle is not None and hasattr(sf_handle, "close"):
+            sf_handle.close()
         shutil.rmtree(tmp_states_dir, ignore_errors=True)
         _tight_cleanup()
 
@@ -589,7 +605,6 @@ def profile_h3_w6_sensitivity(
 ) -> dict[str, Any]:
     """Compute per-layer exact H-weighted W4 vs W6 proxy error from cached H3 Hessians."""
     import torch
-    from safetensors import safe_open
     from ..quantize.math_convrot import convrot_reverse_cholesky
     from ..quantize.profiles import discover_model_layers
     from ..quantize.streaming import (
@@ -597,6 +612,7 @@ def profile_h3_w6_sensitivity(
         compute_layer_w4_w6_sensitivity,
         read_safetensors_header_cpu,
     )
+    from ..quantize.writer import SafetensorsStreamReader
 
     src_p = Path(src_path)
     hess_dir = Path(hessian_cache_dir)
@@ -611,7 +627,7 @@ def profile_h3_w6_sensitivity(
     budget = MemoryBudget(max_vram_gib=max_vram_gib, max_ram_gib=max_ram_gib)
     records: list[dict[str, Any]] = []
     t0 = time.perf_counter()
-    with safe_open(str(src_p), framework="pt", device="cpu") as sf:
+    with SafetensorsStreamReader(src_p) as sf:
         all_keys = set(sf.keys())
         for b_idx in sorted(by_block):
             cf = hess_dir / f"block_{b_idx:02d}_hess.pt"

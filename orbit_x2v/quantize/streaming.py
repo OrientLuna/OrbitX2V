@@ -8,7 +8,9 @@ from __future__ import annotations
 import gc
 import json
 import math
+import shutil
 import struct
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -30,6 +32,7 @@ from .writer import (
     IncrementalSafetensorsWriter,
     MemoryCollectingSink,
     QuantizeCheckpointJournal,
+    SafetensorsStreamReader,
     compute_resume_fingerprint,
     compute_source_content_id,
 )
@@ -155,6 +158,44 @@ def _select_solver_for_target(
     )
 
 
+_SUPPORTED_SOURCE_DTYPES: tuple[str, ...] = ("auto", "fp32", "bf16")
+_W4A8_PACK_LAYOUT_VERSION = "comfy_bitplane_v2"
+
+
+def _normalize_source_dtype(source_dtype: str) -> str:
+    key = str(source_dtype or "auto").strip().lower()
+    if key not in _SUPPORTED_SOURCE_DTYPES:
+        raise ValueError(f"Unsupported source_dtype={source_dtype!r}; expected one of {_SUPPORTED_SOURCE_DTYPES}")
+    return key
+
+
+def _apply_source_dtype(w_cpu: Any, source_dtype: str) -> Any:
+    import torch
+
+    sd = _normalize_source_dtype(source_dtype)
+    if sd == "bf16":
+        return w_cpu.to(dtype=torch.bfloat16).to(dtype=torch.float32)
+    return w_cpu
+
+
+def _probe_disk_free_bytes(target_path: Path | str) -> int:
+    """Return free bytes on the filesystem containing ``target_path`` (walks up to existing parent)."""
+    p = Path(target_path).resolve()
+    probe = p if p.is_dir() else p.parent
+    while not probe.exists():
+        parent = probe.parent
+        if parent == probe:
+            break
+        probe = parent
+    return int(shutil.disk_usage(probe).free)
+
+
+def _required_disk_bytes(est_out_bytes: int, *, has_work_dir: bool) -> int:
+    # Writer writes .body.tmp then .tmp alongside final output (2x), plus journal shards if work_dir is set (3x).
+    mult = 3 if has_work_dir else 2
+    return int(est_out_bytes) * mult + (1 << 30)
+
+
 def estimate_quantize_plan(
     src_path: Path | str,
     *,
@@ -170,6 +211,8 @@ def estimate_quantize_plan(
     convrot_groupsize: int = 256,
     damp: float = 0.01,
     panel_size: int = 128,
+    output_dir: Path | str | None = None,
+    has_work_dir: bool = False,
 ) -> dict[str, Any]:
     """Pure-CPU preflight capacity estimate for streaming quantization (zero ``torch`` import)."""
     p = Path(src_path)
@@ -248,7 +291,18 @@ def estimate_quantize_plan(
     est_out_bytes = est_quant_bytes + est_pass_bytes
     usable_ram = budget.usable_ram_bytes
     fits_ram = max_ram_bytes <= usable_ram
-    return {
+    disk_info: dict[str, Any] | None = None
+    if output_dir is not None:
+        req_disk = _required_disk_bytes(est_out_bytes, has_work_dir=has_work_dir)
+        free_disk = _probe_disk_free_bytes(output_dir)
+        disk_info = {
+            "path": str(output_dir),
+            "free_gib": round(free_disk / (1024**3), 3),
+            "required_gib": round(req_disk / (1024**3), 3),
+            "multiplier": 3 if has_work_dir else 2,
+            "fits_disk": free_disk >= req_disk,
+        }
+    plan_out: dict[str, Any] = {
         "source": str(p),
         "source_gib": round(src_bytes / (1024**3), 3),
         "family": family,
@@ -275,6 +329,9 @@ def estimate_quantize_plan(
             "fits_ram": fits_ram,
         },
     }
+    if disk_info is not None:
+        plan_out["disk"] = disk_info
+    return plan_out
 
 
 def _mem_avail_gib() -> float:
@@ -403,6 +460,7 @@ class StreamingBlockQuantizer:
         scale_rule: str = "four_over_six",
         group_act_order: bool = False,
         zero_dead_channels: bool = True,
+        source_dtype: str = "auto",
         group_size: int = 16,
         convrot_groupsize: int = 256,
         damp: float = 0.01,
@@ -420,6 +478,7 @@ class StreamingBlockQuantizer:
         self.scale_rule = str(scale_rule)
         self.group_act_order = bool(group_act_order)
         self.zero_dead_channels = bool(zero_dead_channels)
+        self.source_dtype = _normalize_source_dtype(source_dtype)
         self.group_size = int(group_size)
         self.convrot_groupsize = int(convrot_groupsize)
         self.damp = float(damp)
@@ -435,20 +494,72 @@ class StreamingBlockQuantizer:
         calib_signature: dict[str, Any] | None = None,
         work_dir: Path | str | None = None,
         resume: bool = False,
+        check_disk_space: bool = True,
         after_block_hook: Callable[[int], None] | None = None,
         on_resumed_block: Callable[[int, list[LayerDescriptor]], None] | None = None,
     ) -> dict[str, Any]:
         """Quantize ``src_path`` block by block into ``out_path`` via incremental streaming."""
         import torch
-        from safetensors import safe_open
+        from .. import __version__ as _orbit_version
         from .math_convrot import convrot_reverse_cholesky
         from .solvers_nvfp4 import _original_basis_reverse_cholesky
 
         if resume and work_dir is None:
             raise ValueError("resume=True requires work_dir to be specified")
 
+        t_total0 = time.perf_counter()
+        proc = psutil.Process()
+        swap_start_bytes = int(psutil.swap_memory().used)
+        peak_rss_bytes = int(proc.memory_info().rss)
+        min_avail_bytes = int(psutil.virtual_memory().available)
+        if torch.cuda.is_available():
+            try:
+                torch.cuda.reset_peak_memory_stats()
+            except Exception:
+                pass
+
+        def _sample_mem() -> None:
+            nonlocal peak_rss_bytes, min_avail_bytes
+            rss = int(proc.memory_info().rss)
+            if rss > peak_rss_bytes:
+                peak_rss_bytes = rss
+            av = int(psutil.virtual_memory().available)
+            if av < min_avail_bytes:
+                min_avail_bytes = av
+
+        read_s = 0.0
+        solve_s = 0.0
+        write_s = 0.0
+        passthrough_s = 0.0
+
         src_p = Path(src_path)
         out_p = Path(out_path)
+        if check_disk_space:
+            plan_est = estimate_quantize_plan(
+                src_p,
+                target_format=self.target_format,
+                solver_name=self.solver.name,
+                scale_rule=self.scale_rule,
+                max_vram_gib=self.budget.max_vram_gib,
+                max_ram_gib=self.budget.max_ram_gib,
+                w6_edge=self.w6_edge,
+                w6_tail=self.w6_tail,
+                w6_layer_names=self.w6_layer_names,
+                group_size=self.group_size,
+                convrot_groupsize=self.convrot_groupsize,
+                damp=self.damp,
+                panel_size=self.panel_size,
+                output_dir=out_p,
+                has_work_dir=work_dir is not None,
+            )
+            disk_est = plan_est.get("disk") or {}
+            if not disk_est.get("fits_disk", True):
+                raise OSError(
+                    f"Insufficient disk space for {out_p}: free {disk_est.get('free_gib', 0):.2f} GiB < "
+                    f"required {disk_est.get('required_gib', 0):.2f} GiB "
+                    f"({disk_est.get('multiplier', 2)}x est_out={plan_est['estimated_output_gib']:.2f} GiB + 1 GiB headroom)"
+                )
+
         header, orig_meta = read_safetensors_header_cpu(src_p)
         family, key_prefix, layers = discover_model_layers(header)
         if not layers:
@@ -509,6 +620,7 @@ class StreamingBlockQuantizer:
             "w6_edge": self.w6_edge,
             "w6_tail": self.w6_tail,
             "w6_layer_names": sorted(self.w6_layer_names) if self.w6_layer_names is not None else None,
+            "source_dtype": self.source_dtype,
             "group_size": self.group_size,
             "convrot_groupsize": self.convrot_groupsize,
             "damp": self.damp,
@@ -537,7 +649,7 @@ class StreamingBlockQuantizer:
         skipped_layers: list[str] = []
 
         try:
-            with safe_open(str(src_p), framework="pt", device="cpu") as sf:
+            with SafetensorsStreamReader(src_p) as sf:
                 all_keys = set(sf.keys())
 
                 for b_idx in block_ids:
@@ -600,7 +712,11 @@ class StreamingBlockQuantizer:
 
                         full_base = f"{key_prefix}{l.name}"
                         replaced_keys.update(f"{full_base}{suf}" for suf in _SOURCE_SCALE_SUFFIXES)
+                        t_r0 = time.perf_counter()
                         w_cpu = _load_source_weight_float(sf, all_keys, full_base, self.convrot_groupsize)
+                        w_cpu = _apply_source_dtype(w_cpu, self.source_dtype)
+                        read_s += time.perf_counter() - t_r0
+                        _sample_mem()
                         l_stats = b_stats.get(l.name)
 
                         if (
@@ -679,9 +795,12 @@ class StreamingBlockQuantizer:
                                 extra={**(l_stats.extra or {}), "u_cached": u_cache[ckey]},
                             )
 
+                        t_s0 = time.perf_counter()
                         rep = active_solver.solve(w_cpu, l_stats, sp, active_sink)
+                        solve_s += time.perf_counter() - t_s0
                         layer_reports.append(rep.to_dict())
                         del w_cpu
+                        _sample_mem()
 
                     u_cache.clear()
                     brep = {
@@ -691,24 +810,31 @@ class StreamingBlockQuantizer:
                         "mem_avail_gib": round(_mem_avail_gib(), 2),
                     }
                     if journal is not None and collector is not None:
+                        t_w0 = time.perf_counter()
                         journal.commit_block(b_idx, collector.payloads, brep)
                         for p in collector.payloads:
                             sink.emit(p)
+                        write_s += time.perf_counter() - t_w0
                         del collector
                     block_reports.append({**brep, "resumed": False})
                     _cleanup_device()
+                    _sample_mem()
 
                     if after_block_hook is not None:
                         after_block_hook(b_idx)
 
                 # Copy all untouched tensors verbatim (including comfy_attention.config, norms, biases).
+                t_pt0 = time.perf_counter()
                 for k in sorted(all_keys):
                     if k in replaced_keys:
                         continue
                     out_k = k[len(key_prefix) :] if (key_prefix and k.startswith(key_prefix)) else k
                     t_pass = sf.get_tensor(k)
+                    _sample_mem()
                     writer.write(out_k, t_pass)
                     del t_pass
+                passthrough_s += time.perf_counter() - t_pt0
+                _sample_mem()
 
             if not sink.layers_meta:
                 raise RuntimeError(f"Zero layers were quantized for {src_p}; refusing to write empty checkpoint")
@@ -726,27 +852,63 @@ class StreamingBlockQuantizer:
                     pass
             merged_layers = {**preserved_layers, **sink.layers_meta}
             base_meta = {k: v for k, v in orig_meta.items() if k != "_quantization_metadata"}
+            provenance = {
+                "engine": "orbit-x2v",
+                "version": str(_orbit_version),
+                "w4a8_pack_layout": _W4A8_PACK_LAYOUT_VERSION if not preserved_layers else "mixed_preserved",
+                "preserved_layers": len(preserved_layers),
+                "solver": self.solver.name,
+                "solver_version": self.solver.version,
+                "source_dtype": self.source_dtype,
+            }
             out_meta = {
                 **base_meta,
                 "_quantization_metadata": json.dumps({"layers": merged_layers}),
+                "_orbit_quant_engine": json.dumps(provenance, separators=(",", ":"), sort_keys=True),
                 "orbit_x2v_quant_solver": f"{self.solver.name}@{self.solver.version}",
                 "orbit_x2v_quant_family": family,
             }
+            t_fin0 = time.perf_counter()
             fin = writer.finish(out_meta)
+            write_s += time.perf_counter() - t_fin0
         except Exception:
             writer.abort()
             raise
 
+        _sample_mem()
+        swap_delta_mib = (int(psutil.swap_memory().used) - swap_start_bytes) / (1024**2)
+        peak_vram_gib = 0.0
+        if torch.cuda.is_available():
+            try:
+                peak_vram_gib = float(torch.cuda.max_memory_allocated()) / (1024**3)
+            except Exception:
+                peak_vram_gib = 0.0
+        total_s = time.perf_counter() - t_total0
         return {
             **fin,
             "family": family,
             "solver": self.solver.name,
             "solver_version": self.solver.version,
+            "source_dtype": self.source_dtype,
             "target_format": self.target_format,
             "n_blocks": len(block_ids),
             "resumed_blocks": resumed_blocks,
             "n_quantized_layers": len(sink.layers_meta),
             "n_skipped_layers": len(skipped_layers),
+            "provenance": provenance,
+            "timings": {
+                "read_s": round(read_s, 3),
+                "solve_s": round(solve_s, 3),
+                "write_s": round(write_s, 3),
+                "passthrough_s": round(passthrough_s, 3),
+                "total_s": round(total_s, 3),
+            },
+            "memory": {
+                "peak_rss_gib": round(peak_rss_bytes / (1024**3), 3),
+                "min_mem_avail_gib": round(min_avail_bytes / (1024**3), 3),
+                "swap_delta_mib": round(swap_delta_mib, 2),
+                "peak_vram_gib": round(peak_vram_gib, 3),
+            },
             "blocks": block_reports,
         }
 
@@ -756,13 +918,30 @@ def verify_quantized_checkpoint(
     *,
     sample_layers: int = 4,
     check_dequant: bool = True,
+    compare_source: Path | str | None = None,
+    source_dtype: str = "auto",
 ) -> dict[str, Any]:
-    """Validate a quantized safetensors checkpoint for stock ComfyUI integrity."""
+    """Validate a quantized safetensors checkpoint for stock ComfyUI integrity.
+
+    When ``compare_source`` is provided (and ``check_dequant=True``), computes exact FP64
+    ``sqnr_db``, ``cosine``, and ``max_abs_err`` against the matching source layer weights.
+    """
+    src_dt = _normalize_source_dtype(source_dtype)
     p = Path(path)
     file_size = int(p.stat().st_size)
     header, meta = read_safetensors_header_cpu(p)
     errors: list[str] = []
     warnings: list[str] = []
+
+    provenance: dict[str, Any] | None = None
+    prov_raw = meta.get("_orbit_quant_engine")
+    if prov_raw:
+        try:
+            parsed = json.loads(prov_raw)
+            if isinstance(parsed, dict):
+                provenance = parsed
+        except Exception as exc:
+            warnings.append(f"Malformed _orbit_quant_engine provenance JSON: {exc}")
 
     # Validate data_offsets against actual tensor payload size (catches truncated files even with --no-dequant).
     with open(p, "rb") as fh:
@@ -842,14 +1021,33 @@ def verify_quantized_checkpoint(
     if bad_dtypes:
         errors.append(f"Unexpected scale dtypes (e.g. {bad_dtypes[:4]})")
 
+    has_non4_wxa8 = any(format_counts.get(f, 0) > 0 for f in ("w3a8_int8", "w5a8_int8", "w6a8_int8"))
+    if has_non4_wxa8 and (provenance is None or provenance.get("w4a8_pack_layout") != _W4A8_PACK_LAYOUT_VERSION):
+        warnings.append(
+            f"Checkpoint contains non-4-bit W*A8 layers without _orbit_quant_engine.w4a8_pack_layout="
+            f"{_W4A8_PACK_LAYOUT_VERSION!r}; pre-2b90a27 pure-PyTorch fallback exports must be re-exported."
+        )
+
     comfy_attn_count = sum(1 for k in header if isinstance(k, str) and k.endswith(".comfy_attention.config"))
     dequant_checked: list[dict[str, Any]] = []
+    source_comparison: dict[str, Any] | None = None
 
     if check_dequant and not errors and sample_layers > 0:
         import torch
-        from safetensors import safe_open
-        from .math_convrot import default_asym_codebook, dequantize_grouped_w4a8_reference
+        from .math_convrot import compute_sqnr_db, default_asym_codebook, dequantize_grouped_w4a8_reference
         from .solvers_nvfp4 import dequantize_nvfp4_reference
+
+        src_sf = None
+        src_keys: set[str] = set()
+        src_prefix = ""
+        src_p_cmp: Path | None = None
+        if compare_source is not None:
+            src_p_cmp = Path(compare_source)
+            src_hdr, _ = read_safetensors_header_cpu(src_p_cmp)
+            _sfam, src_prefix, _sl = discover_model_layers(src_hdr)
+            src_sf = SafetensorsStreamReader(src_p_cmp)
+            src_sf.__enter__()
+            src_keys = set(src_sf.keys())
 
         names = sorted(layers_meta)
         picked: list[str] = []
@@ -868,7 +1066,9 @@ def verify_quantized_checkpoint(
             if ln not in picked:
                 picked.append(ln)
 
-        with safe_open(str(p), framework="pt", device="cpu") as sf:
+        sqnrs: list[tuple[str, float, float]] = []
+        try:
+          with SafetensorsStreamReader(p) as sf:
             for lname in picked:
                 linfo = layers_meta[lname]
                 fmt = str(linfo.get("format", ""))
@@ -950,18 +1150,67 @@ def verify_quantized_checkpoint(
                 finite = bool(torch.isfinite(w_dec).all().item())
                 if not finite:
                     errors.append(f"Non-finite decoded weights in {lname}")
-                dequant_checked.append(
-                    {
-                        "layer": lname,
-                        "fmt": fmt,
-                        "shape": [int(s) for s in w_dec.shape],
-                        "finite": finite,
-                        "std": round(float(w_dec.std().item()), 6),
-                        "backend": backend,
-                    }
-                )
+                entry: dict[str, Any] = {
+                    "layer": lname,
+                    "fmt": fmt,
+                    "shape": [int(s) for s in w_dec.shape],
+                    "finite": finite,
+                    "std": round(float(w_dec.std().item()), 6),
+                    "backend": backend,
+                }
+                if src_sf is not None:
+                    full_src_base = f"{src_prefix}{lname}"
+                    if f"{full_src_base}.weight" in src_keys:
+                        cgs_src = int(linfo.get("convrot_groupsize", 256))
+                        w_ref = _apply_source_dtype(
+                            _load_source_weight_float(src_sf, src_keys, full_src_base, cgs_src),
+                            src_dt,
+                        )
+                        sqnr = float(compute_sqnr_db(w_ref, w_dec))
+                        r_flat = w_ref.double().reshape(-1)
+                        d_flat = w_dec.double().reshape(-1)
+                        cos = float(
+                            (r_flat * d_flat).sum() / (r_flat.norm() * d_flat.norm()).clamp_min(1e-12)
+                        )
+                        max_abs = float((r_flat - d_flat).abs().max().item())
+                        entry["sqnr_db"] = round(sqnr, 3) if math.isfinite(sqnr) else sqnr
+                        entry["cosine"] = round(cos, 6)
+                        entry["max_abs_err"] = round(max_abs, 6)
+                        sqnrs.append((lname, sqnr, cos))
+                        del w_ref, r_flat, d_flat
+                    else:
+                        warnings.append(f"compare_source missing layer {full_src_base!r}")
+                dequant_checked.append(entry)
+        finally:
+            if src_sf is not None:
+                src_sf.__exit__(None, None, None)
 
-    return {
+        if src_p_cmp is not None:
+            if sqnrs:
+                finite_sqnrs = [s for _n, s, _c in sqnrs if math.isfinite(s)]
+                worst_n, worst_s, _wc = min(sqnrs, key=lambda item: item[1])
+                source_comparison = {
+                    "source": str(src_p_cmp),
+                    "source_dtype": src_dt,
+                    "n_compared": len(sqnrs),
+                    "mean_sqnr_db": round(sum(finite_sqnrs) / len(finite_sqnrs), 3) if finite_sqnrs else None,
+                    "min_sqnr_db": round(worst_s, 3) if math.isfinite(worst_s) else worst_s,
+                    "worst_layer": worst_n,
+                    "mean_cosine": round(sum(c for _n, _s, c in sqnrs) / len(sqnrs), 6),
+                }
+            else:
+                errors.append(f"compare_source matched 0 sampled layers in {src_p_cmp}")
+                source_comparison = {
+                    "source": str(src_p_cmp),
+                    "source_dtype": src_dt,
+                    "n_compared": 0,
+                    "mean_sqnr_db": None,
+                    "min_sqnr_db": None,
+                    "worst_layer": None,
+                    "mean_cosine": None,
+                }
+
+    res_out: dict[str, Any] = {
         "ok": len(errors) == 0,
         "path": str(p),
         "bytes": int(p.stat().st_size),
@@ -969,10 +1218,14 @@ def verify_quantized_checkpoint(
         "n_quantized_layers": len(layers_meta),
         "format_counts": format_counts,
         "comfy_attention_configs": comfy_attn_count,
+        "provenance": provenance,
         "dequant_checked": dequant_checked,
         "errors": errors,
         "warnings": warnings,
     }
+    if source_comparison is not None:
+        res_out["source_comparison"] = source_comparison
+    return res_out
 
 
 def quantize_safetensors_standalone(
@@ -990,8 +1243,10 @@ def quantize_safetensors_standalone(
     group_size: int = 16,
     convrot_groupsize: int = 256,
     panel_size: int = 128,
+    source_dtype: str = "auto",
     work_dir: Path | str | None = None,
     resume: bool = False,
+    check_disk_space: bool = True,
 ) -> dict[str, Any]:
     """Standalone zero-calibration streaming quantization helper (``rtn`` / ``nvfp4_rtn``)."""
     solver_kwargs = {"scale_rule": scale_rule} if str(solver_name).strip().lower() in ("nvfp4_rtn", "nvfp4_ldlq") else {}
@@ -1005,11 +1260,12 @@ def quantize_safetensors_standalone(
         w6_tail=w6_tail,
         w6_layer_names=w6_layer_names,
         scale_rule=scale_rule,
+        source_dtype=source_dtype,
         group_size=group_size,
         convrot_groupsize=convrot_groupsize,
         panel_size=panel_size,
     )
-    return q.quantize(src_path, out_path, work_dir=work_dir, resume=resume)
+    return q.quantize(src_path, out_path, work_dir=work_dir, resume=resume, check_disk_space=check_disk_space)
 
 
 def compute_layer_w4_w6_sensitivity(
