@@ -287,3 +287,286 @@ def test_run_generic_streaming_ldlq_e2e_and_manifest_guard(tmp_path: Path) -> No
         load_block_hessians(bad_sch)
     with pytest.raises(ValueError, match="missing required layers"):
         load_block_hessians(hdir / "block_00_hess.pt", required_layers=["blocks.0.does_not_exist"])
+
+
+def test_comfy_calibration_av_pack_custom_sigmas_and_cfg1_fast_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    import types
+    import torch
+
+    from orbit_x2v.comfy_bridge.quantize_calibrate import _run_comfy_calibration_forwards
+
+    calls: list[dict] = []
+
+    class _FakeModel:
+        def __init__(self) -> None:
+            self.diffusion_model = _make_synthetic_ltx25_module(n_blocks=1, dim=64).eval()
+
+    class _FakeMP:
+        def __init__(self) -> None:
+            self.model = _FakeModel()
+
+        def get_model_object(self, name: str):
+            assert name == "model_sampling"
+            return object()
+
+        def detach(self, unpatch_all: bool = True) -> None:
+            pass
+
+    class _FakeBasicGuider:
+        @staticmethod
+        def execute(mp, cond):
+            calls.append({"guider": "basic", "cond": cond})
+            return ("basic_guider",)
+
+    class _FakeCFGGuider:
+        @staticmethod
+        def execute(mp, pos, neg, cfg):
+            calls.append({"guider": "cfg", "cfg": cfg})
+            return ("cfg_guider",)
+
+    class _FakeKSamplerSelect:
+        @staticmethod
+        def execute(name: str):
+            return (f"sampler:{name}",)
+
+    class _FakeRandomNoise:
+        @staticmethod
+        def execute(seed: int):
+            return (f"noise:{seed}",)
+
+    class _FakeSamplerCustomAdvanced:
+        @staticmethod
+        def execute(noise, guider, sampler, sigmas, latent):
+            calls.append({"noise": noise, "guider": guider, "sampler": sampler, "sigmas": sigmas.clone(), "latent": latent})
+            return (latent,)
+
+    class _FakeLTXVConcatAVLatent:
+        @staticmethod
+        def execute(video_latent, audio_latent):
+            calls.append({"concat": (video_latent, audio_latent)})
+            return ({"samples": "concat_av_nested"},)
+
+    comfy_mod = types.ModuleType("comfy")
+    mm_mod = types.ModuleType("comfy.model_management")
+    mm_mod.unload_all_models = lambda: None
+    mm_mod.soft_empty_cache = lambda: None
+    samplers_mod = types.ModuleType("comfy.samplers")
+    samplers_mod.calculate_sigmas = lambda ms, sched, steps: torch.linspace(1.0, 0.0, steps + 1)
+    sd_mod = types.ModuleType("comfy.sd")
+    sd_mod.load_diffusion_model = lambda path: _FakeMP()
+    comfy_mod.model_management = mm_mod
+    comfy_mod.samplers = samplers_mod
+    comfy_mod.sd = sd_mod
+
+    ce_mod = types.ModuleType("comfy_extras")
+    ncs_mod = types.ModuleType("comfy_extras.nodes_custom_sampler")
+    ncs_mod.CFGGuider = _FakeCFGGuider
+    ncs_mod.BasicGuider = _FakeBasicGuider
+    ncs_mod.KSamplerSelect = _FakeKSamplerSelect
+    ncs_mod.RandomNoise = _FakeRandomNoise
+    ncs_mod.SamplerCustomAdvanced = _FakeSamplerCustomAdvanced
+    nlt_mod = types.ModuleType("comfy_extras.nodes_lt")
+    nlt_mod.LTXVConcatAVLatent = _FakeLTXVConcatAVLatent
+
+    for mname, mod_obj in (
+        ("comfy", comfy_mod),
+        ("comfy.model_management", mm_mod),
+        ("comfy.samplers", samplers_mod),
+        ("comfy.sd", sd_mod),
+        ("comfy_extras", ce_mod),
+        ("comfy_extras.nodes_custom_sampler", ncs_mod),
+        ("comfy_extras.nodes_lt", nlt_mod),
+    ):
+        monkeypatch.setitem(sys.modules, mname, mod_obj)
+
+    cdir = tmp_path / "calib_av"
+    cdir.mkdir()
+    custom_sigmas = torch.tensor([1.0, 0.99, 0.9, 0.5, 0.0], dtype=torch.float32)
+    # 1) Plain-tensor A/V pack with cfg=1.0 + custom sigmas (must load cleanly under weights_only=True)
+    torch.save(
+        {
+            "positive": [[torch.zeros((1, 2, 4)), {}]],
+            "negative": [[torch.zeros((1, 2, 4)), {}]],
+            "video_latent": {"samples": torch.zeros((1, 4, 2, 2, 2))},
+            "audio_latent": {"samples": torch.zeros((1, 2, 4, 4))},
+            "av_concat": "ltxv",
+            "sigmas": custom_sigmas,
+            "cfg": 1.0,
+            "seed": 4101,
+        },
+        cdir / "p1.pt",
+    )
+    # 2) Standard latent pack with cfg=3.5 + stride_sigmas
+    torch.save(
+        {
+            "positive": [[torch.ones((1, 2, 4)), {}]],
+            "negative": [[torch.zeros((1, 2, 4)), {}]],
+            "latent": {"samples": torch.zeros((1, 4))},
+            "sigmas": custom_sigmas,
+            "stride_sigmas": True,
+            "cfg": 3.5,
+            "seed": 4102,
+        },
+        cdir / "p2.pt",
+    )
+
+    hdir = tmp_path / "hess_av"
+    from orbit_x2v.quantize.contracts import LayerDescriptor
+
+    fake_ld = LayerDescriptor(
+        name="transformer_blocks.0.attn1.to_q",
+        out_features=64,
+        in_features=64,
+        block_idx=0,
+    )
+    # Attach forward call in sampler mock so HessianAccumulator receives valid activations
+    orig_exec = _FakeSamplerCustomAdvanced.execute
+
+    def _exec_with_fwd(noise, guider, sampler, sigmas, latent):
+        res = orig_exec(noise, guider, sampler, sigmas, latent)
+        # Trigger pre-hook on real module
+        mp_ref.model.diffusion_model(torch.randn((1, 4, 64)))
+        return res
+
+    mp_ref = _FakeMP()
+    sd_mod.load_diffusion_model = lambda path: mp_ref
+    _FakeSamplerCustomAdvanced.execute = staticmethod(_exec_with_fwd)
+
+    res = _run_comfy_calibration_forwards(
+        tmp_path / "dummy.safetensors",
+        cdir,
+        by_block={0: [fake_ld]},
+        block_ids=[0],
+        hess_dir=hdir,
+        steps_per_scene=2,
+        blocks_per_pass=1,
+        max_vram_gib=0.0,
+        max_ram_gib=8.0,
+    )
+    assert res["misses"] == 1
+    assert any("concat" in c for c in calls)
+    guider_calls = [c for c in calls if "guider" in c and "noise" not in c]
+    assert guider_calls[0]["guider"] == "basic"
+    assert guider_calls[1]["guider"] == "cfg" and guider_calls[1]["cfg"] == 3.5
+    samp_calls = [c for c in calls if "noise" in c]
+    assert len(samp_calls) == 2
+    assert samp_calls[0]["latent"] == {"samples": "concat_av_nested"}
+    assert torch.allclose(samp_calls[0]["sigmas"], custom_sigmas[:3])
+    assert torch.allclose(samp_calls[1]["sigmas"], torch.tensor([1.0, 0.9, 0.0]))
+    assert samp_calls[0]["guider"] == "basic_guider"
+    assert samp_calls[1]["guider"] == "cfg_guider"
+
+    # Bad sigmas shape / schedule values / oversized length raise ValueError
+    for bad_name, bad_sig, match in (
+        ("short", torch.tensor([1.0]), "length 1"),
+        ("zero_mid", torch.tensor([1.0, 0.0, 0.0]), "invalid 'sigmas'"),
+        ("nan", torch.tensor([1.0, float("nan"), 0.0]), "invalid 'sigmas'"),
+        ("increasing", torch.tensor([0.5, 0.9, 0.0]), "invalid 'sigmas'"),
+        ("huge", torch.linspace(1.0, 0.0, 4097), "out of bounds"),
+    ):
+        cdir_bad = tmp_path / f"calib_bad_{bad_name}"
+        cdir_bad.mkdir()
+        torch.save({"latent": {"samples": torch.zeros((1,))}, "cond": [], "sigmas": bad_sig}, cdir_bad / "bad.pt")
+        with pytest.raises(ValueError, match=match):
+            _run_comfy_calibration_forwards(
+                tmp_path / "dummy.safetensors",
+                cdir_bad,
+                by_block={0: [fake_ld]},
+                block_ids=[0],
+                hess_dir=tmp_path / f"hess_bad_{bad_name}",
+                steps_per_scene=2,
+                blocks_per_pass=1,
+                max_vram_gib=0.0,
+                max_ram_gib=8.0,
+            )
+
+    # Manifest without calib_semantics is rejected for non-H3 family
+    from orbit_x2v.comfy_bridge.quantize_calibrate import _validate_or_init_manifest
+    import json
+    legacy_mdir = tmp_path / "legacy_non_h3"
+    legacy_mdir.mkdir()
+    (legacy_mdir / "manifest.json").write_text(
+        json.dumps({"source_content_id": "abc", "family": "ltx25", "steps_per_scene": 4, "normalization": "mean_token_outer_v1"}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="calib_semantics"):
+        _validate_or_init_manifest(
+            legacy_mdir,
+            [0],
+            {
+                "source_content_id": "abc",
+                "family": "ltx25",
+                "steps_per_scene": 4,
+                "normalization": "mean_token_outer_v1",
+                "calib_semantics": "comfy_calib_v2",
+            },
+        )
+
+
+def test_hessian_accumulator_tiled_gpu_gram_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    import torch
+
+    from orbit_x2v.quantize.streaming import HessianAccumulator
+
+    torch.manual_seed(7)
+    # 1) Non-divisible tile boundary (193 % 64 == 1) directly on CPU
+    k = 193
+    x = torch.randn((300, k), dtype=torch.float32)
+    ref_acc = HessianAccumulator(k, device="cpu", chunk_size=128, allow_gpu_gram=False)
+    ref_acc.update(x)
+    ref = ref_acc.finalize(to_cpu=True).matrix
+
+    tiled_acc = HessianAccumulator(k, device="cpu", chunk_size=96)
+    monkeypatch.setattr(tiled_acc, "_GPU_GRAM_TILE_K", 64)
+    tiled_acc._update_cpu_via_gpu_gram(x)
+    got_tiled = tiled_acc.finalize(to_cpu=True).matrix
+    assert tiled_acc.n_tokens == 300
+    assert torch.allclose(got_tiled, ref, rtol=1e-5, atol=1e-5)
+    assert torch.allclose(got_tiled, got_tiled.T, atol=0.0)
+
+    # 2) Non-divisible tile boundary on CUDA (if available) + allow_gpu_gram=False guard
+    if torch.cuda.is_available():
+        x_cuda = x.cuda()
+        # allow_gpu_gram=False MUST NOT invoke _update_cpu_via_gpu_gram
+        acc_nogpu = HessianAccumulator(k, device="cpu", chunk_size=128, allow_gpu_gram=False)
+        monkeypatch.setattr(
+            acc_nogpu,
+            "_update_cpu_via_gpu_gram",
+            lambda _t: (_ for _ in ()).throw(AssertionError("GPU gram must not run when disabled")),
+        )
+        acc_nogpu.update(x_cuda)
+        assert torch.allclose(acc_nogpu.finalize(to_cpu=True).matrix, ref, rtol=1e-5, atol=1e-5)
+
+        # Single-tile CUDA->CPU path with TF32 disabled (assert helper actually ran)
+        ran_single = False
+        acc_single = HessianAccumulator(k, device="cpu", chunk_size=128, allow_gpu_gram=True)
+        orig_single = acc_single._update_cpu_via_gpu_gram
+
+        def _spy_single(t):
+            nonlocal ran_single
+            ran_single = True
+            return orig_single(t)
+
+        monkeypatch.setattr(acc_single, "_update_cpu_via_gpu_gram", _spy_single)
+        acc_single.update(x_cuda)
+        assert ran_single
+        assert torch.allclose(acc_single.finalize(to_cpu=True).matrix, ref, rtol=1e-4, atol=1e-4)
+
+        # Multi-tile CUDA->CPU path (193 with tile_k=64 -> 4x4 tiles incl. 1-col remainder)
+        ran_mt = False
+        acc_mt = HessianAccumulator(k, device="cpu", chunk_size=96, allow_gpu_gram=True)
+        monkeypatch.setattr(acc_mt, "_GPU_GRAM_TILE_K", 64)
+        orig_mt = acc_mt._update_cpu_via_gpu_gram
+
+        def _spy_mt(t):
+            nonlocal ran_mt
+            ran_mt = True
+            return orig_mt(t)
+
+        monkeypatch.setattr(acc_mt, "_update_cpu_via_gpu_gram", _spy_mt)
+        acc_mt.update(x_cuda)
+        assert ran_mt
+        got_mt = acc_mt.finalize(to_cpu=True).matrix
+        assert torch.allclose(got_mt, ref, rtol=1e-4, atol=1e-4)
+        assert torch.allclose(got_mt, got_mt.T, atol=0.0)

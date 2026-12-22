@@ -33,6 +33,8 @@ from ..quantize.writer import compute_source_content_id
 
 HESSIAN_CACHE_SCHEMA = "shared_groups_v1"
 HESSIAN_NORMALIZATION = "mean_token_outer_v1"
+HESSIAN_CALIB_SEMANTICS = "comfy_calib_v2"
+_MAX_CUSTOM_SIGMAS_LEN = 4096
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -295,7 +297,12 @@ class GenericBlockHessianCollector:
                             continue
                         seen_gid.add(gid)
                         mod = self.model.get_submodule(ld.name)
-                        acc = HessianAccumulator(group_k[gid], device=acc_dev, chunk_size=self.chunk_size)
+                        acc = HessianAccumulator(
+                            group_k[gid],
+                            device=acc_dev,
+                            chunk_size=self.chunk_size,
+                            allow_gpu_gram=(self.max_vram_gib >= 0.25),
+                        )
                         accums[(b_idx, gid)] = acc
 
                         def _make_hook(a: HessianAccumulator):
@@ -342,9 +349,13 @@ def _validate_or_init_manifest(
     manifest_path = hess_dir / "manifest.json"
     if manifest_path.is_file():
         existing = json.loads(manifest_path.read_text(encoding="utf-8"))
-        for k in ("source_content_id", "family", "steps_per_scene", "normalization"):
-            if k == "family" and "family" not in existing:
-                continue  # allow reading legacy H3 manifests without family key
+        for k in ("source_content_id", "family", "steps_per_scene", "normalization", "calib_semantics"):
+            if k in ("family", "calib_semantics") and k not in existing:
+                # Allow reading legacy H3 manifests without family; reject mismatched/missing calib_semantics for non-H3.
+                if k == "family":
+                    continue
+                if existing.get("family") in (None, "h3", "minimax_h3"):
+                    continue
             if existing.get(k) != expected_manifest.get(k):
                 raise ValueError(
                     f"Hessian cache manifest mismatch in {hess_dir}: "
@@ -406,10 +417,39 @@ def _run_comfy_calibration_forwards(
         def _forward_all() -> None:
             for idx, pack_p in enumerate(packs):
                 pack = torch.load(pack_p, map_location="cpu", weights_only=True)
-                if not isinstance(pack, dict) or "latent" not in pack:
-                    raise ValueError(f"Calibration pack {pack_p} must be a dict containing 'latent'")
+                if not isinstance(pack, dict):
+                    raise ValueError(f"Calibration pack {pack_p} must be a dict")
+                if "latent" in pack:
+                    latent = pack["latent"]
+                elif "video_latent" in pack and "audio_latent" in pack:
+                    av_concat = str(pack.get("av_concat", "ltxv")).strip().lower()
+                    if av_concat != "ltxv":
+                        raise ValueError(
+                            f"Unsupported av_concat={av_concat!r} in calibration pack {pack_p}"
+                        )
+                    from comfy_extras.nodes_lt import LTXVConcatAVLatent
+
+                    latent = LTXVConcatAVLatent.execute(
+                        video_latent=pack["video_latent"],
+                        audio_latent=pack["audio_latent"],
+                    )[0]
+                elif pack.get("av_concat") == "ltxv":
+                    raise ValueError(
+                        f"Calibration pack {pack_p} with av_concat='ltxv' must contain "
+                        "'video_latent' and 'audio_latent'"
+                    )
+                else:
+                    raise ValueError(
+                        f"Calibration pack {pack_p} must contain 'latent' or "
+                        "('video_latent', 'audio_latent')"
+                    )
+
                 if "positive" in pack and "negative" in pack:
-                    guider = CFGGuider.execute(mp, pack["positive"], pack["negative"], float(pack.get("cfg", 3.5)))[0]
+                    cfg_val = float(pack.get("cfg", 3.5))
+                    if cfg_val != 1.0:
+                        guider = CFGGuider.execute(mp, pack["positive"], pack["negative"], cfg_val)[0]
+                    else:
+                        guider = BasicGuider.execute(mp, pack["positive"])[0]
                 elif "cond" in pack:
                     guider = BasicGuider.execute(mp, pack["cond"])[0]
                 elif "positive" in pack:
@@ -418,15 +458,47 @@ def _run_comfy_calibration_forwards(
                     raise ValueError(
                         f"Calibration pack {pack_p} must contain either ('positive','negative') or 'cond'"
                     )
+
+                cur_sigmas = sigmas
+                if pack.get("sigmas") is not None:
+                    raw_sigmas = pack["sigmas"]
+                    if not isinstance(raw_sigmas, torch.Tensor) or raw_sigmas.ndim != 1:
+                        raise ValueError(
+                            f"Calibration pack {pack_p} 'sigmas' must be a 1D Tensor with length >= 2"
+                        )
+                    n_raw = int(raw_sigmas.numel())
+                    if n_raw < 2 or n_raw > _MAX_CUSTOM_SIGMAS_LEN:
+                        raise ValueError(
+                            f"Calibration pack {pack_p} 'sigmas' length {n_raw} out of bounds [2, {_MAX_CUSTOM_SIGMAS_LEN}]"
+                        )
+                    n_s = max(1, min(int(steps_per_scene), n_raw - 1))
+                    if bool(pack.get("stride_sigmas", False)) and n_s < n_raw - 1:
+                        idxs = torch.linspace(0, n_raw - 1, steps=n_s + 1).round().to(torch.long)
+                        selected = raw_sigmas.index_select(0, idxs.to(device=raw_sigmas.device))
+                    else:
+                        selected = raw_sigmas[: n_s + 1]
+                    cur_sigmas = selected.to(dtype=torch.float32, device="cpu")
+                    if (
+                        not bool(torch.isfinite(cur_sigmas).all().item())
+                        or bool((cur_sigmas < 0.0).any().item())
+                        or bool((cur_sigmas[:-1] <= 0.0).any().item())
+                        or bool((cur_sigmas[1:] > cur_sigmas[:-1]).any().item())
+                        or float(cur_sigmas[0].item()) <= float(cur_sigmas[-1].item())
+                    ):
+                        raise ValueError(
+                            f"Calibration pack {pack_p} has invalid 'sigmas' schedule: "
+                            f"{cur_sigmas.tolist()[:10]}"
+                        )
+
                 seed = int(pack.get("seed", 4200 + idx))
                 _ = SamplerCustomAdvanced.execute(
                     RandomNoise.execute(seed)[0],
                     guider,
                     sampler,
-                    sigmas,
-                    pack["latent"],
+                    cur_sigmas,
+                    latent,
                 )[0]
-                del pack, guider
+                del pack, guider, latent
 
         collector = GenericBlockHessianCollector(
             dm,
@@ -502,6 +574,7 @@ def run_generic_streaming_ldlq(
         "steps_per_scene": int(steps_per_scene),
         "normalization": HESSIAN_NORMALIZATION,
         "schema": HESSIAN_CACHE_SCHEMA,
+        "calib_semantics": HESSIAN_CALIB_SEMANTICS,
         "calib_content_id": calib_cid,
     }
 

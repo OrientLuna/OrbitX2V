@@ -352,15 +352,73 @@ def _cleanup_device() -> None:
 class HessianAccumulator:
     """Chunked FP32 input second-moment accumulator with explicit device release."""
 
-    def __init__(self, in_features: int, *, device: str = "cuda", chunk_size: int = 4096) -> None:
+    _GPU_GRAM_TILE_K = 4096
+
+    def __init__(
+        self,
+        in_features: int,
+        *,
+        device: str = "cuda",
+        chunk_size: int = 4096,
+        allow_gpu_gram: bool = True,
+    ) -> None:
         import torch
 
         self.in_features = int(in_features)
         self.chunk_size = max(1, int(chunk_size))
+        self.allow_gpu_gram = bool(allow_gpu_gram)
         self.n_tokens = 0
         dev = torch.device(device if (device != "cuda" or torch.cuda.is_available()) else "cpu")
         self._dev = dev
         self._h = torch.zeros((self.in_features, self.in_features), device=dev, dtype=torch.float32)
+
+    def _update_cpu_via_gpu_gram(self, t: Any) -> None:
+        import torch
+
+        k = self.in_features
+        n_r = int(t.shape[0])
+        tile_k = max(1, int(self._GPU_GRAM_TILE_K))
+        row_chunk = max(1, min(self.chunk_size, 2048))
+        toggle_tf32 = bool(t.is_cuda)
+        prev_mm = False
+        if toggle_tf32:
+            prev_mm = torch.backends.cuda.matmul.allow_tf32
+            torch.backends.cuda.matmul.allow_tf32 = False
+        try:
+            for r0 in range(0, k, tile_k):
+                r1 = min(r0 + tile_k, k)
+                for c0 in range(r0, k, tile_k):
+                    c1 = min(c0 + tile_k, k)
+                    tile_cpu = None
+                    try:
+                        tile_g = torch.zeros((r1 - r0, c1 - c0), device=t.device, dtype=torch.float32)
+                        for s in range(0, n_r, row_chunk):
+                            xr = t[s : s + row_chunk, r0:r1].to(dtype=torch.float32)
+                            xc = xr if r0 == c0 else t[s : s + row_chunk, c0:c1].to(dtype=torch.float32)
+                            tile_g.addmm_(xr.T, xc)
+                        tile_cpu = tile_g.to(device="cpu")
+                        del tile_g
+                    except torch.cuda.OutOfMemoryError:
+                        # Safe per-tile CPU fallback: avoids double-counting and extra k*k RAM.
+                        if torch.cuda.is_available():
+                            torch.cuda.empty_cache()
+                        tile_cpu = torch.zeros((r1 - r0, c1 - c0), device="cpu", dtype=torch.float32)
+                        for s in range(0, n_r, row_chunk):
+                            xr_c = t[s : s + row_chunk, r0:r1].to(device="cpu", dtype=torch.float32)
+                            xc_c = (
+                                xr_c
+                                if r0 == c0
+                                else t[s : s + row_chunk, c0:c1].to(device="cpu", dtype=torch.float32)
+                            )
+                            tile_cpu.addmm_(xr_c.T, xc_c)
+                    self._h[r0:r1, c0:c1].add_(tile_cpu)
+                    if r0 != c0:
+                        self._h[c0:c1, r0:r1].add_(tile_cpu.T)
+                    del tile_cpu
+        finally:
+            if toggle_tf32:
+                torch.backends.cuda.matmul.allow_tf32 = prev_mm
+        self.n_tokens += n_r
 
     def update(self, x: Any) -> None:
         import torch
@@ -368,6 +426,11 @@ class HessianAccumulator:
         with torch.no_grad():
             t = x.detach().reshape(-1, self.in_features)
             n_r = int(t.shape[0])
+            if self.allow_gpu_gram and t.is_cuda and self._dev.type == "cpu":
+                free_vram, _ = torch.cuda.mem_get_info(t.device)
+                if int(free_vram) >= (256 << 20):
+                    self._update_cpu_via_gpu_gram(t)
+                    return
             for s in range(0, n_r, self.chunk_size):
                 xc = t[s : s + self.chunk_size].to(device=self._dev, dtype=torch.float32)
                 self._h.addmm_(xc.T, xc)
