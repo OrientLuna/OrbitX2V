@@ -9,15 +9,69 @@ import hashlib
 import json
 import math
 import os
+import shutil
 import struct
+import threading
 from pathlib import Path
 from typing import Any
 
 from .contracts import QuantizedLayerPayload, QuantSink
 
 _ST_ALIGN = 8
+_ST_DATA_ALIGN = 64
 _MAX_ST_HEADER_BYTES = 128 * 1024 * 1024
+_SAFETENSORS_MAX_HEADER_BYTES = 100_000_000  # Matches ComfyUI _SAFETENSORS_MAX_HEADER_SIZE
+_DEFAULT_RESERVE_HEADER_BYTES = 256 * 1024
+_MIN_RESERVE_HEADER_BYTES = 64 * 1024
 _FADVISE_MIN_BYTES = 4 * 1024 * 1024
+
+
+def _align_up(value: int, align: int) -> int:
+    return ((int(value) + align - 1) // align) * align
+
+
+def _compute_reserved_layout(reserve_header_bytes: int) -> tuple[int, int]:
+    """Return ``(reserved_json_bytes, data_start)`` with 64-byte aligned ``data_start``."""
+    max_usable = (_SAFETENSORS_MAX_HEADER_BYTES // _ST_DATA_ALIGN) * _ST_DATA_ALIGN - 8
+    req = max(64, int(reserve_header_bytes))
+    data_start = _align_up(8 + req, _ST_DATA_ALIGN)
+    reserved_json_bytes = data_start - 8
+    if reserved_json_bytes > max_usable:
+        reserved_json_bytes = max_usable
+        data_start = 8 + reserved_json_bytes
+    return reserved_json_bytes, data_start
+
+
+def estimate_reserved_header_bytes(
+    *,
+    source_header_bytes: int = 0,
+    n_quantized_layers: int = 0,
+    n_passthrough: int = 0,
+    extra_meta_bytes: int = 0,
+    min_bytes: int = _MIN_RESERVE_HEADER_BYTES,
+) -> int:
+    """Estimate a safe pre-reserved JSON header size (with ~50% headroom)."""
+    est = (
+        int(source_header_bytes)
+        + int(n_quantized_layers) * 900
+        + int(n_passthrough) * 140
+        + int(extra_meta_bytes)
+    )
+    padded = int(est * 1.5) + 4096
+    return min(_SAFETENSORS_MAX_HEADER_BYTES, max(int(min_bytes), padded))
+
+
+def _fsync_dir_best_effort(dir_path: Path) -> None:
+    if os.name != "posix":
+        return
+    try:
+        dfd = os.open(str(dir_path), os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        pass
 
 
 def _st_to_torch_dtype(st_dtype: str) -> tuple[Any, int]:
@@ -58,6 +112,7 @@ class SafetensorsStreamReader:
         self.path = Path(path)
         self._file_size = int(self.path.stat().st_size)
         self._fh = open(self.path, "rb")
+        self._io_lock = threading.Lock()
         try:
             raw_len = self._fh.read(8)
             if len(raw_len) != 8:
@@ -75,6 +130,7 @@ class SafetensorsStreamReader:
                 raise ValueError(f"Invalid safetensors header payload: {self.path}")
             self._metadata = {str(k): str(v) for k, v in (parsed.pop("__metadata__", None) or {}).items()}
             self._entries: dict[str, dict[str, Any]] = parsed
+            self._header_bytes = int(hdr_len)
             self._data_start = 8 + hdr_len
             self._body_size = self._file_size - self._data_start
             # Validate non-overlapping data_offsets at open (matching safetensors.safe_open).
@@ -114,8 +170,17 @@ class SafetensorsStreamReader:
         self.close()
 
     def close(self) -> None:
-        if not self._fh.closed:
-            self._fh.close()
+        with self._io_lock:
+            if not self._fh.closed:
+                self._fh.close()
+
+    @property
+    def data_start(self) -> int:
+        return self._data_start
+
+    @property
+    def header_bytes(self) -> int:
+        return self._header_bytes
 
     def keys(self) -> list[str]:
         return list(self._entries.keys())
@@ -123,11 +188,10 @@ class SafetensorsStreamReader:
     def metadata(self) -> dict[str, str]:
         return dict(self._metadata)
 
-    def get_tensor(self, name: str) -> Any:
-        import torch
+    def raw_entries(self) -> dict[str, dict[str, Any]]:
+        return {k: dict(v) for k, v in self._entries.items()}
 
-        if self._fh.closed:
-            raise RuntimeError("SafetensorsStreamReader is closed")
+    def tensor_info(self, name: str) -> dict[str, Any]:
         info = self._entries.get(name)
         if not isinstance(info, dict):
             raise KeyError(f"Tensor {name!r} not found in {self.path}")
@@ -150,29 +214,104 @@ class SafetensorsStreamReader:
                 f"Byte-size mismatch for tensor {name!r} in {self.path}: "
                 f"offsets span {actual_bytes} B, expected {expected_bytes} B for {st_dtype} {shape}"
             )
-        if numel == 0:
-            return torch.empty(shape, dtype=torch_dtype)
+        return {
+            "name": name,
+            "st_dtype": st_dtype,
+            "dtype": torch_dtype,
+            "itemsize": itemsize,
+            "shape": shape,
+            "numel": numel,
+            "body_offset": s0,
+            "file_offset": self._data_start + s0,
+            "nbytes": actual_bytes,
+        }
 
-        buf = bytearray(actual_bytes)
-        mv = memoryview(buf)
-        file_off = self._data_start + s0
-        self._fh.seek(file_off)
-        pos = 0
-        while pos < actual_bytes:
-            n = self._fh.readinto(mv[pos:])
-            if not n:
-                raise EOFError(
-                    f"Unexpected EOF reading tensor {name!r} from {self.path} ({pos}/{actual_bytes} bytes)"
-                )
-            pos += n
-
-        if actual_bytes >= _FADVISE_MIN_BYTES and hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+    def read_range_into(self, file_offset: int, dst_mv: memoryview, *, fadvise_dontneed: bool = True) -> None:
+        """Thread-safe exact read of ``len(dst_mv)`` bytes at ``file_offset``."""
+        if self._fh.closed:
+            raise RuntimeError("SafetensorsStreamReader is closed")
+        nbytes = len(dst_mv)
+        if nbytes == 0:
+            return
+        if file_offset < 0 or file_offset + nbytes > self._file_size:
+            raise ValueError(
+                f"Out-of-bounds read [{file_offset}, {file_offset + nbytes}] > file_size={self._file_size} for {self.path}"
+            )
+        if hasattr(os, "preadv"):
+            fd = self._fh.fileno()
+            pos = 0
+            while pos < nbytes:
+                n = os.preadv(fd, (dst_mv[pos:],), file_offset + pos)
+                if not n:
+                    raise EOFError(
+                        f"Unexpected EOF reading {self.path} at {file_offset + pos} ({pos}/{nbytes} bytes)"
+                    )
+                pos += n
+        elif hasattr(os, "pread"):
+            fd = self._fh.fileno()
+            pos = 0
+            max_chunk = 16 * 1024 * 1024
+            while pos < nbytes:
+                to_read = min(max_chunk, nbytes - pos)
+                chunk = os.pread(fd, to_read, file_offset + pos)
+                if not chunk:
+                    raise EOFError(
+                        f"Unexpected EOF reading {self.path} at {file_offset + pos} ({pos}/{nbytes} bytes)"
+                    )
+                end = pos + len(chunk)
+                dst_mv[pos:end] = chunk
+                pos = end
+        else:
+            with self._io_lock:
+                self._fh.seek(file_offset)
+                pos = 0
+                while pos < nbytes:
+                    n = self._fh.readinto(dst_mv[pos:])
+                    if not n:
+                        raise EOFError(
+                            f"Unexpected EOF reading {self.path} at {file_offset + pos} ({pos}/{nbytes} bytes)"
+                        )
+                    pos += n
+        if (
+            fadvise_dontneed
+            and nbytes >= _FADVISE_MIN_BYTES
+            and hasattr(os, "posix_fadvise")
+            and hasattr(os, "POSIX_FADV_DONTNEED")
+        ):
             try:
-                os.posix_fadvise(self._fh.fileno(), file_off, actual_bytes, os.POSIX_FADV_DONTNEED)
+                os.posix_fadvise(self._fh.fileno(), file_offset, nbytes, os.POSIX_FADV_DONTNEED)
             except OSError:
                 pass
 
-        return torch.frombuffer(buf, dtype=torch.uint8).view(torch_dtype).reshape(shape)
+    def read_tensor_into(self, name: str, dst_tensor: Any, *, fadvise_dontneed: bool = True) -> Any:
+        """Read ``name`` directly into an existing contiguous CPU tensor (zero intermediate copy)."""
+        import torch
+
+        ti = self.tensor_info(name)
+        if dst_tensor.device.type != "cpu":
+            raise ValueError(f"read_tensor_into requires CPU destination tensor, got {dst_tensor.device}")
+        if dst_tensor.dtype != ti["dtype"] or tuple(dst_tensor.shape) != ti["shape"]:
+            raise ValueError(
+                f"Destination mismatch for {name!r}: got ({dst_tensor.dtype}, {tuple(dst_tensor.shape)}), "
+                f"expected ({ti['dtype']}, {ti['shape']})"
+            )
+        if not dst_tensor.is_contiguous():
+            raise ValueError(f"Destination tensor for {name!r} must be contiguous")
+        if ti["nbytes"] == 0:
+            return dst_tensor
+        mv = memoryview(dst_tensor.reshape(-1).view(torch.uint8).numpy())
+        self.read_range_into(ti["file_offset"], mv, fadvise_dontneed=fadvise_dontneed)
+        return dst_tensor
+
+    def get_tensor(self, name: str) -> Any:
+        import torch
+
+        ti = self.tensor_info(name)
+        if ti["numel"] == 0:
+            return torch.empty(ti["shape"], dtype=ti["dtype"])
+        buf = bytearray(ti["nbytes"])
+        self.read_range_into(ti["file_offset"], memoryview(buf), fadvise_dontneed=True)
+        return torch.frombuffer(buf, dtype=torch.uint8).view(ti["dtype"]).reshape(ti["shape"])
 
 
 def _torch_dtype_map() -> dict[Any, str]:
@@ -197,13 +336,21 @@ def _torch_dtype_map() -> dict[Any, str]:
     return mapping
 
 
-def _tensor_to_raw_bytes(tensor: Any, dtype_override: str | None = None) -> tuple[str, list[int], bytes]:
+def _tensor_to_buffer_view(tensor: Any, dtype_override: str | None = None) -> tuple[str, list[int], memoryview | None, Any]:
+    """Return ``(st_dtype, shape, raw_memoryview_or_None, owner_tensor_ref)`` without copying bytes."""
     import torch
 
     t = tensor.detach().contiguous().cpu()
     dmap = _torch_dtype_map()
     if dtype_override is not None:
         st_dtype = str(dtype_override)
+        _, expected_itemsize = _st_to_torch_dtype(st_dtype)
+        actual_itemsize = int(t.element_size())
+        if actual_itemsize != expected_itemsize:
+            raise ValueError(
+                f"dtype_override={st_dtype!r} ({expected_itemsize} B/el) disagrees with tensor dtype "
+                f"{t.dtype} ({actual_itemsize} B/el)"
+            )
     else:
         if t.dtype not in dmap:
             raise TypeError(f"Unsupported tensor dtype for safetensors export: {t.dtype}")
@@ -211,10 +358,16 @@ def _tensor_to_raw_bytes(tensor: Any, dtype_override: str | None = None) -> tupl
 
     shape = [int(s) for s in t.shape]
     if t.numel() == 0:
-        return st_dtype, shape, b""
+        return st_dtype, shape, None, t
     # reshape(-1) supports 0-D scalar tensors cleanly when viewing as uint8.
-    raw = t.reshape(-1).view(torch.uint8).numpy().tobytes()
-    return st_dtype, shape, raw
+    u8 = t.reshape(-1).view(torch.uint8)
+    mv = memoryview(u8.numpy())
+    return st_dtype, shape, mv, u8
+
+
+def _tensor_to_raw_bytes(tensor: Any, dtype_override: str | None = None) -> tuple[str, list[int], bytes]:
+    st_dtype, shape, mv, _owner = _tensor_to_buffer_view(tensor, dtype_override=dtype_override)
+    return st_dtype, shape, (b"" if mv is None else mv.tobytes())
 
 
 def json_to_u8_tensor(obj: dict[str, Any]) -> Any:
@@ -226,22 +379,26 @@ def json_to_u8_tensor(obj: dict[str, Any]) -> Any:
 
 
 class IncrementalSafetensorsWriter:
-    """Stream tensors directly to disk without holding a full ``state_dict`` in RAM.
+    """Zero-copy streaming safetensors writer using a pre-reserved space-padded JSON header.
 
-    Writes raw tensor payloads sequentially into ``<out_path>.body.tmp``, then writes
-    the safetensors header + body into ``<out_path>.tmp`` and atomically replaces
-    ``out_path`` via ``os.replace``.
+    Writes tensor payloads sequentially starting at 64-byte aligned ``data_start`` in a single
+    temporary file, then backfills the exact JSON header + ASCII ``0x20`` padding at offset 0
+    on :meth:`finish` before ``os.replace``. Falls back to a copy-rewrite only if the final
+    UTF-8 header unexpectedly exceeds the reserved space.
     """
 
-    def __init__(self, out_path: Path | str) -> None:
+    def __init__(self, out_path: Path | str, *, reserve_header_bytes: int | None = None) -> None:
         import secrets
 
         self.out_path = Path(out_path)
         self.out_path.parent.mkdir(parents=True, exist_ok=True)
         tok = f"{os.getpid()}.{secrets.token_hex(6)}"
-        self._body_path = self.out_path.with_name(f".{self.out_path.name}.{tok}.body.tmp")
-        self._final_tmp = self.out_path.with_name(f".{self.out_path.name}.{tok}.tmp")
-        self._body_fh = open(self._body_path, "wb")
+        self._tmp_path = self.out_path.with_name(f".{self.out_path.name}.{tok}.tmp")
+        self._overflow_tmp = self.out_path.with_name(f".{self.out_path.name}.{tok}.overflow.tmp")
+        req_reserve = _DEFAULT_RESERVE_HEADER_BYTES if reserve_header_bytes is None else int(reserve_header_bytes)
+        self._reserved_json_bytes, self._data_start = _compute_reserved_layout(req_reserve)
+        self._fh = open(self._tmp_path, "x+b")
+        self._fh.seek(self._data_start)
         self._offset = 0
         self._entries: dict[str, dict[str, Any]] = {}
         self._closed = False
@@ -249,13 +406,22 @@ class IncrementalSafetensorsWriter:
     def write(self, name: str, tensor: Any, *, dtype: str | None = None) -> None:
         if self._closed:
             raise RuntimeError("IncrementalSafetensorsWriter is already closed")
+        if name == "__metadata__":
+            raise ValueError("Tensor name '__metadata__' is reserved by the safetensors format")
         if name in self._entries:
             raise ValueError(f"Duplicate tensor key written to safetensors: {name!r}")
-        st_dtype, shape, raw = _tensor_to_raw_bytes(tensor, dtype_override=dtype)
+        st_dtype, shape, mv, _owner = _tensor_to_buffer_view(tensor, dtype_override=dtype)
         start = self._offset
-        if raw:
-            self._body_fh.write(raw)
-        end = start + len(raw)
+        nbytes = 0 if mv is None else len(mv)
+        if mv is not None:
+            view = mv
+            written = 0
+            while written < nbytes:
+                n = self._fh.write(view[written:])
+                if not n:
+                    raise OSError(f"Short write while streaming tensor {name!r} to {self._tmp_path}")
+                written += n
+        end = start + nbytes
         self._offset = end
         self._entries[name] = {
             "dtype": st_dtype,
@@ -263,55 +429,119 @@ class IncrementalSafetensorsWriter:
             "data_offsets": [start, end],
         }
 
-    def finish(self, metadata: dict[str, str] | None = None) -> dict[str, Any]:
-        if self._closed:
-            raise RuntimeError("IncrementalSafetensorsWriter is already closed")
-        self._body_fh.flush()
-        self._body_fh.close()
-        self._closed = True
-
-        header: dict[str, Any] = {}
-        if metadata:
-            header["__metadata__"] = {str(k): str(v) for k, v in metadata.items()}
-        for k in sorted(self._entries):
-            header[k] = self._entries[k]
-
-        hdr_bytes = json.dumps(header, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-        pad = (-len(hdr_bytes)) % _ST_ALIGN
-        if pad:
-            hdr_bytes += b" " * pad
-
+    def _copy_body_to_expanded_header(self, hdr_bytes: bytes) -> None:
+        max_usable = (_SAFETENSORS_MAX_HEADER_BYTES // _ST_DATA_ALIGN) * _ST_DATA_ALIGN - 8
+        new_json_bytes, new_data_start = _compute_reserved_layout(len(hdr_bytes))
+        if len(hdr_bytes) > new_json_bytes or new_json_bytes > max_usable:
+            raise ValueError(
+                f"Serialized safetensors header ({len(hdr_bytes)} bytes) exceeds max aligned limit {max_usable}"
+            )
+        free_b = int(shutil.disk_usage(self.out_path.parent).free)
+        need_b = self._offset + new_data_start
+        if free_b < need_b:
+            raise OSError(
+                f"Insufficient disk space for safetensors header overflow rewrite: "
+                f"free={free_b} B < need={need_b} B"
+            )
+        pad_len = new_json_bytes - len(hdr_bytes)
         copy_chunk = 16 * 1024 * 1024
-        with open(self._final_tmp, "wb") as dst, open(self._body_path, "rb") as src:
-            dst.write(struct.pack("<Q", len(hdr_bytes)))
+        self._fh.flush()
+        self._fh.seek(self._data_start)
+        copied = 0
+        with open(self._overflow_tmp, "x+b") as dst:
+            dst.write(struct.pack("<Q", new_json_bytes))
             dst.write(hdr_bytes)
+            if pad_len:
+                dst.write(b" " * pad_len)
             while True:
-                buf = src.read(copy_chunk)
+                buf = self._fh.read(copy_chunk)
                 if not buf:
                     break
                 dst.write(buf)
+                copied += len(buf)
+            if copied != self._offset:
+                raise IOError(
+                    f"Overflow body copy length mismatch for {self.out_path}: copied={copied} != expected={self._offset}"
+                )
             dst.flush()
             os.fsync(dst.fileno())
-
-        os.replace(self._final_tmp, self.out_path)
+        self._fh.close()
+        self._closed = True
+        os.replace(self._overflow_tmp, self.out_path)
+        _fsync_dir_best_effort(self.out_path.parent)
         try:
-            self._body_path.unlink(missing_ok=True)
+            self._tmp_path.unlink(missing_ok=True)
         except OSError:
             pass
+
+    def finish(self, metadata: dict[str, str] | None = None) -> dict[str, Any]:
+        if self._closed:
+            raise RuntimeError("IncrementalSafetensorsWriter is already closed")
+
+        max_usable = (_SAFETENSORS_MAX_HEADER_BYTES // _ST_DATA_ALIGN) * _ST_DATA_ALIGN - 8
+        copied_body = False
+        try:
+            header: dict[str, Any] = {}
+            if metadata:
+                header["__metadata__"] = {str(k): str(v) for k, v in metadata.items()}
+            for k in sorted(self._entries):
+                header[k] = self._entries[k]
+
+            hdr_bytes = json.dumps(header, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            if len(hdr_bytes) > max_usable:
+                raise ValueError(
+                    f"Serialized safetensors header ({len(hdr_bytes)} bytes) exceeds max aligned limit {max_usable}"
+                )
+
+            if len(hdr_bytes) <= self._reserved_json_bytes:
+                pad_len = self._reserved_json_bytes - len(hdr_bytes)
+                self._fh.flush()
+                self._fh.seek(0, os.SEEK_END)
+                actual_size = int(self._fh.tell())
+                expected_size = self._data_start + self._offset
+                if self._offset == 0:
+                    # Handle empty-body files where seeking past EOF never materialized the hole.
+                    actual_size = expected_size
+                elif actual_size != expected_size:
+                    raise IOError(
+                        f"Staged safetensors size mismatch for {self.out_path}: "
+                        f"actual={actual_size} != expected={expected_size}"
+                    )
+                self._fh.seek(0)
+                self._fh.write(struct.pack("<Q", self._reserved_json_bytes))
+                self._fh.write(hdr_bytes)
+                if pad_len:
+                    self._fh.write(b" " * pad_len)
+                self._fh.flush()
+                os.fsync(self._fh.fileno())
+                self._fh.close()
+                self._closed = True
+                os.replace(self._tmp_path, self.out_path)
+                _fsync_dir_best_effort(self.out_path.parent)
+            else:
+                copied_body = True
+                self._copy_body_to_expanded_header(hdr_bytes)
+        except BaseException:
+            self.abort()
+            raise
+
         return {
             "path": str(self.out_path),
             "bytes": int(self.out_path.stat().st_size),
             "n_tensors": len(self._entries),
+            "header_bytes": len(hdr_bytes),
+            "reserved_header_bytes": self._reserved_json_bytes,
+            "copied_body": copied_body,
         }
 
     def abort(self) -> None:
         if not self._closed:
             try:
-                self._body_fh.close()
+                self._fh.close()
             except OSError:
                 pass
             self._closed = True
-        for p in (self._body_path, self._final_tmp):
+        for p in (self._tmp_path, self._overflow_tmp):
             try:
                 p.unlink(missing_ok=True)
             except OSError:
@@ -467,7 +697,15 @@ class QuantizeCheckpointJournal:
         report: dict[str, Any],
     ) -> Path:
         shard_path = self._shard_path(block_idx)
-        writer = IncrementalSafetensorsWriter(shard_path)
+        n_tensors = sum(len(p.tensors) + 1 for p in payloads)
+        est_meta = sum(len(json.dumps(p.layer_meta)) for p in payloads)
+        est_hdr = estimate_reserved_header_bytes(
+            n_quantized_layers=0,
+            n_passthrough=n_tensors,
+            extra_meta_bytes=est_meta * 2 + 1024,
+            min_bytes=_MIN_RESERVE_HEADER_BYTES,
+        )
+        writer = IncrementalSafetensorsWriter(shard_path, reserve_header_bytes=est_hdr)
         layers_meta: dict[str, dict[str, Any]] = {}
         try:
             for p in payloads:
@@ -480,7 +718,7 @@ class QuantizeCheckpointJournal:
                 writer.write(f"{p.layer_name}.comfy_quant", json_to_u8_tensor(p.comfy_quant), dtype="U8")
                 layers_meta[p.layer_name] = dict(p.layer_meta)
             fin = writer.finish({"_quantization_metadata": json.dumps({"layers": layers_meta})})
-        except Exception:
+        except BaseException:
             writer.abort()
             raise
 

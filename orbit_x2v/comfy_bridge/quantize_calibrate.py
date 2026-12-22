@@ -34,6 +34,7 @@ from ..quantize.writer import compute_source_content_id
 HESSIAN_CACHE_SCHEMA = "shared_groups_v1"
 HESSIAN_NORMALIZATION = "mean_token_outer_v1"
 HESSIAN_CALIB_SEMANTICS = "comfy_calib_v2"
+HESSIAN_CALIB_SEMANTICS_NVME = "nvme_tier3_v1"
 _MAX_CUSTOM_SIGMAS_LEN = 4096
 
 
@@ -224,6 +225,7 @@ class GenericBlockHessianCollector:
         max_ram_gib: float = 30.0,
         blocks_per_pass: int = 0,
         chunk_size: int = 4096,
+        force_cpu_accum: bool = False,
     ) -> None:
         self.model = model
         self.by_block = by_block
@@ -231,11 +233,12 @@ class GenericBlockHessianCollector:
         self.max_ram_gib = float(max_ram_gib)
         self.blocks_per_pass = int(blocks_per_pass)
         self.chunk_size = int(chunk_size)
+        self.force_cpu_accum = bool(force_cpu_accum)
 
     def _pick_chunk_device(self, chunk_bytes: int) -> str:
         import torch
 
-        if torch.cuda.is_available():
+        if not self.force_cpu_accum and torch.cuda.is_available():
             free_vram, _ = torch.cuda.mem_get_info()
             eff_vram_cap = min(int(self.max_vram_gib * (1024**3)), int(free_vram))
             if chunk_bytes + (1536 << 20) <= eff_vram_cap:
@@ -388,23 +391,89 @@ def _run_comfy_calibration_forwards(
     blocks_per_pass: int,
     max_vram_gib: float,
     max_ram_gib: float,
+    calibration_loading: str = "comfy",
+    calibration_prefetch: int = 0,
 ) -> dict[str, Any]:
+    import logging
     import torch
     import comfy.model_management as mm
     import comfy.samplers as comfy_samplers
     import comfy.sd
     from comfy_extras.nodes_custom_sampler import CFGGuider, BasicGuider, KSamplerSelect, RandomNoise, SamplerCustomAdvanced
 
+    cal_log = logging.getLogger(__name__)
+    load_mode = str(calibration_loading).strip().lower()
+    if load_mode not in ("comfy", "nvme"):
+        raise ValueError(f"Unsupported calibration_loading={calibration_loading!r}; expected 'comfy' or 'nvme'")
+    prefetch_n = max(0, min(1, int(calibration_prefetch)))
+
     packs = sorted(calib_dir.glob("*.pt"))
     if not packs:
         raise FileNotFoundError(f"No calibration .pt files found in {calib_dir}")
 
     mp = None
+    nvme_reader = None
+    nvme_streamer = None
+    storage_info: dict[str, Any] | None = None
     try:
-        mp = comfy.sd.load_diffusion_model(str(src_path))
-        dm = getattr(getattr(mp, "model", None), "diffusion_model", None)
-        if dm is None:
-            raise RuntimeError(f"Loaded ComfyUI model from {src_path} has no .model.diffusion_model")
+        if load_mode == "nvme":
+            from .nvme_calibration import (
+                NVMeBlockStreamer,
+                build_nvme_calibration_model,
+                calibration_patcher_context,
+                compute_tier3_blocks_per_pass,
+                detect_calibration_storage,
+                preflight_hessian_cache_disk,
+            )
+
+            missing_blocks = [b for b in block_ids if not (hess_dir / f"block_{b:02d}_hess.pt").is_file()]
+            if missing_blocks:
+                est_cache_bytes = sum(_estimate_block_hess_bytes(by_block[b]) for b in missing_blocks)
+                preflight_hessian_cache_disk(hess_dir, est_cache_bytes)
+
+            exec_dev = torch.device("cuda", torch.cuda.current_device()) if (max_vram_gib >= 0.25 and torch.cuda.is_available()) else torch.device("cpu")
+            storage_info = detect_calibration_storage(src_path)
+            mp, nvme_reader, nvme_index = build_nvme_calibration_model(
+                src_path,
+                device=exec_dev,
+                max_ram_gib=max_ram_gib,
+                max_vram_gib=max_vram_gib,
+                prefetch=prefetch_n,
+            )
+            dm = mp.model.diffusion_model
+            eff_bpp = compute_tier3_blocks_per_pass(
+                by_block,
+                missing_blocks or block_ids,
+                max_ram_gib=max_ram_gib,
+                resident_bytes=nvme_index.resident_bytes,
+                max_block_bytes=nvme_index.max_block_bytes,
+                prefetch=prefetch_n,
+                requested=blocks_per_pass,
+                estimate_block_hess_bytes_fn=_estimate_block_hess_bytes,
+            )
+            n_passes_est = max(1, (len(missing_blocks) + eff_bpp - 1) // eff_bpp) if missing_blocks else 0
+            proj_read_gib = (
+                (nvme_index.total_block_bytes / (1024**3))
+                * len(packs)
+                * max(1, int(steps_per_scene))
+                * n_passes_est
+            )
+            if not storage_info.get("is_nvme_or_tmpfs"):
+                cal_log.warning(
+                    "NVMe Tier-3 calibration on non-NVMe storage (transport=%s, kind=%s): "
+                    "projected block read volume ~%.1f GiB across %d passes; SATA/HDD can be very slow.",
+                    storage_info.get("transport"),
+                    storage_info.get("storage_kind"),
+                    proj_read_gib,
+                    n_passes_est,
+                )
+            nvme_streamer = NVMeBlockStreamer(dm, nvme_index, device=exec_dev, prefetch=prefetch_n)
+        else:
+            mp = comfy.sd.load_diffusion_model(str(src_path))
+            dm = getattr(getattr(mp, "model", None), "diffusion_model", None)
+            if dm is None:
+                raise RuntimeError(f"Loaded ComfyUI model from {src_path} has no .model.diffusion_model")
+            eff_bpp = blocks_per_pass
 
         sigmas_full = comfy_samplers.calculate_sigmas(
             mp.get_model_object("model_sampling"), "simple", max(steps_per_scene, 20)
@@ -505,21 +574,37 @@ def _run_comfy_calibration_forwards(
             by_block,
             max_vram_gib=max_vram_gib,
             max_ram_gib=max_ram_gib,
-            blocks_per_pass=blocks_per_pass,
+            blocks_per_pass=eff_bpp,
+            force_cpu_accum=(load_mode == "nvme"),
         )
-        return collector.collect_chunks(_forward_all, hess_dir, block_ids=block_ids)
+        if load_mode == "nvme" and nvme_streamer is not None:
+            with calibration_patcher_context(mp, nvme_streamer, device=nvme_streamer.device):
+                rep = collector.collect_chunks(_forward_all, hess_dir, block_ids=block_ids)
+            rep["calibration_loading"] = "nvme"
+            rep["calibration_prefetch"] = prefetch_n
+            rep["storage"] = storage_info
+            rep["nvme_stream"] = nvme_streamer.stats()
+            return rep
+        rep = collector.collect_chunks(_forward_all, hess_dir, block_ids=block_ids)
+        rep["calibration_loading"] = "comfy"
+        return rep
     finally:
-        if mp is not None:
+        if nvme_streamer is not None:
+            nvme_streamer.close()
+        if mp is not None and load_mode != "nvme":
             try:
                 mp.detach(unpatch_all=True)
             except Exception:
                 pass
         del mp
-        try:
-            mm.unload_all_models()
-            mm.soft_empty_cache()
-        except Exception:
-            pass
+        if nvme_reader is not None:
+            nvme_reader.close()
+        if load_mode != "nvme":
+            try:
+                mm.unload_all_models()
+                mm.soft_empty_cache()
+            except Exception:
+                pass
         _cleanup_cuda()
 
 
@@ -536,6 +621,8 @@ def run_generic_streaming_ldlq(
     source_dtype: str = "auto",
     steps_per_scene: int = 4,
     blocks_per_pass: int = 0,
+    calibration_loading: str = "comfy",
+    calibration_prefetch: int = 0,
     w6_edge: int = 2,
     w6_tail: int = 10,
     w6_layer_names: set[str] | None = None,
@@ -568,13 +655,16 @@ def run_generic_streaming_ldlq(
     calib_cid: str | None = None
     if calib_dir is not None:
         calib_cid = compute_calib_dir_id(calib_dir)
+    load_mode = str(calibration_loading).strip().lower()
+    if load_mode not in ("comfy", "nvme"):
+        raise ValueError(f"Unsupported calibration_loading={calibration_loading!r}; expected 'comfy' or 'nvme'")
     expected_manifest = {
         "source_content_id": src_cid,
         "family": family,
         "steps_per_scene": int(steps_per_scene),
         "normalization": HESSIAN_NORMALIZATION,
         "schema": HESSIAN_CACHE_SCHEMA,
-        "calib_semantics": HESSIAN_CALIB_SEMANTICS,
+        "calib_semantics": HESSIAN_CALIB_SEMANTICS_NVME if load_mode == "nvme" else HESSIAN_CALIB_SEMANTICS,
         "calib_content_id": calib_cid,
     }
 
@@ -623,6 +713,8 @@ def run_generic_streaming_ldlq(
                     blocks_per_pass=blocks_per_pass,
                     max_vram_gib=max_vram_gib,
                     max_ram_gib=max_ram_gib,
+                    calibration_loading=load_mode,
+                    calibration_prefetch=calibration_prefetch,
                 )
 
         def _stats_provider(b_idx: int, b_layers: list[LayerDescriptor]) -> dict[str, HessianStats]:

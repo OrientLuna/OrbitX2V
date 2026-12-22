@@ -33,10 +33,10 @@ def _estimate_hessian_workspace_bytes(in_features: int, out_features: int) -> tu
     """Return ``(factor_peak_bytes, ldlq_panel_bytes)`` estimates for a single layer."""
     k = int(in_features)
     n = int(out_features)
-    # FP32 H + FP32 cholesky + FP32 eye/inv + FP64 U copy overhead.
-    factor_peak = 4 * k * k * 4 + k * k * 8 + (128 << 20)
-    # Rotated weight + work copy + output reconstruction + scales.
-    panel_bytes = 4 * n * k * 4 + (64 << 20)
+    # Bounded-tile FP64->FP32 prep + FP32 H/chol/inv workspace (no full FP64 copy).
+    factor_peak = 4 * k * k * 4 + (256 << 20)
+    # Rotated weight + work copy + output reconstruction + optional dead-channel clone + scales.
+    panel_bytes = 5 * n * k * 4 + (128 << 20)
     return factor_peak, panel_bytes
 
 
@@ -114,13 +114,13 @@ class ConvRotLDLQSolver:
     ) -> SolveReport:
         import torch
         from .math_convrot import (
+            _run_grouped_w4a8_panel_ldlq_device,
             compute_sqnr_db,
             convrot_reverse_cholesky,
             convrot_rotate_cols,
             default_asym_codebook,
             pack_w4a8_codes,
             regular_hadamard,
-            run_grouped_w4a8_panel_ldlq,
         )
 
         if stats is None and not (stats and stats.extra.get("u_cached")):
@@ -139,6 +139,8 @@ class ConvRotLDLQSolver:
             else torch.device("cpu")
         )
 
+        factor_info: dict[str, Any] = {"factor_device": factor_dev.type, "factor_dtype": "cached", "fallback_reason": "none"}
+        t_fac0 = time.perf_counter()
         u_cached = stats.extra.get("u_cached") if (stats is not None and stats.extra) else None
         if u_cached is not None:
             if isinstance(u_cached, dict):
@@ -155,6 +157,8 @@ class ConvRotLDLQSolver:
                             f"u_cached metadata mismatch for {plan.layer.name!r}: {mk}={meta.get(mk)!r} != {mv!r}"
                         )
                 u_mat, dead_mask = u_cached["u"], u_cached.get("dead")
+                factor_info["factor_device"] = str(meta.get("factor_device", factor_dev.type))
+                factor_info["factor_dtype"] = str(meta.get("factor_dtype", str(u_mat.dtype)))
             else:
                 raise ValueError(
                     f"u_cached for {plan.layer.name!r} must be a metadata-tagged dict {{'u', 'dead', 'meta'}}"
@@ -162,53 +166,98 @@ class ConvRotLDLQSolver:
         else:
             assert stats is not None
             keep_on_gpu = use_cuda and (
-                stats.matrix.numel() * 8 + (512 << 20)
+                stats.matrix.numel() * 4 + (512 << 20)
                 <= torch.cuda.mem_get_info(run_dev)[0]
             )
-            u_mat, dead_mask = convrot_reverse_cholesky(
+            u_mat, dead_mask, factor_info = convrot_reverse_cholesky(
                 stats.matrix,
                 damp=target.damp,
                 group_size=target.convrot_groupsize,
                 out_dtype=torch.float32 if keep_on_gpu else torch.float64,
                 keep_on_gpu=keep_on_gpu,
                 device=factor_dev,
+                return_info=True,
             )
+        factor_s = time.perf_counter() - t_fac0
 
         dead_count = int(dead_mask.sum().item()) if dead_mask is not None else 0
 
         with torch.no_grad():
-            h_reg = regular_hadamard(target.convrot_groupsize, dtype=torch.float32, device="cpu")
-            w_in_cpu = w_cpu
+            t_rot0 = time.perf_counter()
+            h_reg = regular_hadamard(target.convrot_groupsize, dtype=torch.float32, device=run_dev)
+            w_dev = w_cpu.to(device=run_dev, dtype=torch.float32) if use_cuda else w_cpu
+            w_in = w_dev
             if self.zero_dead_channels and dead_count > 0 and dead_mask is not None:
-                w_in_cpu = w_cpu.clone()
-                w_in_cpu[:, dead_mask.to(device="cpu", dtype=torch.bool)] = 0.0
-            w_rot_cpu = convrot_rotate_cols(w_in_cpu, h_reg, target.convrot_groupsize)
-            ref_rot_cpu = (
-                convrot_rotate_cols(w_cpu, h_reg, target.convrot_groupsize)
-                if (w_in_cpu is not w_cpu)
-                else w_rot_cpu
-            )
-            level_table_cpu, cb_cpu = default_asym_codebook(bits, device="cpu")
+                w_in = w_dev.clone()
+                w_in[:, dead_mask.to(device=run_dev, dtype=torch.bool)] = 0.0
+            prev_mm = False
+            prev_cudnn = False
+            if use_cuda:
+                prev_mm = torch.backends.cuda.matmul.allow_tf32
+                prev_cudnn = torch.backends.cudnn.allow_tf32
+                torch.backends.cuda.matmul.allow_tf32 = False
+                torch.backends.cudnn.allow_tf32 = False
+            try:
+                w_rot = convrot_rotate_cols(w_in, h_reg, target.convrot_groupsize)
+                ref_rot = (
+                    convrot_rotate_cols(w_dev, h_reg, target.convrot_groupsize)
+                    if (w_in is not w_dev)
+                    else w_rot
+                )
+            finally:
+                if use_cuda:
+                    torch.backends.cuda.matmul.allow_tf32 = prev_mm
+                    torch.backends.cudnn.allow_tf32 = prev_cudnn
+            if w_in is not w_dev:
+                del w_in
+            elif use_cuda:
+                del w_in
+            if use_cuda:
+                del w_dev
+            rotate_s = time.perf_counter() - t_rot0
 
-            unsigned_cpu, s_rel_cpu, s_ch_cpu, q_rot_hat_cpu = run_grouped_w4a8_panel_ldlq(
-                w_rot_cpu,
+            level_table_dev, cb_dev = default_asym_codebook(bits, device=run_dev)
+
+            t_ldlq0 = time.perf_counter()
+            unsigned_dev, s_rel_dev, s_ch_dev, q_rot_hat_dev = _run_grouped_w4a8_panel_ldlq_device(
+                w_rot,
                 u_mat,
-                level_table_cpu,
+                level_table_dev,
                 bits=bits,
                 group_size=target.group_size,
                 panel_size=plan.panel_size,
                 run_dev=run_dev,
             )
-            sqnr_db = compute_sqnr_db(ref_rot_cpu, q_rot_hat_cpu)
-            qdata_i8 = pack_w4a8_codes(unsigned_cpu, bits)
+            ldlq_s = time.perf_counter() - t_ldlq0
+
+            t_sqnr0 = time.perf_counter()
+            sqnr_db = compute_sqnr_db(ref_rot, q_rot_hat_dev)
+            del q_rot_hat_dev
+            if ref_rot is not w_rot:
+                del ref_rot
+            del w_rot
+            sqnr_s = time.perf_counter() - t_sqnr0
+
+            t_pk0 = time.perf_counter()
+            qdata_dev = pack_w4a8_codes(unsigned_dev, bits)
+            del unsigned_dev
+            pack_s = time.perf_counter() - t_pk0
+
+            t_d2h0 = time.perf_counter()
+            qdata_i8 = qdata_dev.to(device="cpu").contiguous()
+            s_rel_cpu = s_rel_dev.to(device="cpu").contiguous()
+            s_ch_cpu = s_ch_dev.float().to(device="cpu").contiguous()
+            cb_cpu = cb_dev.float().to(device="cpu").contiguous() if cb_dev is not None else None
+            del qdata_dev, s_rel_dev, s_ch_dev
+            d2h_s = time.perf_counter() - t_d2h0
 
         tensors: dict[str, Any] = {
             "weight": (qdata_i8, "I8"),
             "weight_s_rel": (s_rel_cpu, "F8_E4M3"),
-            "weight_s_channel": (s_ch_cpu.float(), "F32"),
+            "weight_s_channel": (s_ch_cpu, "F32"),
         }
         if cb_cpu is not None:
-            tensors["weight_codebook"] = (cb_cpu.float().contiguous(), "F32")
+            tensors["weight_codebook"] = (cb_cpu, "F32")
 
         cq = target.to_comfy_quant_dict()
         sink.emit(
@@ -230,10 +279,22 @@ class ConvRotLDLQSolver:
             dead_channels=dead_count,
             damp=target.damp,
             elapsed_s=time.perf_counter() - t0,
-            factor_device=factor_dev.type,
+            factor_device=str(factor_info.get("factor_device", factor_dev.type)),
             run_device=run_dev.type,
             panel_size=plan.panel_size,
-            extra={"zero_dead_channels": self.zero_dead_channels},
+            extra={
+                "zero_dead_channels": self.zero_dead_channels,
+                "factor_dtype": factor_info.get("factor_dtype"),
+                "factor_fallback_reason": factor_info.get("fallback_reason"),
+                "timings": {
+                    "factor_s": round(factor_s, 4),
+                    "rotate_s": round(rotate_s, 4),
+                    "ldlq_s": round(ldlq_s, 4),
+                    "sqnr_s": round(sqnr_s, 4),
+                    "pack_s": round(pack_s, 4),
+                    "d2h_s": round(d2h_s, 4),
+                },
+            },
         )
 
 

@@ -1641,6 +1641,8 @@ def _cmd_quantize_run(args: argparse.Namespace) -> None:
             source_dtype=args.source_dtype,
             steps_per_scene=args.steps_per_scene,
             blocks_per_pass=args.blocks_per_pass,
+            calibration_loading=args.calibration_loading,
+            calibration_prefetch=args.calibration_prefetch,
             w6_edge=args.w6_edge,
             w6_tail=args.w6_tail,
             w6_layer_names=w6_names,
@@ -1923,6 +1925,19 @@ def main() -> None:
     p_qr.add_argument("--task", choices=["fl2va", "ref2va"], default="fl2va")
     p_qr.add_argument("--steps-per-scene", type=int, default=4)
     p_qr.add_argument("--blocks-per-pass", type=int, default=0, help="Blocks to hook per calibration pass (0=auto)")
+    p_qr.add_argument(
+        "--calibration-loading",
+        choices=["comfy", "nvme"],
+        default="comfy",
+        help="Calibration weight loader: full ComfyUI RAM ('comfy') or zero-mmap Tier-3 NVMe block streaming ('nvme')",
+    )
+    p_qr.add_argument(
+        "--calibration-prefetch",
+        type=int,
+        choices=[0, 1],
+        default=0,
+        help="NVMe Tier-3 lookahead prefetch (0=sync single slot, 1=double-buffered background IO)",
+    )
     p_qr.add_argument("--work-dir", default=None, help="Directory for atomic per-block resume shards")
     p_qr.add_argument("--resume", action="store_true", help="Resume from existing matching journal in --work-dir")
     p_qr.add_argument("--max-vram", type=float, default=16.0)

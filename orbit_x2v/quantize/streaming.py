@@ -190,10 +190,10 @@ def _probe_disk_free_bytes(target_path: Path | str) -> int:
     return int(shutil.disk_usage(probe).free)
 
 
-def _required_disk_bytes(est_out_bytes: int, *, has_work_dir: bool) -> int:
-    # Writer writes .body.tmp then .tmp alongside final output (2x), plus journal shards if work_dir is set (3x).
-    mult = 3 if has_work_dir else 2
-    return int(est_out_bytes) * mult + (1 << 30)
+def _required_disk_bytes(est_out_bytes: int, *, has_work_dir: bool, reserved_header_bytes: int = 0) -> int:
+    # Pre-reserved padded header writes directly to a single temp file (1x), plus journal shards if work_dir is set (2x).
+    mult = 2 if has_work_dir else 1
+    return int(est_out_bytes) * mult + int(reserved_header_bytes) + (1 << 30)
 
 
 def estimate_quantize_plan(
@@ -293,13 +293,21 @@ def estimate_quantize_plan(
     fits_ram = max_ram_bytes <= usable_ram
     disk_info: dict[str, Any] | None = None
     if output_dir is not None:
-        req_disk = _required_disk_bytes(est_out_bytes, has_work_dir=has_work_dir)
+        from .writer import estimate_reserved_header_bytes
+
+        est_hdr = estimate_reserved_header_bytes(
+            source_header_bytes=len(json.dumps(header)),
+            n_quantized_layers=len(layers) - len(skipped_layers),
+            n_passthrough=max(0, len(header) - len(quant_keys)),
+            min_bytes=256 * 1024,
+        )
+        req_disk = _required_disk_bytes(est_out_bytes, has_work_dir=has_work_dir, reserved_header_bytes=est_hdr)
         free_disk = _probe_disk_free_bytes(output_dir)
         disk_info = {
             "path": str(output_dir),
             "free_gib": round(free_disk / (1024**3), 3),
             "required_gib": round(req_disk / (1024**3), 3),
-            "multiplier": 3 if has_work_dir else 2,
+            "multiplier": 2 if has_work_dir else 1,
             "fits_disk": free_disk >= req_disk,
         }
     plan_out: dict[str, Any] = {
@@ -704,7 +712,17 @@ class StreamingBlockQuantizer:
             else None
         )
 
-        writer = IncrementalSafetensorsWriter(out_p)
+        from .writer import estimate_reserved_header_bytes
+
+        src_hdr_est = len(json.dumps(header)) + len(json.dumps(orig_meta))
+        n_pass_est = max(0, len(header) - len(layers))
+        reserve_hdr = estimate_reserved_header_bytes(
+            source_header_bytes=src_hdr_est,
+            n_quantized_layers=len(layers),
+            n_passthrough=n_pass_est,
+            min_bytes=(4 * 1024 * 1024 if len(layers) >= 100 else 256 * 1024),
+        )
+        writer = IncrementalSafetensorsWriter(out_p, reserve_header_bytes=reserve_hdr)
         sink = ComfyUILosslessSink(writer, key_prefix="")
         replaced_keys: set[str] = set()
         block_reports: list[dict[str, Any]] = []
@@ -744,6 +762,11 @@ class StreamingBlockQuantizer:
                     active_sink = collector if collector is not None else sink
                     # Shared-input Cholesky U cache keyed by (shared_input_group, use_rot, convrot_gs, damp, group_act_order).
                     u_cache: dict[tuple[str, bool, int, float, bool], dict[str, Any]] = {}
+                    # Pre-count remaining consumers per shared_input_group so entries evict immediately after last use.
+                    group_remaining: dict[str, int] = {}
+                    for _gl in b_layers:
+                        if _gl.shared_input_group:
+                            group_remaining[_gl.shared_input_group] = group_remaining.get(_gl.shared_input_group, 0) + 1
 
                     for l in b_layers:
                         target = _resolve_target_for_layer(
@@ -805,13 +828,21 @@ class StreamingBlockQuantizer:
                                     else torch.device("cpu")
                                 )
                                 if use_rot:
-                                    u_m, d_m = convrot_reverse_cholesky(
+                                    keep_u_gpu = (
+                                        torch.cuda.is_available()
+                                        and fdev.type == "cuda"
+                                        and sp.run_device == "cuda"
+                                        and l_stats.matrix.numel() * 4 + (768 << 20)
+                                        <= int(torch.cuda.mem_get_info(fdev)[0])
+                                    )
+                                    u_m, d_m, f_info = convrot_reverse_cholesky(
                                         l_stats.matrix,
                                         damp=target.damp,
                                         group_size=target.convrot_groupsize,
-                                        out_dtype=torch.float64,
-                                        keep_on_gpu=False,
+                                        out_dtype=torch.float32,
+                                        keep_on_gpu=keep_u_gpu,
                                         device=fdev,
+                                        return_info=True,
                                     )
                                     u_cache[ckey] = {
                                         "u": u_m,
@@ -821,8 +852,11 @@ class StreamingBlockQuantizer:
                                             "convrot_groupsize": int(target.convrot_groupsize),
                                             "k": int(l.in_features),
                                             "damp": float(target.damp),
+                                            "factor_device": f_info.get("factor_device"),
+                                            "factor_dtype": f_info.get("factor_dtype"),
                                         },
                                     }
+                                    del u_m, d_m
                                 else:
                                     g_perm = None
                                     h_mat = l_stats.matrix
@@ -862,7 +896,12 @@ class StreamingBlockQuantizer:
                         rep = active_solver.solve(w_cpu, l_stats, sp, active_sink)
                         solve_s += time.perf_counter() - t_s0
                         layer_reports.append(rep.to_dict())
-                        del w_cpu
+                        del w_cpu, l_stats
+                        if l.shared_input_group and l.shared_input_group in group_remaining:
+                            group_remaining[l.shared_input_group] -= 1
+                            if group_remaining[l.shared_input_group] <= 0:
+                                for _ek in [ek for ek in u_cache if ek[0] == l.shared_input_group]:
+                                    u_cache.pop(_ek, None)
                         _sample_mem()
 
                     u_cache.clear()
@@ -934,7 +973,7 @@ class StreamingBlockQuantizer:
             t_fin0 = time.perf_counter()
             fin = writer.finish(out_meta)
             write_s += time.perf_counter() - t_fin0
-        except Exception:
+        except BaseException:
             writer.abort()
             raise
 

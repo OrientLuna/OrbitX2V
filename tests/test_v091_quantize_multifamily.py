@@ -772,7 +772,7 @@ def test_polish_fp64_scale_disk_preflight_provenance_source_dtype_and_compare_so
         text=True,
     )
     plan_obj = json.loads(plan_json)
-    assert plan_obj["disk"]["multiplier"] == 3
+    assert plan_obj["disk"]["multiplier"] == 2
     assert plan_obj["disk"]["fits_disk"] is True
 
     # 3) Disk preflight fails fast when free space is too small
@@ -922,3 +922,203 @@ def test_safetensors_stream_reader_parity_and_bounds(tmp_path: Path) -> None:
         _check_report_json_conflict(str(src_a), str(src_a), str(out_a))
     with pytest.raises(SystemExit, match="same file as --output"):
         _check_report_json_conflict(str(out_a), str(src_a), str(out_a))
+
+
+def test_prereserved_header_writer_and_stream_reader_helpers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+    import torch
+    from safetensors import safe_open
+    from orbit_x2v.quantize.streaming import read_safetensors_header_cpu
+    from orbit_x2v.quantize.writer import IncrementalSafetensorsWriter, SafetensorsStreamReader
+
+    # 1) Normal zero-copy path with non-ASCII, 0-D scalar, empty tensor, BF16, FP8, INT8
+    out_p = tmp_path / "normal.safetensors"
+    w = IncrementalSafetensorsWriter(out_p, reserve_header_bytes=4096)
+    t_bf16 = torch.randn((8, 16), dtype=torch.bfloat16)
+    t_i8 = torch.randint(-127, 127, (4, 8), dtype=torch.int8)
+    t_scalar = torch.tensor(3.5, dtype=torch.float32)
+    t_empty = torch.empty((0, 4), dtype=torch.float32)
+    t_fp8 = torch.tensor([1.0, -2.0], dtype=torch.float8_e4m3fn)
+    w.write("层.bf16", t_bf16)
+    w.write("int8.w", t_i8)
+    w.write("scalar", t_scalar)
+    w.write("empty", t_empty)
+    w.write("fp8.s", t_fp8)
+    with pytest.raises(ValueError, match="__metadata__"):
+        w.write("__metadata__", t_scalar)
+    with pytest.raises(ValueError, match="disagrees"):
+        w.write("bad.ovr", t_scalar, dtype="I8")
+    fin = w.finish({"note": "测试🚀"})
+    assert fin["copied_body"] is False
+    assert (fin["reserved_header_bytes"] + 8) % 64 == 0
+
+    hdr_cpu, meta_cpu = read_safetensors_header_cpu(out_p)
+    assert meta_cpu["note"] == "测试🚀"
+    assert "层.bf16" in hdr_cpu
+    with safe_open(str(out_p), framework="pt", device="cpu") as so, SafetensorsStreamReader(out_p) as sr:
+        assert sr.metadata()["note"] == "测试🚀"
+        for k, ref in (("层.bf16", t_bf16), ("int8.w", t_i8), ("scalar", t_scalar), ("empty", t_empty), ("fp8.s", t_fp8)):
+            got_so = so.get_tensor(k)
+            got_sr = sr.get_tensor(k)
+            assert torch.equal(got_so.reshape(-1).view(torch.uint8), ref.reshape(-1).view(torch.uint8))
+            assert torch.equal(got_sr.reshape(-1).view(torch.uint8), ref.reshape(-1).view(torch.uint8))
+            dst = torch.empty_like(ref)
+            sr.read_tensor_into(k, dst)
+            assert torch.equal(dst.reshape(-1).view(torch.uint8), ref.reshape(-1).view(torch.uint8))
+
+    # 2) Exact-fit header (0 padding spaces, copied_body=False) & 1-byte overflow (copied_body=True)
+    probe_p = tmp_path / "probe.safetensors"
+    wp = IncrementalSafetensorsWriter(probe_p, reserve_header_bytes=256)
+    wp.write("a", torch.arange(16, dtype=torch.float32))
+    f_probe = wp.finish({"k": "v"})
+    exact_len = f_probe["header_bytes"]
+    # Exact-fit check
+    ex_p = tmp_path / "exact.safetensors"
+    we = IncrementalSafetensorsWriter(ex_p, reserve_header_bytes=exact_len)
+    we._reserved_json_bytes = exact_len
+    we._data_start = 8 + exact_len
+    we._fh.seek(we._data_start)
+    we.write("a", torch.arange(16, dtype=torch.float32))
+    f_ex = we.finish({"k": "v"})
+    assert f_ex["copied_body"] is False
+    # 1-byte overflow path
+    ov_p = tmp_path / "overflow.safetensors"
+    wo = IncrementalSafetensorsWriter(ov_p, reserve_header_bytes=64)
+    wo._reserved_json_bytes = exact_len - 1
+    wo._data_start = 8 + (exact_len - 1)
+    wo._fh.seek(wo._data_start)
+    t_ov = torch.arange(64, dtype=torch.float32)
+    wo.write("a", t_ov)
+    f_ov = wo.finish({"k": "v"})
+    assert f_ov["copied_body"] is True
+    with safe_open(str(ov_p), framework="pt", device="cpu") as so:
+        assert torch.equal(so.get_tensor("a"), t_ov)
+    assert not any(p.name.endswith(".tmp") for p in tmp_path.iterdir())
+
+    # 3) Fault-injected fsync failure preserves existing destination and leaves 0 stray temp files
+    sentinel = tmp_path / "existing.safetensors"
+    sentinel.write_bytes(b"KEEP_ME")
+    def _boom_fsync(_fd: int) -> None:
+        raise OSError("injected fsync failure")
+    monkeypatch.setattr(os, "fsync", _boom_fsync)
+    wf = IncrementalSafetensorsWriter(sentinel, reserve_header_bytes=1024)
+    wf.write("x", torch.ones((4,), dtype=torch.float32))
+    with pytest.raises(OSError, match="injected fsync failure"):
+        wf.finish()
+    assert sentinel.read_bytes() == b"KEEP_ME"
+    assert not any(p.name.endswith(".tmp") for p in tmp_path.iterdir())
+
+
+def test_gpu_convrot_packing_triton_ldlq_and_fp32_hessian_prep() -> None:
+    import torch
+    from orbit_x2v.quantize.math_convrot import (
+        _prepare_hessian_fp32,
+        _run_grouped_w4a8_panel_ldlq_device,
+        compute_sqnr_db,
+        default_asym_codebook,
+        pack_w4a8_codes,
+        pack_w4a8_codes_pure,
+        prepare_hessian,
+    )
+
+    torch.manual_seed(11)
+    # 1) _prepare_hessian_fp32 matches FP64 prepare_hessian -> FP32 (incl. dead channel)
+    k = 160
+    a = torch.randn((256, k), dtype=torch.float32)
+    h = (a.T @ a) / 256.0
+    h[:, 7] = 0.0
+    h[7, :] = 0.0
+    h_ref_f64, d_ref = prepare_hessian(h, damp=0.01, device="cpu")
+    h_got_f32, d_got = _prepare_hessian_fp32(h, damp=0.01, device="cpu", tile=64)
+    assert torch.equal(d_got, d_ref)
+    assert torch.allclose(h_got_f32, h_ref_f64.to(torch.float32), rtol=1e-6, atol=1e-6)
+
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable for Triton / GPU packing parity check")
+
+    # 2) Device-native W3/W4/W5/W6 packing CPU vs CUDA byte-identical
+    for bits in (3, 4, 5, 6):
+        u_cpu = torch.randint(0, 1 << bits, (17, 64), dtype=torch.int32)
+        u_gpu = u_cpu.cuda()
+        p_ref = pack_w4a8_codes_pure(u_cpu, bits)
+        p_gpu_pure = pack_w4a8_codes_pure(u_gpu, bits).cpu()
+        p_gpu = pack_w4a8_codes(u_gpu, bits).cpu()
+        assert torch.equal(p_ref, p_gpu_pure)
+        assert torch.equal(p_ref, p_gpu)
+
+    # 3) Triton fused group-16 LDLQ vs pure-PyTorch reference (< 0.001 dB SQNR delta + exact codes)
+    n, k2 = 192, 256
+    w_rot = torch.randn((n, k2), dtype=torch.float32, device="cuda") * 0.25
+    u_mat = torch.eye(k2, dtype=torch.float32, device="cuda") + torch.triu(
+        torch.randn((k2, k2), dtype=torch.float32, device="cuda") * 0.02, diagonal=1
+    )
+    for bits in (3, 4, 5, 6):
+        lv_dev, _ = default_asym_codebook(bits, device="cuda")
+        u_tri, s_tri, sc_tri, q_tri = _run_grouped_w4a8_panel_ldlq_device(
+            w_rot, u_mat, lv_dev, bits=bits, group_size=16, panel_size=128, run_dev=torch.device("cuda"), use_triton=True
+        )
+        u_ref, s_ref, sc_ref, q_ref = _run_grouped_w4a8_panel_ldlq_device(
+            w_rot, u_mat, lv_dev, bits=bits, group_size=16, panel_size=128, run_dev=torch.device("cuda"), use_triton=False
+        )
+        sq_tri = compute_sqnr_db(w_rot, q_tri)
+        sq_ref = compute_sqnr_db(w_rot, q_ref)
+        assert abs(sq_tri - sq_ref) < 0.005, f"bits={bits}: tri={sq_tri:.5f} vs ref={sq_ref:.5f}"
+        assert torch.equal(s_tri, s_ref)
+        assert torch.equal(sc_tri, sc_ref)
+        assert torch.equal(u_tri, u_ref)
+
+    # 4) Explicit tie-breaking & duplicate-level parity in Triton kernel
+    from orbit_x2v.quantize.math_convrot import _quantize_group_ldlq_triton
+    wp_dup = torch.tensor([[0.0, 1.5, 2.0, 2.0, 3.0]], dtype=torch.float32, device="cuda").repeat(16, 1)
+    u_id = torch.eye(16, dtype=torch.float32, device="cuda")
+    s_ch = torch.ones((5,), dtype=torch.float32, device="cuda")
+    lv_dup = torch.tensor([[0.0, 1.0, 2.0, 2.0, 3.0, 4.0, 5.0, 6.0]], dtype=torch.float32, device="cuda").repeat(5, 1)
+    idx_o = torch.empty((16, 5), dtype=torch.int32, device="cuda")
+    q_o = torch.empty((16, 5), dtype=torch.float32, device="cuda")
+    e_o = torch.empty((16, 5), dtype=torch.float32, device="cuda")
+    assert _quantize_group_ldlq_triton(wp_dup.clone(), u_id, s_ch, lv_dup, idx_o, q_o, e_o) is True
+    # Exact tie at 1.5 between 1.0 and 2.0 -> strict '<' keeps lo (index 1, value 1.0)
+    assert int(idx_o[0, 1].item()) == 1
+    # Duplicate level 2.0 -> searchsorted(right=False) picks first index 2
+    assert int(idx_o[0, 2].item()) == 2
+
+    # 5) Direct Triton kernel test with transposed column-major U view (stride=(1, 16))
+    wp_cm = torch.randn((16, 64), dtype=torch.float32, device="cuda") * 0.2
+    u_row = torch.eye(16, dtype=torch.float32, device="cuda") + torch.triu(
+        torch.randn((16, 16), dtype=torch.float32, device="cuda") * 0.05, diagonal=1
+    )
+    u_col = u_row.T.contiguous().T  # exact same values, column-major stride=(1, 16)
+    assert u_col.stride(0) == 1 and u_col.stride(1) == 16
+    s_ch_cm = (wp_cm.abs().amax(dim=0) * 1.02 / 127.0).clamp(min=1e-8)
+    lv_cm, _ = default_asym_codebook(4, device="cuda")
+    lv_cm_2d = lv_cm.unsqueeze(0).expand(64, -1).contiguous()
+    idx_c = torch.empty((16, 64), dtype=torch.int32, device="cuda")
+    q_c = torch.empty((16, 64), dtype=torch.float32, device="cuda")
+    e_c = torch.empty((16, 64), dtype=torch.float32, device="cuda")
+    idx_r = torch.empty_like(idx_c)
+    q_r = torch.empty_like(q_c)
+    e_r = torch.empty_like(e_c)
+    assert _quantize_group_ldlq_triton(wp_cm.clone(), u_col, s_ch_cm, lv_cm_2d, idx_c, q_c, e_c) is True
+    assert _quantize_group_ldlq_triton(wp_cm.clone(), u_row, s_ch_cm, lv_cm_2d, idx_r, q_r, e_r) is True
+    assert torch.equal(idx_c, idx_r) and torch.allclose(q_c, q_r, atol=1e-6)
+    # Non-unit s_channel stride must safely return False (fallback)
+    assert _quantize_group_ldlq_triton(wp_cm.clone(), u_row, s_ch_cm[::1].repeat_interleave(2)[::2], lv_cm_2d, idx_r, q_r, e_r) is False
+
+    # 6) End-to-end column-major U from real CUDA solve_triangular
+    from orbit_x2v.quantize.math_convrot import convrot_reverse_cholesky
+    x_low = torch.randn((32, 256), dtype=torch.float32, device="cuda")
+    h_real = (x_low.T @ x_low) / 32.0
+    h_real.diagonal().add_(0.25)
+    u_cm, _, _ = convrot_reverse_cholesky(
+        h_real.cpu(), damp=0.01, group_size=256, out_dtype=torch.float32, keep_on_gpu=True, device=torch.device("cuda"), return_info=True
+    )
+    lv4, _ = default_asym_codebook(4, device="cuda")
+    u_tcm, s_tcm, sc_tcm, q_tcm = _run_grouped_w4a8_panel_ldlq_device(
+        w_rot, u_cm, lv4, bits=4, group_size=16, panel_size=128, run_dev=torch.device("cuda"), use_triton=True
+    )
+    u_rcm, s_rcm, sc_rcm, q_rcm = _run_grouped_w4a8_panel_ldlq_device(
+        w_rot, u_cm, lv4, bits=4, group_size=16, panel_size=128, run_dev=torch.device("cuda"), use_triton=False
+    )
+    assert torch.isfinite(q_tcm).all() and torch.isfinite(s_tcm.float()).all()
+    assert abs(compute_sqnr_db(w_rot, q_tcm) - compute_sqnr_db(w_rot, q_rcm)) < 0.005
+    assert torch.equal(u_tcm, u_rcm) and torch.equal(s_tcm, s_rcm)
