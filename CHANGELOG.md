@@ -2,7 +2,9 @@
 
 All notable changes to **OrbitX2V (`orbit-x2v`)** are documented in this file.
 
-## [0.9.1] - Unreleased
+## [0.9.1] - 2026-12-22
+
+[Release notes](docs/RELEASE_NOTES_v0.9.1.md) · [中文说明](docs/RELEASE_NOTES_v0.9.1_zh.md)
 
 ### Added & Improved
 - **ComfyUI-Free Streaming Quantization Engine (`orbit_x2v/quantize/`, `orbit-x2v quantize {solvers,plan,run,verify}`)**: Added pure-PyTorch `ConvRotLDLQSolver` (`w3a8`/`w4a8`/`w5a8`/`w6a8`, Apache-2.0 `NOTICE` for `ComfyUI-FITQ`/`Morrowmake/fitq`, excluding `CC-BY-4.0` `FORMAT.md`/vectors & GPL `QuIP#`), `RTNGroupedSolver`, native stock-ComfyUI `NVFP4RTNSolver` / `NVFP4LDLQSolver` (`standard` and MIT `mit-han-lab/fouroversix`-inspired `four_over_six` micro-block scaling, zero `SVDQ32` bypass), `IncrementalSafetensorsWriter`, atomic per-block `QuantizeCheckpointJournal` resume, `hybrid_w6` / `hybrid_nvfp4_w6` mixed-format dispatch, shared-input Cholesky `u_cache` reuse, and exact H-weighted W4 vs W6 sensitivity profiler + greedy budget allocator (`allocator.py`).

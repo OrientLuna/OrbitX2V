@@ -8,7 +8,7 @@
   <p><strong>Run video and audio-video generation models on consumer GPUs.</strong></p>
 
   <p>
-    <a href="docs/RELEASE_NOTES_v0.9.0.md">v0.9.0</a>
+    <a href="docs/RELEASE_NOTES_v0.9.1.md">v0.9.1</a>
     &nbsp;·&nbsp;
     <a href="#quickstart">Quick Start</a>
     &nbsp;·&nbsp;
@@ -28,6 +28,7 @@
   </a>
 </div>
 
+- **Adds a ComfyUI-free streaming quantization engine (`v0.9.1`).** Convert large DiT checkpoints (`MiniMax-H3`, `LTX-2.5 22B`, `Wan2.2 14B`, `HunyuanVideo 1.5`) into stock-ComfyUI `W4A8`/`W6A8`/`NVFP4` weights on consumer GPUs and 31–32 GiB RAM with zero-`mmap` I/O, zero-copy padded header writing, GPU ConvRot + Triton LDLQ, and explicit NVMe Tier-3 block-streaming calibration. See the [Quantization Engine guide](docs/QUANTIZATION_ENGINE.md).
 - **Adds `Sol-Attn`, `SLA`, and `VSA2` sparse attention (`DiT only`).** Same weights, `832×480`, 124 frames, 20 steps: `RTX 5060 Ti` `249.89 s → 117.05 s`, `RTX 4090 D` `89.35 s → 42.82 s`, `RTX 3080 20 GB` (harness) `571.79 s → 106.35 s`. Note: sparse attention can change composition and motion trajectories.
 - **Generate video on a GPU with 10 GB of physical VRAM.** Block streaming ran HunyuanVideo 1.5, Wan2.2 A14B, and MiniMini-H3 FL2VA workflows end to end on a 10 GB CMP 90HX.
 - **Run multiple model families from ComfyUI, the CLI, or the terminal UI.** OrbitX2V supports the MiniMax-H3 family, LTX-2.5, HunyuanVideo 1.5, and Wan2.2. Community checkpoints work with supported architectures and checkpoint formats.
@@ -99,6 +100,13 @@ Press `Ctrl+C` during inference to cancel. See the [Playbooks guide](playbooks/R
 orbit-x2v tui
 ```
 
+**Streaming Quantization (`v0.9.1`)**
+
+```bash
+orbit-x2v quantize plan model_bf16.safetensors --solver rtn --format w4a8 --output-dir ./out
+orbit-x2v quantize run model_bf16.safetensors -o ./out/model_w4a8.safetensors --solver rtn --format w4a8 --resume
+```
+
 <p align="center">
   <img src="assets/tui/v080_tui_preview.png" width="760" alt="OrbitX2V pixel TUI console with live preview"><br>
   <sub>Live diffusion preview, sampling progress, and hardware telemetry in the terminal</sub>
@@ -161,6 +169,7 @@ See the [full hardware matrix](docs/HARDWARE_MATRIX.md) for simulated VRAM caps 
 | :--- | :--- |
 | [ComfyUI Nodes &amp; Workflows](https://github.com/OrientLuna/ComfyUI-OrbitX2V) | [Architecture](docs/ARCHITECTURE.md) |
 | [Playbooks Guide](playbooks/README.md) | [Hardware Matrix](docs/HARDWARE_MATRIX.md) |
-| [Compatibility Matrix](docs/COMPATIBILITY_MATRIX.md) | [Changelog](CHANGELOG.md) |
+| [Compatibility Matrix](docs/COMPATIBILITY_MATRIX.md) | [Quantization Engine](docs/QUANTIZATION_ENGINE.md) |
+| [v0.9.1 Release Notes](docs/RELEASE_NOTES_v0.9.1.md) | [Changelog](CHANGELOG.md) |
 
 Source code is licensed under [Apache-2.0](LICENSE). Loaded checkpoints remain subject to their upstream licenses; browse companion checkpoints on [OrientLuna on Hugging Face](https://huggingface.co/OrientLuna).

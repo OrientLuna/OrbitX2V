@@ -8,7 +8,7 @@
   <p><strong>在消费级显卡上运行视频与音视频生成模型。</strong></p>
 
   <p>
-    <a href="docs/RELEASE_NOTES_v0.9.0_zh.md">v0.9.0</a>
+    <a href="docs/RELEASE_NOTES_v0.9.1_zh.md">v0.9.1</a>
     &nbsp;·&nbsp;
     <a href="#quickstart">快速开始</a>
     &nbsp;·&nbsp;
@@ -28,6 +28,7 @@
   </a>
 </div>
 
+- **新增零 ComfyUI 依赖流式量化引擎（`v0.9.1`）。** 支持在消费级显卡与 31–32 GiB 内存上将 `MiniMax-H3`、`LTX-2.5 22B`、`Wan2.2 14B`、`HunyuanVideo 1.5` 量化为原生 ComfyUI 兼容的 `W4A8`/`W6A8`/`NVFP4` 权重，具备零 `mmap` 读取、零拷贝预留对齐写入、GPU ConvRot + 融合 Triton LDLQ 及显式 NVMe Tier-3 流式校准。详见 [量化引擎指南](docs/QUANTIZATION_ENGINE.md)。
 - **新增 `Sol-Attn` / `SLA` / `VSA2` 稀疏注意力（`DiT only`）。** 同权重 `832×480`、124 帧、20 步：`RTX 5060 Ti` `249.89 s → 117.05 s`、`RTX 4090 D` `89.35 s → 42.82 s`、`RTX 3080 20 GB`（Harness）`571.79 s → 106.35 s`（注意：稀疏注意力可能改变构图与运动轨迹）。
 - **10 GB 物理显存也能生成视频。** 按块流式加载已在 10 GB 物理显存显卡（CMP 90HX）上跑通 HunyuanVideo 1.5、Wan2.2 A14B 和 MiniMini-H3 FL2VA 的指定工作流。
 - **一个引擎，多种模型和入口。** 在 ComfyUI、命令行或终端界面（TUI）运行 MiniMax-H3 家族、LTX-2.5、HunyuanVideo 1.5 和 Wan2.2。社区权重在架构与格式受支持时也可直接使用。
@@ -101,6 +102,13 @@ orbit-x2v job quick \
 orbit-x2v tui
 ```
 
+**流式量化（`v0.9.1`）**
+
+```bash
+orbit-x2v quantize plan model_bf16.safetensors --solver rtn --format w4a8 --output-dir ./out
+orbit-x2v quantize run model_bf16.safetensors -o ./out/model_w4a8.safetensors --solver rtn --format w4a8 --resume
+```
+
 <p align="center">
   <img src="assets/tui/v080_tui_preview.png" width="760" alt="OrbitX2V 像素风 TUI 实时预览界面"><br>
   <sub>终端内实时扩散预览、采样进度与硬件状态</sub>
@@ -163,6 +171,7 @@ orbit-x2v tui
 | :--- | :--- |
 | [ComfyUI 节点与工作流](https://github.com/OrientLuna/ComfyUI-OrbitX2V) | [引擎架构](docs/ARCHITECTURE_zh.md) |
 | [Playbooks 指南](playbooks/README.md) | [硬件矩阵](docs/HARDWARE_MATRIX_zh.md) |
-| [模型兼容性](docs/COMPATIBILITY_MATRIX_zh.md) | [更新日志](CHANGELOG.md) |
+| [模型兼容性](docs/COMPATIBILITY_MATRIX_zh.md) | [量化引擎指南](docs/QUANTIZATION_ENGINE.md) |
+| [v0.9.1 更新说明](docs/RELEASE_NOTES_v0.9.1_zh.md) | [更新日志](CHANGELOG.md) |
 
 源码采用 [Apache-2.0](LICENSE) 许可证。模型权重遵循各自的上游许可证，配套量化权重见 [OrientLuna 模型页](https://huggingface.co/OrientLuna)。
