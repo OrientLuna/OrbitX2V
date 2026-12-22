@@ -1595,31 +1595,63 @@ def _cmd_quantize_run(args: argparse.Namespace) -> None:
             "Use `--solver rtn` or `--solver nvfp4_rtn` for zero-calibration standalone runs, or "
             "`orbit-x2v quantize plan` to inspect capacity first."
         )
-    from .comfy_bridge.quantize_h3 import run_h3_streaming_ldlq
+    from .quantize.profiles import discover_model_layers
+    from .quantize.streaming import read_safetensors_header_cpu
 
-    rep = run_h3_streaming_ldlq(
-        args.src,
-        args.output,
-        args.calib_dir,
-        task=args.task,
-        solver_name=solver_name,
-        target_format=args.format,
-        scale_rule=args.scale_rule,
-        group_act_order=args.group_act_order,
-        zero_dead_channels=not args.no_zero_dead_channels,
-        source_dtype=args.source_dtype,
-        steps_per_scene=args.steps_per_scene,
-        w6_edge=args.w6_edge,
-        w6_tail=args.w6_tail,
-        w6_layer_names=w6_names,
-        damp=args.damp,
-        panel_size=args.panel_size,
-        max_vram_gib=args.max_vram,
-        max_ram_gib=args.max_ram,
-        work_dir=args.work_dir,
-        resume=args.resume,
-        hessian_cache_dir=args.hessian_cache_dir,
-    )
+    src_hdr, _ = read_safetensors_header_cpu(args.src)
+    family, _kp, _layers = discover_model_layers(src_hdr)
+    if family == "minimax_h3" and args.calib_dir:
+        from .comfy_bridge.quantize_h3 import run_h3_streaming_ldlq
+
+        rep = run_h3_streaming_ldlq(
+            args.src,
+            args.output,
+            args.calib_dir,
+            task=args.task,
+            solver_name=solver_name,
+            target_format=args.format,
+            scale_rule=args.scale_rule,
+            group_act_order=args.group_act_order,
+            zero_dead_channels=not args.no_zero_dead_channels,
+            source_dtype=args.source_dtype,
+            steps_per_scene=args.steps_per_scene,
+            w6_edge=args.w6_edge,
+            w6_tail=args.w6_tail,
+            w6_layer_names=w6_names,
+            damp=args.damp,
+            panel_size=args.panel_size,
+            max_vram_gib=args.max_vram,
+            max_ram_gib=args.max_ram,
+            work_dir=args.work_dir,
+            resume=args.resume,
+            hessian_cache_dir=args.hessian_cache_dir,
+        )
+    else:
+        from .comfy_bridge.quantize_calibrate import run_generic_streaming_ldlq
+
+        rep = run_generic_streaming_ldlq(
+            args.src,
+            args.output,
+            args.calib_dir,
+            solver_name=solver_name,
+            target_format=args.format,
+            scale_rule=args.scale_rule,
+            group_act_order=args.group_act_order,
+            zero_dead_channels=not args.no_zero_dead_channels,
+            source_dtype=args.source_dtype,
+            steps_per_scene=args.steps_per_scene,
+            blocks_per_pass=args.blocks_per_pass,
+            w6_edge=args.w6_edge,
+            w6_tail=args.w6_tail,
+            w6_layer_names=w6_names,
+            damp=args.damp,
+            panel_size=args.panel_size,
+            max_vram_gib=args.max_vram,
+            max_ram_gib=args.max_ram,
+            work_dir=args.work_dir,
+            resume=args.resume,
+            hessian_cache_dir=args.hessian_cache_dir,
+        )
     summary = {k: v for k, v in rep.items() if k != "blocks"}
     if args.report_json:
         rp = Path(args.report_json)
@@ -1890,6 +1922,7 @@ def main() -> None:
     p_qr.add_argument("--hessian-cache-dir", default=None, help="Optional directory to cache/reuse per-block FP32 Hessians")
     p_qr.add_argument("--task", choices=["fl2va", "ref2va"], default="fl2va")
     p_qr.add_argument("--steps-per-scene", type=int, default=4)
+    p_qr.add_argument("--blocks-per-pass", type=int, default=0, help="Blocks to hook per calibration pass (0=auto)")
     p_qr.add_argument("--work-dir", default=None, help="Directory for atomic per-block resume shards")
     p_qr.add_argument("--resume", action="store_true", help="Resume from existing matching journal in --work-dir")
     p_qr.add_argument("--max-vram", type=float, default=16.0)

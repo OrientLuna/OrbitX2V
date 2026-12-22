@@ -57,10 +57,32 @@ Useful flags:
 
 > *Blackwell `sm_120` native dispatch check (`Wan2.2` `blocks.0.cross_attn.k [5120×5120]`)*: `ck.scaled_mm_nvfp4=1`, `finite=true`, `SQNR=55.601 dB`, `cosine=0.999999` vs `dequantize_nvfp4_reference`.
 
+## Generic Multi-Family Hessian Calibration (`quantize_calibrate.py`)
+
+In addition to the H3-specific capture path (`orbit_x2v/comfy_bridge/quantize_h3.py`), `orbit_x2v/comfy_bridge/quantize_calibrate.py` provides a hook-based calibration bridge across **all 4 families** (`LTX-2.5`, `Wan2.2`, `HunyuanVideo 1.5`, and cache-only `MiniMax-H3`):
+
+- Uses `diffusion_model.get_submodule(layer.name)` forward pre-hooks deduplicated by `shared_input_group`.
+- Stores compact `"_schema": "shared_groups_v1"` block caches (sharing one tensor object per group on load) while remaining backward-compatible with legacy per-layer `block_{b:02d}_hess.pt` caches; unknown schemas or missing layers raise `ValueError`.
+- Auto-computes `--blocks-per-pass` (default `0` = auto) from live `min(avail_ram, max_ram_gib)` minus 4 GiB headroom and runs CUDA accumulators when `chunk_bytes + 1.5 GiB <= min(max_vram_gib, live_free_vram)`.
+
+```bash
+# Generic multi-family LDLQ calibration (auto-routes LTX-2.5 / Wan2.2 / Hunyuan1.5)
+orbit-x2v quantize run model.safetensors -o out_w4a8_ldlq.safetensors \
+  --solver convrot_ldlq --format w4a8 \
+  --calib-dir ./calib_packs --hessian-cache-dir ./hess_cache \
+  --blocks-per-pass 0 --steps-per-scene 4 \
+  --max-vram 19.0 --max-ram 100.0 --report-json report.json
+```
+
+**Real-dimension GPU calibration smoke (`workstation-3080`, `RTX 3080 20 GiB + 123 GiB RAM`, synthetic `Wan2.2` block `dim=5120`, `ffn=13824`, `comfy-kitchen==0.2.44`):**
+- `convrot_ldlq` (`w4a8`): `collect=2.10 s`, `total=52.72 s`, `peak_rss=3.303 GiB`, `min_avail=105.673 GiB`, `swap_delta=0.0 MiB`, `peak_vram=4.051 GiB`, `10/10` layers `ok=true`, `mean_sqnr=20.958 dB` (`cos=0.995976`).
+- `nvfp4_ldlq` (`four_over_six_ulp`, `group_act_order=True`, cache hit): `total=80.57 s`, `peak_rss=3.432 GiB`, `min_avail=106.684 GiB`, `swap_delta=0.0 MiB`, `peak_vram=4.051 GiB`, `10/10` layers `ok=true`, `mean_sqnr=18.936 dB` (`cos=0.993630`).
+
 ## Limitations & Guidance
 
 - **ConvRot W4A8 vs unrotated NVFP4**: On the same `RTX 5060 Ti` host (`Wan2.2 14B`), `ConvRot W4A8` RTN is `3.4×` faster to quantize (`37.34 s` vs `128.54 s`) and achieves higher weight SQNR (`+0.92 dB`); on `LTX-2.5 22B` (`3080` vs resumed `90HX` — different GPUs and block counts, so not a controlled timing ratio), `ConvRot W4A8` achieved `+1.00 dB` higher weight SQNR (`22.732` vs `21.731 dB`). On `Singularity-V3` (`RTX 5060 Ti sm_120`), hybrid `nvfp4_46_rtn_ulp` (`152` uncalibrated RTN + `48` calibrated W6) runs `2.3%–4.0%` faster at inference via native FP4 Tensor Cores, while non-Blackwell GPUs (`sm_89` / `sm_86`) fall back to slower dequantization.
 - **Telemetry note**: `memory.peak_rss_gib` reports the sampled maximum across read/solve/write/passthrough checkpoints (`RSS` sampled after tensor read, solve, and during passthrough); it excludes instantaneous temporary spikes inside third-party CUDA/allocator calls.
 - **Disk preflight**: `quantize plan --output-dir` probes the output filesystem (`2× est_out + 1 GiB`, or `3×` with `--with-work-dir`). If `--work-dir` resides on a separate mount or already contains resumed shards, check that mount independently.
+- **Calibration packs**: Generic ComfyUI calibration expects `.pt` dicts containing `latent` plus `('positive','negative')` or `'cond'` (with optional `'cfg'` / `'seed'`). Zero-calibration `rtn` and `nvfp4_rtn` work standalone with no ComfyUI runtime.
 - **Hessian calibration**: `convrot_ldlq` / `nvfp4_ldlq` currently integrate with MiniMax-H3 conditioning capture (`orbit_x2v/comfy_bridge/quantize_h3.py`). Zero-calibration `rtn` and `nvfp4_rtn` work standalone across all 4 model families.
 - **Legacy pre-`2b90a27` fallback**: Non-4-bit `w3a8`/`w5a8`/`w6a8` files written via the old pure-PyTorch contiguous bitstream fallback must be re-exported.

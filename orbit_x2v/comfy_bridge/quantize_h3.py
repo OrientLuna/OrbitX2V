@@ -448,18 +448,12 @@ def run_h3_streaming_ldlq(
             nonlocal hess_hits, hess_misses
             cache_file = (hess_dir / f"block_{b_idx:02d}_hess.pt") if hess_dir is not None else None
             if cache_file is not None and cache_file.is_file():
-                cached = torch.load(cache_file, map_location="cpu", weights_only=True)
+                from .quantize_calibrate import load_block_hessians
+
+                loaded = load_block_hessians(cache_file, required_layers=[ld.name for ld in b_layers])
                 hess_hits += 1
                 _advance_states_through_block(b_idx)
-                return {
-                    k: HessianStats(
-                        matrix=v["matrix"],
-                        n_tokens=int(v["n_tokens"]),
-                        basis="original",
-                        normalization="mean_token_outer_v1",
-                    )
-                    for k, v in cached.items()
-                }
+                return loaded
 
             assert blk is not None and sf_handle is not None
             hess_misses += 1
@@ -633,10 +627,12 @@ def profile_h3_w6_sensitivity(
             cf = hess_dir / f"block_{b_idx:02d}_hess.pt"
             if not cf.is_file():
                 raise FileNotFoundError(f"Missing cached Hessian for block {b_idx}: {cf}")
-            cached = torch.load(cf, map_location="cpu", weights_only=True)
+            from .quantize_calibrate import load_block_hessians
+
+            loaded_h = load_block_hessians(cf, required_layers=[ld.name for ld in by_block[b_idx]])
             u_cache: dict[str, tuple[Any, Any]] = {}
             for ld in by_block[b_idx]:
-                h_cpu = cached[ld.name]["matrix"]
+                h_cpu = loaded_h[ld.name].matrix
                 u_cached = None
                 if ld.shared_input_group:
                     if ld.shared_input_group not in u_cache:
