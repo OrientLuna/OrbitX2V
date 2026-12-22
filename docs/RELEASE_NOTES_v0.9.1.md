@@ -63,7 +63,7 @@ See [docs/QUANTIZATION_ENGINE.md](QUANTIZATION_ENGINE.md) for CLI recipes, flags
 ---
 
 ## Verification & Known Limits
-- **Unit tests & CI preflight**: `orbit-x2v` local pytest **`359 passed, 2 skipped`** (after all Codex review fixes); `ComfyUI-OrbitX2V` unchanged at `v0.9.0`.
+- **Unit tests & CI verification**: `orbit-x2v` local pytest **`359 passed, 2 skipped`** (after all Codex review fixes); `ci/v0.9.1-precheck` green across `CI / Fast` (`5/5`) and `Compatibility / Extended` (`7/7`: `ubuntu-24.04` & `windows-2025` `py3.11–3.13` + Windows Portable `py3.13`, `350 passed, 9 skipped` on CPU-only Windows); `ci/check_platform_imports.py --mode full` passed (`modules=14 ast_violations=0`); `ComfyUI-OrbitX2V` unchanged at `v0.9.0`.
 - **Commit-level verification scope**:
   - `113dfef` verified the zero-copy header writer on full `39.13 GiB LTX-2.5 22B BF16` `rtn w4a8`, Triton group-16 LDLQ + FP32 Cholesky via real-dimension single-layer parity (`Δ=0.00001 dB`), and NVMe Tier-3 calibration via a 48-block 1-step smoke (`block_0/1` finite & non-zero).
   - Full 48-block E2E ComfyUI Hessian calibration, `convrot_ldlq` / `hybrid_w6` quantization, and 2-scene unseen A/V holdout evaluation completed on `eeea7c0` (`workstation-3080`).

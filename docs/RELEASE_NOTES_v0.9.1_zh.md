@@ -63,7 +63,7 @@
 ---
 
 ## 验证与已知限制
-- **单元测试**：`orbit-x2v` 本地 pytest **`359 passed, 2 skipped`**（含全部 Codex 审查修复）；`ComfyUI-OrbitX2V` 保持 `v0.9.0` 无需发版。
+- **单元测试与 CI 验证**：`orbit-x2v` 本地 pytest **`359 passed, 2 skipped`**（含全部 Codex 审查修复）；`ci/v0.9.1-precheck` 云端矩阵全绿——`CI / Fast`（`5/5`）与 `Compatibility / Extended`（`7/7`：`ubuntu-24.04` 与 `windows-2025` `py3.11–3.13` 及 Windows Portable `py3.13`，CPU-only Windows 为 `350 passed, 9 skipped`）；`ci/check_platform_imports.py --mode full` 通过（`modules=14 ast_violations=0`）；`ComfyUI-OrbitX2V` 保持 `v0.9.0` 无需发版。
 - **验证提交范围说明**：
   - `113dfef` 完成了完整 `39.13 GiB LTX-2.5 22B BF16` `rtn w4a8` 零拷贝写入器验证、真实维度单层 Triton group-16 LDLQ + FP32 Cholesky 对拍（`Δ=0.00001 dB`），以及 48 块 1 步 NVMe Tier-3 冒烟（`block_0/1` 有限且非零）。
   - 完整 48 块 ComfyUI Hessian 校准、`convrot_ldlq` / `hybrid_w6` 全量量化与 2 场景未见音画留出评测完成于 `eeea7c0`（`workstation-3080`）。

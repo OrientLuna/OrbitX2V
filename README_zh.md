@@ -118,6 +118,15 @@ orbit-x2v quantize run model_bf16.safetensors -o ./out/model_w4a8.safetensors --
 
 ## 实测性能
 
+### `v0.9.1` 流式量化引擎（零 `mmap` · 消费级显卡与 31 GiB 内存）
+
+| 负载与环境 | 基线 | 优化后 / 实测 | 内存与说明 |
+| :--- | ---: | ---: | :--- |
+| `LTX-2.5 22B BF16`（`39.13 → 14.36 GiB`，`rtn w4a8`）· `RTX 3080 20 GB + 31 GiB RAM` | `write_s 33.43 s` | **总计 `115.87 s`**（`write_s 4.293 s`，NVMe `7.8×`） | `copied_body=false`，`1.38 GiB` RSS / `0.91 GiB` 显存，`22.732 dB` SQNR |
+| `LTX-2.5 22B BF16`（`39.13 GiB`，`NVMe Tier-3` 单步校准冒烟，`prefetch=1`）· `31 GiB RAM` | OOM（需 `> 40 GiB` RAM） | **`54.82 s`**（`48` 块，读取 `35.30 GiB`） | `VmHWM 9.37 GiB`，`VmSwap 0 kB`，`5.48 GiB` 显存，`checkpoint_mmaps=0` |
+| `Wan2.2 Fun-VACE 14B` FP8（零 `mmap` A/B）· `RTX 5060 Ti 16 GB` | `17.24 GiB` RSS | **`1.10 GiB` RSS**（`-93.6%`） | `0.0 MiB` swap，输出逐字节一致（`10.44 GiB`） |
+| GPU ConvRot + 融合 Triton group-16 LDLQ + FP32 Cholesky · `RTX 3080 20 GB`（单层） | `2.88 s` / `12.26 s` | **`0.215 s`**（`4096×4096`）/ **`1.640 s`**（`4096×16384`） | `13.3×` / `7.5×`，`ΔSQNR = 0.00001 dB` |
+
 ### `v0.9.0` 稀疏注意力同权重实测（`DiT only` · 832×480 · 124 帧 · 20 步）
 
 | 显卡与权重 | SDPA 基线 | `Sol-Attn (tau=1.0)` | 峰值显存 | 备注 |
@@ -161,7 +170,7 @@ orbit-x2v quantize run model_bf16.safetensors -o ./out/model_w4a8.safetensors --
 | HunyuanVideo 1.5 480p 蒸馏（Playbook） | 832 × 480 · 49 帧 | **59.05 s** · 9.26 GiB |
 | ComfyUI · `OrbitX2VFastVAEDecode` | 640 × 384 · 22 帧 | 解码 **1.06 s** · 3.50 GiB（0 OOM 重试） |
 
-模拟限额压测与紧主机内存数据见 [完整硬件矩阵](docs/HARDWARE_MATRIX_zh.md)；`v0.8.0` 新增的无头内核与中断回收说明见 [v0.8.0 更新说明](docs/RELEASE_NOTES_v0.8.0_zh.md)。
+完整量化/校准数据与如实负向结果见 [v0.9.1 更新说明](docs/RELEASE_NOTES_v0.9.1_zh.md) 与 [量化引擎指南](docs/QUANTIZATION_ENGINE.md)；模拟限额压测与紧主机内存数据见 [完整硬件矩阵](docs/HARDWARE_MATRIX_zh.md)；`v0.8.0` 新增的无头内核与中断回收说明见 [v0.8.0 更新说明](docs/RELEASE_NOTES_v0.8.0_zh.md)。
 
 <a id="docs"></a>
 

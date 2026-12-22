@@ -116,6 +116,15 @@ orbit-x2v quantize run model_bf16.safetensors -o ./out/model_w4a8.safetensors --
 
 ## Benchmarks
 
+### `v0.9.1` Streaming Quantization (Zero-`mmap` · Consumer GPUs & 31 GiB RAM)
+
+| Workload & Host | Baseline | Optimized / Result | Memory & Notes |
+| :--- | ---: | ---: | :--- |
+| `LTX-2.5 22B BF16` (`39.13 → 14.36 GiB`, `rtn w4a8`) · `RTX 3080 20 GB + 31 GiB RAM` | `write_s 33.43 s` | **`115.87 s` total** (`write_s 4.293 s`, `7.8×` NVMe) | `copied_body=false`, `1.38 GiB` RSS / `0.91 GiB` VRAM, `22.732 dB` SQNR |
+| `LTX-2.5 22B BF16` (`39.13 GiB`, `NVMe Tier-3` 1-step smoke, `prefetch=1`) · `31 GiB RAM` | OOM (`> 40 GiB` RAM) | **`54.82 s`** (`48` blocks, `35.30 GiB` read) | `VmHWM 9.37 GiB`, `VmSwap 0 kB`, `5.48 GiB` VRAM, `checkpoint_mmaps=0` |
+| `Wan2.2 Fun-VACE 14B` FP8 (zero-`mmap` A/B) · `RTX 5060 Ti 16 GB` | `17.24 GiB` RSS | **`1.10 GiB` RSS** (`-93.6%`) | `0.0 MiB` swap, byte-identical `10.44 GiB` output |
+| GPU ConvRot + Triton group-16 LDLQ + FP32 Cholesky · `RTX 3080 20 GB` (single-layer) | `2.88 s` / `12.26 s` | **`0.215 s`** (`4096×4096`) / **`1.640 s`** (`4096×16384`) | `13.3×` / `7.5×`, `ΔSQNR = 0.00001 dB` |
+
 ### `v0.9.0` Sparse Attention (Same Weights, `DiT only` · 832×480 · 124f · 20 steps)
 
 | GPU &amp; Weight | SDPA Baseline | `Sol-Attn (tau=1.0)` | Peak VRAM | Notes |
@@ -159,7 +168,7 @@ orbit-x2v quantize run model_bf16.safetensors -o ./out/model_w4a8.safetensors --
 | HunyuanVideo 1.5 480p distilled (Playbook) | 832 × 480 · 49f | **59.05 s** · 9.26 GiB |
 | ComfyUI · `OrbitX2VFastVAEDecode` | 640 × 384 · 22f | Decode **1.06 s** · 3.50 GiB (0 OOM retries) |
 
-See the [full hardware matrix](docs/HARDWARE_MATRIX.md) for simulated VRAM caps and tight host RAM results. See the [v0.8.0 release notes](docs/RELEASE_NOTES_v0.8.0.md) for headless runtime and cancellation details.
+See the [v0.9.1 release notes](docs/RELEASE_NOTES_v0.9.1.md) and [Quantization Engine guide](docs/QUANTIZATION_ENGINE.md) for full quantization/calibration metrics and honest negative results, the [full hardware matrix](docs/HARDWARE_MATRIX.md) for simulated VRAM caps and tight host RAM results, and the [v0.8.0 release notes](docs/RELEASE_NOTES_v0.8.0.md) for headless runtime and cancellation details.
 
 <a id="docs"></a>
 
