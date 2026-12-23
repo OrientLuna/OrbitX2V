@@ -570,3 +570,325 @@ def test_hessian_accumulator_tiled_gpu_gram_parity(monkeypatch: pytest.MonkeyPat
         got_mt = acc_mt.finalize(to_cpu=True).matrix
         assert torch.allclose(got_mt, ref, rtol=1e-4, atol=1e-4)
         assert torch.allclose(got_mt, got_mt.T, atol=0.0)
+
+
+def test_hybrid_collector_assign_and_oom_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import torch
+    from orbit_x2v.comfy_bridge import quantize_calibrate
+    from orbit_x2v.comfy_bridge.quantize_calibrate import GenericBlockHessianCollector, load_block_hessians
+    from orbit_x2v.quantize.contracts import LayerDescriptor
+
+    torch.manual_seed(11)
+    mod = _make_synthetic_ltx25_module(n_blocks=4, dim=64).eval()
+    by_block: dict[int, list[LayerDescriptor]] = {}
+    for b in range(4):
+        by_block[b] = [
+            LayerDescriptor(
+                name=f"transformer_blocks.{b}.attn1.to_q",
+                out_features=64,
+                in_features=64,
+                block_idx=b,
+                shared_input_group=f"b{b}.qkv",
+            ),
+            LayerDescriptor(
+                name=f"transformer_blocks.{b}.attn1.to_k",
+                out_features=64,
+                in_features=64,
+                block_idx=b,
+                shared_input_group=f"b{b}.qkv",
+            ),
+            LayerDescriptor(
+                name=f"transformer_blocks.{b}.attn1.to_out.0",
+                out_features=64,
+                in_features=64,
+                block_idx=b,
+            ),
+        ]
+
+    # Simulate CUDA available with room for exactly 2 blocks of Hessian (~32 KiB each for 2x 64x64 f32)
+    per_blk_b = 2 * 4 * 64 * 64
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda *_a, **_kw: (per_blk_b * 2 + 1024, per_blk_b * 8))
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+
+    collector = GenericBlockHessianCollector(
+        mod,
+        by_block,
+        max_vram_gib=16.0,
+        max_ram_gib=8.0,
+        blocks_per_pass=4,
+        vram_reserve_bytes=0,
+        gpu_blocks_cap=2,
+    )
+    devs = collector._assign_block_devices([0, 1, 2, 3])
+    assert devs == {0: "cuda", 1: "cuda", 2: "cpu", 3: "cpu"}
+
+    # Simulate CUDA OOM on HessianAccumulator init with device="cuda" -> falls back cleanly to CPU with exact parity
+    orig_init = quantize_calibrate.HessianAccumulator.__init__
+
+    def _oom_on_cuda(self, in_features: int, *, device: str = "cuda", chunk_size: int = 4096, allow_gpu_gram: bool = True):
+        if device == "cuda":
+            raise torch.cuda.OutOfMemoryError("injected CUDA OOM for HessianAccumulator")
+        return orig_init(self, in_features, device=device, chunk_size=chunk_size, allow_gpu_gram=allow_gpu_gram)
+
+    monkeypatch.setattr(quantize_calibrate.HessianAccumulator, "__init__", _oom_on_cuda)
+
+    x = torch.randn((2, 16, 64), dtype=torch.float32)
+    ref_dir = tmp_path / "hess_ref"
+    hyb_dir = tmp_path / "hess_hyb"
+    GenericBlockHessianCollector(mod, by_block, max_vram_gib=0.0, max_ram_gib=8.0, blocks_per_pass=4, force_cpu_accum=True).collect_chunks(
+        lambda: mod(x), ref_dir
+    )
+    rep = collector.collect_chunks(lambda: mod(x), hyb_dir)
+    assert rep["strategy"] == "multipass"
+    assert rep["gpu_blocks_total"] == 0
+    assert rep["ram_blocks_total"] == 4
+    for b in range(4):
+        hr = load_block_hessians(ref_dir / f"block_{b:02d}_hess.pt")
+        hg = load_block_hessians(hyb_dir / f"block_{b:02d}_hess.pt")
+        for ln in hr:
+            assert torch.allclose(hg[ln].matrix, hr[ln].matrix, atol=1e-6, rtol=1e-5)
+
+
+def test_sequential_replay_ltxav_inplace_partial_and_sanitization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import types
+    import safetensors
+    import torch
+    import torch.nn as nn
+    from safetensors.torch import save_file
+
+    from orbit_x2v.comfy_bridge.nvme_calibration import (
+        CheckpointTensorIndex,
+        _make_meta_placeholder,
+        _resolve_owner_and_attr,
+        _set_leaf_tensor,
+    )
+    from orbit_x2v.comfy_bridge.quantize_calibrate import (
+        GenericBlockHessianCollector,
+        _SequentialIneligibleError,
+        _run_nvme_sequential_replay,
+        _sanitize_transformer_options,
+        load_block_hessians,
+    )
+    from orbit_x2v.quantize.contracts import LayerDescriptor
+    from orbit_x2v.quantize.writer import SafetensorsStreamReader
+
+    monkeypatch.setattr(
+        safetensors,
+        "safe_open",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("Sequential replay must never call safetensors.safe_open")),
+    )
+
+    class CompressedTimestep:
+        __slots__ = ("data", "patches_per_frame")
+
+        def __init__(self, tensor: torch.Tensor, patches_per_frame: int, per_frame: bool = False) -> None:
+            self.data = tensor
+            self.patches_per_frame = patches_per_frame
+
+    class _AVBlock(nn.Module):
+        def __init__(self, vdim: int = 32, adim: int = 16) -> None:
+            super().__init__()
+            self.v_proj = nn.Linear(vdim, vdim, bias=False)
+            self.a_proj = nn.Linear(adim, adim, bias=False)
+
+        def forward(
+            self,
+            x: tuple[torch.Tensor, torch.Tensor],
+            v_timestep: Any = None,
+            transformer_options: dict[str, Any] | None = None,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            vx, ax = x
+            ts_bias = v_timestep.data.mean() if v_timestep is not None else 0.0
+            opt_scale = 1.0 + 0.01 * float((transformer_options or {}).get("block_index", 0))
+            # Mutate inputs in-place exactly like ComfyUI BasicAVTransformerBlock
+            vx.add_(self.v_proj(vx) * opt_scale + ts_bias)
+            ax.add_(self.a_proj(ax) * opt_scale)
+            return vx, ax
+
+    class _AVModel(nn.Module):
+        def __init__(self, n_blocks: int = 4, vdim: int = 32, adim: int = 16) -> None:
+            super().__init__()
+            self.in_v = nn.Linear(vdim, vdim, bias=False)
+            self.in_a = nn.Linear(adim, adim, bias=False)
+            self.transformer_blocks = nn.ModuleList([_AVBlock(vdim, adim) for _ in range(n_blocks)])
+
+        def forward(self, vx: torch.Tensor, ax: torch.Tensor, ts_t: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            vx = self.in_v(vx)
+            ax = self.in_a(ax)
+            v_ts = CompressedTimestep(ts_t, patches_per_frame=2, per_frame=True)
+            for i, blk in enumerate(self.transformer_blocks):
+                vx, ax = blk(
+                    (vx, ax),
+                    v_timestep=v_ts,
+                    transformer_options={"block_index": i, "run_vx": True, "cb": lambda: None},
+                )
+            return vx, ax
+
+    # Sanitization rejections
+    with pytest.raises(_SequentialIneligibleError, match="patches_replace"):
+        _sanitize_transformer_options({"patches_replace": {"dit": {("double_block", 0): object()}}})
+    with pytest.raises(_SequentialIneligibleError, match="double_block"):
+        _sanitize_transformer_options({"patches": {"double_block": [object()]}})
+    with pytest.raises(_SequentialIneligibleError, match="stg_self_attn_blocks"):
+        _sanitize_transformer_options({"stg_self_attn_blocks": (0, 2)})
+    cleaned = _sanitize_transformer_options({"block_index": 3, "run_vx": True, "cb": lambda: None})
+    assert cleaned == {"block_index": 3, "run_vx": True}
+
+    torch.manual_seed(19)
+    ref_model = _AVModel(n_blocks=4, vdim=32, adim=16).eval()
+    ckpt_p = tmp_path / "av_4blk.safetensors"
+    save_file({k: v.detach().cpu().contiguous() for k, v in ref_model.state_dict().items()}, str(ckpt_p))
+
+    samples = [
+        (torch.randn((1, 8, 32)), torch.randn((1, 6, 16)), torch.randn((1, 4, 32)) * 0.1)
+        for _ in range(3)
+    ]
+
+    by_block: dict[int, list[LayerDescriptor]] = {}
+    for b in range(4):
+        by_block[b] = [
+            LayerDescriptor(name=f"transformer_blocks.{b}.v_proj", out_features=32, in_features=32, block_idx=b),
+            LayerDescriptor(name=f"transformer_blocks.{b}.a_proj", out_features=16, in_features=16, block_idx=b),
+        ]
+
+    def _run_ref() -> None:
+        for vx, ax, ts_t in samples:
+            ref_model(vx.clone(), ax.clone(), ts_t.clone())
+
+    ref_hdir = tmp_path / "hess_ref"
+    GenericBlockHessianCollector(
+        ref_model, by_block, max_vram_gib=0.0, max_ram_gib=8.0, blocks_per_pass=4, force_cpu_accum=True
+    ).collect_chunks(_run_ref, ref_hdir)
+
+    def _make_meta_mp(reader: SafetensorsStreamReader):
+        mm_dm = _AVModel(n_blocks=4, vdim=32, adim=16).eval()
+        idx = CheckpointTensorIndex(reader)
+        for e in idx.resident_tensors:
+            owner, attr, is_p = _resolve_owner_and_attr(mm_dm, e.model_key)
+            t = torch.empty(e.shape, dtype=e.dtype, device="cpu")
+            reader.read_tensor_into(e.file_key, t)
+            _set_leaf_tensor(owner, attr, t, is_param=is_p)
+        for b_ents in idx.streamed_blocks.values():
+            for e in b_ents:
+                owner, attr, is_p = _resolve_owner_and_attr(mm_dm, e.model_key)
+                _set_leaf_tensor(owner, attr, _make_meta_placeholder(e), is_param=is_p)
+        mp = types.SimpleNamespace(
+            model=types.SimpleNamespace(diffusion_model=mm_dm),
+            model_options={},
+            is_dynamic=lambda: False,
+        )
+        return mp, mm_dm, idx
+
+    # 1) Full sequential replay (missing=[0, 1, 2, 3])
+    full_hdir = tmp_path / "hess_seq_full"
+    full_hdir.mkdir()
+    with SafetensorsStreamReader(ckpt_p) as reader:
+        mp, dm, idx = _make_meta_mp(reader)
+        rep = _run_nvme_sequential_replay(
+            mp=mp,
+            dm=dm,
+            nvme_index=idx,
+            by_block=by_block,
+            block_ids=[0, 1, 2, 3],
+            missing_blocks=[0, 1, 2, 3],
+            hess_dir=full_hdir,
+            forward_fn=lambda: [dm(vx.clone(), ax.clone(), ts_t.clone()) for vx, ax, ts_t in samples],
+            exec_dev=torch.device("cpu"),
+            prefetch_n=1,
+            max_vram_gib=0.0,
+            max_ram_gib=8.0,
+            stage1_pinned_vram_bytes=0,
+            compressed_ts_cls=CompressedTimestep,
+        )
+    assert rep["strategy"] == "sequential"
+    assert rep["passes"] == 1
+    assert rep["misses"] == 4
+    assert rep["n_samples"] == 3
+    assert rep["state_store"]["mode"] == "ram"
+    assert rep["state_store"]["disk_write_gib"] == 0.0
+    assert not list(full_hdir.glob(".orbit_seq_states_*"))
+    for b in range(4):
+        hr = load_block_hessians(ref_hdir / f"block_{b:02d}_hess.pt")
+        hg = load_block_hessians(full_hdir / f"block_{b:02d}_hess.pt")
+        for ln in hr:
+            assert torch.allclose(hg[ln].matrix, hr[ln].matrix, atol=1e-6, rtol=1e-5)
+
+    # 2) Partial cache resume: pre-cache block 0 and block 2 with sentinel, verify missing=[1, 3]
+    part_hdir = tmp_path / "hess_seq_partial"
+    part_hdir.mkdir()
+    sentinel_0 = b"sentinel-block-0"
+    sentinel_2 = b"sentinel-block-2"
+    (part_hdir / "block_00_hess.pt").write_bytes(sentinel_0)
+    (part_hdir / "block_02_hess.pt").write_bytes(sentinel_2)
+    with SafetensorsStreamReader(ckpt_p) as reader:
+        mp, dm, idx = _make_meta_mp(reader)
+        rep_p = _run_nvme_sequential_replay(
+            mp=mp,
+            dm=dm,
+            nvme_index=idx,
+            by_block=by_block,
+            block_ids=[0, 1, 2, 3],
+            missing_blocks=[1, 3],
+            hess_dir=part_hdir,
+            forward_fn=lambda: [dm(vx.clone(), ax.clone(), ts_t.clone()) for vx, ax, ts_t in samples],
+            exec_dev=torch.device("cpu"),
+            prefetch_n=0,
+            max_vram_gib=0.0,
+            max_ram_gib=8.0,
+            stage1_pinned_vram_bytes=0,
+            compressed_ts_cls=CompressedTimestep,
+        )
+    assert rep_p["hits"] == 2
+    assert rep_p["misses"] == 2
+    assert rep_p["passes"] == 1
+    assert (part_hdir / "block_00_hess.pt").read_bytes() == sentinel_0
+    assert (part_hdir / "block_02_hess.pt").read_bytes() == sentinel_2
+    assert not list(part_hdir.glob(".orbit_seq_states_*"))
+    for b in (1, 3):
+        hr = load_block_hessians(ref_hdir / f"block_{b:02d}_hess.pt")
+        hg = load_block_hessians(part_hdir / f"block_{b:02d}_hess.pt")
+        for ln in hr:
+            assert torch.allclose(hg[ln].matrix, hr[ln].matrix, atol=1e-6, rtol=1e-5)
+
+
+def test_cli_calibration_strategy_flag(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    from orbit_x2v import cli
+
+    captured: dict[str, Any] = {}
+
+    def _fake_run(*_a, **kw):
+        captured.update(kw)
+        return {"ok": True}
+
+    monkeypatch.setattr("orbit_x2v.quantize.profiles.discover_model_layers", lambda _h: ("ltx2", "", []))
+    monkeypatch.setattr("orbit_x2v.quantize.streaming.read_safetensors_header_cpu", lambda _p: ({}, {}))
+    monkeypatch.setattr("orbit_x2v.comfy_bridge.quantize_calibrate.run_generic_streaming_ldlq", _fake_run)
+
+    for mode in ("auto", "multipass", "sequential"):
+        captured.clear()
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "orbit-x2v",
+                "quantize",
+                "run",
+                "src.safetensors",
+                "-o",
+                "out.safetensors",
+                "--solver",
+                "convrot_ldlq",
+                "--calib-dir",
+                "calib",
+                "--calibration-loading",
+                "nvme",
+                "--calibration-strategy",
+                mode,
+            ],
+        )
+        cli.main()
+        assert captured["calibration_strategy"] == mode

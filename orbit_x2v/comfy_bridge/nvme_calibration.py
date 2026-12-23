@@ -14,8 +14,10 @@ import logging
 import os
 import queue
 import re
+import secrets
 import shutil
 import sys
+import tempfile
 import threading
 import time
 from concurrent.futures import Future
@@ -38,6 +40,7 @@ _BLOCK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 _QUANT_MARKERS = (".comfy_quant", ".weight_s_rel", ".weight_s_channel", ".weight_scale")
 _MIN_TIER3_HEADROOM_BYTES = int(5.5 * (1024**3))  # Python/ComfyUI + activations + finalize + reserve
+_MIN_VRAM_HEADROOM_BYTES = int(2.5 * (1024**3))  # activation + SDPA + allocator reserve
 
 
 @dataclass(frozen=True)
@@ -247,6 +250,118 @@ def compute_tier3_blocks_per_pass(
     return max(1, min(len(block_ids), int(usable // max_blk_hess)))
 
 
+def plan_tier3_calibration_budget(
+    by_block: dict[int, list[Any]],
+    block_ids: list[int],
+    *,
+    max_ram_gib: float,
+    max_vram_gib: float,
+    free_vram_bytes: int,
+    resident_bytes: int,
+    max_block_bytes: int,
+    prefetch: int,
+    requested: int,
+    estimate_block_hess_bytes_fn: Any,
+    sequential_capture: bool = False,
+    vram_headroom_bytes: int = _MIN_VRAM_HEADROOM_BYTES,
+    state_ram_reserve_bytes: int = 2 << 30,
+) -> dict[str, Any]:
+    """Jointly plan host RAM and GPU VRAM budgets for NVMe Tier-3 calibration."""
+    n_staging = 2 if int(prefetch) > 0 else 1
+    fixed_ram = int(resident_bytes) + n_staging * int(max_block_bytes) + _MIN_TIER3_HEADROOM_BYTES
+    live_avail = int(psutil.virtual_memory().available)
+    ram_budget = min(live_avail, int(float(max_ram_gib) * (1024**3)))
+    usable_ram = max(0, ram_budget - fixed_ram)
+    max_blk_hess = max((int(estimate_block_hess_bytes_fn(by_block[b])) for b in block_ids), default=0)
+    ram_bpp = (usable_ram // max_blk_hess) if max_blk_hess > 0 else len(block_ids)
+
+    if int(free_vram_bytes) <= 0 or float(max_vram_gib) < 0.25:
+        vram_cap = 0
+    else:
+        vram_cap = min(int(free_vram_bytes), int(float(max_vram_gib) * (1024**3)))
+    vram_reserve = int(max_block_bytes) + int(vram_headroom_bytes)
+    spare_vram = max(0, vram_cap - vram_reserve)
+
+    n = len(block_ids)
+    if sequential_capture:
+        pinned_ram_bytes = max(0, usable_ram - int(state_ram_reserve_bytes))
+        return {
+            "ram_bpp": int(ram_bpp),
+            "max_gpu_bpp": 0,
+            "gpu_bpp": 0,
+            "ram_bpp_used": 0,
+            "total_bpp": 0,
+            "projected_passes": 1 if n > 0 else 0,
+            "pinned_vram_bytes": int(spare_vram),
+            "pinned_ram_bytes": int(pinned_ram_bytes),
+            "spare_vram_bytes": int(spare_vram),
+            "vram_reserve_bytes": int(vram_reserve),
+            "max_blk_hess_bytes": int(max_blk_hess),
+        }
+
+    max_gpu_bpp = (spare_vram // max_blk_hess) if max_blk_hess > 0 else 0
+    if int(requested) > 0:
+        req = min(int(requested), n)
+        if req > int(ram_bpp) + int(max_gpu_bpp):
+            raise MemoryError(
+                f"Unsafe --blocks-per-pass={req} for NVMe Tier-3 calibration: "
+                f"RAM fits {int(ram_bpp)} blocks, VRAM fits {int(max_gpu_bpp)} blocks "
+                f"(per_block_hess={max_blk_hess / (1024**3):.2f} GiB, "
+                f"ram_budget={ram_budget / (1024**3):.2f} GiB, "
+                f"spare_vram={spare_vram / (1024**3):.2f} GiB)"
+            )
+        ram_bpp_used = min(req, int(ram_bpp))
+        gpu_bpp = max(0, req - ram_bpp_used)
+        total_bpp = req
+    elif n == 0:
+        ram_bpp_used = 0
+        gpu_bpp = 0
+        total_bpp = 0
+    else:
+        max_total = int(ram_bpp) + int(max_gpu_bpp)
+        if max_total < 1:
+            raise MemoryError(
+                f"Insufficient host RAM/VRAM for NVMe Tier-3 calibration: need at least "
+                f"1 block Hessian ({max_blk_hess / (1024**3):.2f} GiB), "
+                f"usable_ram={usable_ram / (1024**3):.2f} GiB (live_avail={live_avail / (1024**3):.2f} GiB), "
+                f"spare_vram={spare_vram / (1024**3):.2f} GiB"
+            )
+        min_passes = max(1, (n + max_total - 1) // max_total)
+        target_bpp = max(1, (n + min_passes - 1) // min_passes)
+        gpu_bpp = max(0, min(int(max_gpu_bpp), target_bpp - int(ram_bpp)))
+        ram_bpp_used = min(int(ram_bpp), target_bpp - gpu_bpp)
+        total_bpp = min(n, ram_bpp_used + gpu_bpp)
+
+    pinned_vram_bytes = max(0, spare_vram - int(gpu_bpp) * max_blk_hess)
+    pinned_ram_bytes = max(0, usable_ram - int(ram_bpp_used) * max_blk_hess)
+    projected_passes = max(1, (n + total_bpp - 1) // total_bpp) if (n > 0 and total_bpp > 0) else 0
+    return {
+        "ram_bpp": int(ram_bpp),
+        "max_gpu_bpp": int(max_gpu_bpp),
+        "gpu_bpp": int(gpu_bpp),
+        "ram_bpp_used": int(ram_bpp_used),
+        "total_bpp": int(total_bpp),
+        "projected_passes": int(projected_passes),
+        "pinned_vram_bytes": int(pinned_vram_bytes),
+        "pinned_ram_bytes": int(pinned_ram_bytes),
+        "spare_vram_bytes": int(spare_vram),
+        "vram_reserve_bytes": int(vram_reserve),
+        "max_blk_hess_bytes": int(max_blk_hess),
+    }
+
+
+def is_sequential_replay_eligible(index: CheckpointTensorIndex) -> tuple[bool, str]:
+    """Return ``(eligible, reason_or_kind)`` for single-pass sequential block replay."""
+    if len(index.streamed_blocks) < 2:
+        return False, "fewer than 2 streamed blocks"
+    kinds = {e.kind for ents in index.streamed_blocks.values() for e in ents}
+    if len(kinds) != 1:
+        return False, f"heterogeneous block kinds: {sorted(kinds)}"
+    if sorted(index.streamed_blocks) != list(range(len(index.streamed_blocks))):
+        return False, "non-contiguous block indices"
+    return True, next(iter(kinds))
+
+
 def _resolve_owner_and_attr(root: Any, model_key: str) -> tuple[Any, str, bool]:
     """Return ``(parent_module, attr_name, is_param)`` for ``model_key`` on ``root``."""
     parts = model_key.split(".")
@@ -292,7 +407,13 @@ class _HostBlockSlot:
         self.compute_event: Any = None
 
 
-def _unpack_slot_entries(slot: _HostBlockSlot, *, device: Any, non_blocking: bool = False) -> list[tuple[BlockTensorEntry, Any]]:
+def _unpack_slot_entries(
+    slot: _HostBlockSlot,
+    *,
+    device: Any,
+    non_blocking: bool = False,
+    clone_on_cpu: bool = False,
+) -> list[tuple[BlockTensorEntry, Any]]:
     import torch
 
     out: list[tuple[BlockTensorEntry, Any]] = []
@@ -301,6 +422,8 @@ def _unpack_slot_entries(slot: _HostBlockSlot, *, device: Any, non_blocking: boo
         span_t = slot.buf[pos : pos + sp.nbytes]
         if device.type == "cuda":
             span_t = span_t.to(device=device, non_blocking=non_blocking)
+        elif clone_on_cpu:
+            span_t = span_t.clone()
         for rel_off, entry in sp.items:
             if entry.nbytes == 0:
                 t = torch.empty(entry.shape, dtype=entry.dtype, device=device)
@@ -315,7 +438,7 @@ def _unpack_slot_entries(slot: _HostBlockSlot, *, device: Any, non_blocking: boo
 
 
 class NVMeBlockStreamer:
-    """Zero-mmap per-block NVMe streamer for ComfyUI calibration (sync or 1-block prefetch)."""
+    """Zero-mmap 3-tier block streamer (Tier-1 VRAM pin, Tier-2 Host RAM cache, Tier-3 SSD stream)."""
 
     def __init__(
         self,
@@ -324,6 +447,8 @@ class NVMeBlockStreamer:
         *,
         device: Any,
         prefetch: int = 0,
+        pinned_vram_bytes: int = 0,
+        pinned_ram_bytes: int = 0,
     ) -> None:
         import torch
 
@@ -346,6 +471,36 @@ class NVMeBlockStreamer:
                 b_list.append((owner, attr, is_p, e))
                 self._entry_to_binding[e.model_key] = (owner, attr, is_p)
             self._bindings[b_idx] = b_list
+
+        # Tier-1: greedy prefix block pinning within caller-supplied VRAM budget.
+        self._pinned_blocks: set[int] = set()
+        self._pinned_loaded: set[int] = set()
+        self.pinned_bytes = 0
+        pin_cap = max(0, int(pinned_vram_bytes))
+        if pin_cap > 0:
+            used_pin = 0
+            for b_idx in self.ordered_blocks:
+                blk_b = sum(int(e.nbytes) for e in index.streamed_blocks[b_idx])
+                if used_pin + blk_b <= pin_cap:
+                    self._pinned_blocks.add(b_idx)
+                    used_pin += blk_b
+            self.pinned_bytes = used_pin
+
+        # Tier-2: greedy host-RAM block cache for remaining blocks before falling back to Tier-3 SSD.
+        self._ram_cached_blocks: set[int] = set()
+        self._ram_cache: dict[int, list[tuple[BlockTensorEntry, Any]]] = {}
+        self.ram_cached_bytes = 0
+        ram_pin_cap = max(0, int(pinned_ram_bytes))
+        if ram_pin_cap > 0:
+            used_ram = 0
+            for b_idx in self.ordered_blocks:
+                if b_idx in self._pinned_blocks:
+                    continue
+                blk_b = sum(int(e.nbytes) for e in index.streamed_blocks[b_idx])
+                if used_ram + blk_b <= ram_pin_cap:
+                    self._ram_cached_blocks.add(b_idx)
+                    used_ram += blk_b
+            self.ram_cached_bytes = used_ram
 
         # Stats
         self._stats_lock = threading.Lock()
@@ -415,14 +570,87 @@ class NVMeBlockStreamer:
         for owner, attr, is_p, entry in self._bindings[b_idx]:
             _set_leaf_tensor(owner, attr, _make_meta_placeholder(entry), is_param=is_p)
 
+    def _next_unpinned_block(self, b_idx: int) -> int | None:
+        n = len(self.ordered_blocks)
+        if n == 0:
+            return None
+        try:
+            start = self.ordered_blocks.index(b_idx)
+        except ValueError:
+            return None
+        for step in range(1, n + 1):
+            cand = self.ordered_blocks[(start + step) % n]
+            if cand not in self._pinned_loaded and cand not in self._ram_cache:
+                return cand
+        return None
+
+    def _copy_ram_cached_to_device(self, b_idx: int) -> list[tuple[BlockTensorEntry, Any]]:
+        import torch
+
+        cached = self._ram_cache[b_idx]
+        if self.device.type != "cuda":
+            return cached
+        if self._h2d_stream is not None and self.prefetch > 0:
+            with torch.cuda.stream(self._h2d_stream):
+                moved = [(e, t.to(device=self.device, non_blocking=True)) for e, t in cached]
+                ev = torch.cuda.Event()
+                ev.record(self._h2d_stream)
+                self._slots[self._active_slot_idx].h2d_event = ev
+            torch.cuda.current_stream(self.device).wait_event(ev)
+            return moved
+        return [(e, t.to(device=self.device, non_blocking=False)) for e, t in cached]
+
+    def load_block_sync(self, b_idx: int) -> None:
+        if not self._slots:
+            self._slots = [_HostBlockSlot(self.index.max_block_bytes, pin_memory=False)]
+        slot = self._slots[0]
+        self._read_block_into_slot(b_idx, slot)
+        tensors = _unpack_slot_entries(slot, device=self.device, non_blocking=False, clone_on_cpu=False)
+        self._bind_block_tensors(b_idx, tensors)
+
+    def release_block_sync(self, b_idx: int) -> None:
+        self._release_block(b_idx)
+        self._pinned_loaded.discard(b_idx)
+
+    def unpin_all(self) -> None:
+        for b_idx in list(self._pinned_loaded):
+            self._release_block(b_idx)
+        self._pinned_loaded.clear()
+
     def _on_pre_block(self, b_idx: int) -> None:
         import torch
+
+        # Fast path 1: Tier-1 VRAM pinned block.
+        if b_idx in self._pinned_loaded:
+            return
+        # Fast path 2: Tier-2 Host-RAM cached block (zero SSD read).
+        if b_idx in self._ram_cache:
+            tensors = self._copy_ram_cached_to_device(b_idx)
+            self._bind_block_tensors(b_idx, tensors)
+            if self.prefetch > 0 and self._pending_future is None:
+                nxt_b = self._next_unpinned_block(b_idx)
+                if nxt_b is not None:
+                    nxt_s = 1 - self._active_slot_idx
+                    if self._slots[nxt_s].h2d_event is not None:
+                        self._slots[nxt_s].h2d_event.synchronize()
+                    self._schedule_prefetch(nxt_b, nxt_s)
+            return
+
+        is_pin = b_idx in self._pinned_blocks
+        is_ram_cache = b_idx in self._ram_cached_blocks
 
         if self.prefetch == 0:
             slot = self._slots[0]
             self._read_block_into_slot(b_idx, slot)
-            tensors = _unpack_slot_entries(slot, device=self.device, non_blocking=False)
+            if is_ram_cache:
+                cpu_tensors = _unpack_slot_entries(slot, device=torch.device("cpu"), non_blocking=False, clone_on_cpu=True)
+                self._ram_cache[b_idx] = cpu_tensors
+                tensors = self._copy_ram_cached_to_device(b_idx)
+            else:
+                tensors = _unpack_slot_entries(slot, device=self.device, non_blocking=False, clone_on_cpu=is_pin)
             self._bind_block_tensors(b_idx, tensors)
+            if is_pin:
+                self._pinned_loaded.add(b_idx)
             return
 
         # Double-buffered path: wait for pending prefetch if it matches, else read synchronously.
@@ -445,28 +673,38 @@ class NVMeBlockStreamer:
             self._read_block_into_slot(b_idx, slot)
 
         cur_slot = self._slots[cur_slot_idx]
-        if self.device.type == "cuda" and self._h2d_stream is not None:
+        if is_ram_cache:
+            cpu_tensors = _unpack_slot_entries(cur_slot, device=torch.device("cpu"), non_blocking=False, clone_on_cpu=True)
+            self._ram_cache[b_idx] = cpu_tensors
+            self._active_slot_idx = cur_slot_idx
+            tensors = self._copy_ram_cached_to_device(b_idx)
+        elif self.device.type == "cuda" and self._h2d_stream is not None:
             with torch.cuda.stream(self._h2d_stream):
-                tensors = _unpack_slot_entries(cur_slot, device=self.device, non_blocking=True)
+                tensors = _unpack_slot_entries(cur_slot, device=self.device, non_blocking=True, clone_on_cpu=is_pin)
                 ev = torch.cuda.Event()
                 ev.record(self._h2d_stream)
                 cur_slot.h2d_event = ev
             torch.cuda.current_stream(self.device).wait_event(ev)
         else:
-            tensors = _unpack_slot_entries(cur_slot, device=self.device, non_blocking=False)
+            tensors = _unpack_slot_entries(cur_slot, device=self.device, non_blocking=False, clone_on_cpu=is_pin)
         self._bind_block_tensors(b_idx, tensors)
+        if is_pin:
+            self._pinned_loaded.add(b_idx)
 
-        # Schedule lookahead for next block into the alternating slot after its H2D finished.
-        nxt_b = self._next_map[b_idx]
+        # Schedule lookahead for next uncached Tier-3 block into the alternating slot after its H2D finished.
+        nxt_b = self._next_unpinned_block(b_idx)
         nxt_s = 1 - cur_slot_idx
-        if self._slots[nxt_s].h2d_event is not None:
-            self._slots[nxt_s].h2d_event.synchronize()
         self._active_slot_idx = cur_slot_idx
-        self._schedule_prefetch(nxt_b, nxt_s)
+        if nxt_b is not None:
+            if self._slots[nxt_s].h2d_event is not None:
+                self._slots[nxt_s].h2d_event.synchronize()
+            self._schedule_prefetch(nxt_b, nxt_s)
 
     def _on_post_block(self, b_idx: int) -> None:
         import torch
 
+        if b_idx in self._pinned_loaded:
+            return
         # Ensure GPU compute using this block's storage completes before freeing/reusing tensors.
         if self.device.type == "cuda" and self.prefetch > 0:
             ev = torch.cuda.Event()
@@ -519,6 +757,8 @@ class NVMeBlockStreamer:
                 self._release_block(b_idx)
             except Exception:
                 pass
+        self._pinned_loaded.clear()
+        self._ram_cache.clear()
         self._slots.clear()
 
     def stats(self) -> dict[str, Any]:
@@ -532,6 +772,12 @@ class NVMeBlockStreamer:
             "io_s": round(io_s, 3),
             "n_block_loads": nb,
             "prefetch": int(self.prefetch),
+            "pinned_blocks": len(self._pinned_blocks),
+            "pinned_bytes": int(self.pinned_bytes),
+            "pinned_gib": round(self.pinned_bytes / (1024**3), 3),
+            "ram_cached_blocks": len(self._ram_cached_blocks),
+            "ram_cached_bytes": int(self.ram_cached_bytes),
+            "ram_cached_gib": round(self.ram_cached_bytes / (1024**3), 3),
         }
 
 
@@ -596,12 +842,16 @@ def build_nvme_calibration_model(
         resident_keys: set[str] = set()
         for e in index.resident_tensors:
             owner, attr, is_p = _resolve_owner_and_attr(dm, e.model_key)
+            cur = getattr(owner, attr, None)
             if e.nbytes == 0:
                 t = torch.empty(e.shape, dtype=e.dtype, device=exec_dev)
             else:
                 buf = torch.empty(e.shape, dtype=e.dtype, device="cpu")
                 reader.read_tensor_into(e.file_key, buf, fadvise_dontneed=True)
                 t = buf.to(device=exec_dev) if exec_dev.type == "cuda" else buf
+            # Match ComfyUI load_state_dict copy_() semantics (e.g. MiniMax-H3 patch_proj expects F32).
+            if isinstance(cur, torch.Tensor) and cur.is_floating_point() and t.is_floating_point() and cur.dtype != t.dtype:
+                t = t.to(dtype=cur.dtype)
             _set_leaf_tensor(owner, attr, t, is_param=is_p)
             resident_keys.add(e.model_key)
 
@@ -647,7 +897,11 @@ def calibration_patcher_context(
     """Scope static ModelPatcher ownership so ComfyUI never reloads/evicts meta placeholders."""
     if getattr(mp, "is_dynamic", lambda: False)():
         raise RuntimeError("NVMe Tier-3 calibration requires a static ModelPatcher")
-    resident = int(streamer.index.resident_bytes) + int(streamer.index.max_block_bytes)
+    resident = (
+        int(streamer.index.resident_bytes)
+        + int(streamer.index.max_block_bytes)
+        + int(getattr(streamer, "pinned_bytes", 0))
+    )
 
     def _load_objects_only(*_a: Any, **_kw: Any) -> int:
         patch = getattr(mp, "patch_model", None)
@@ -697,6 +951,130 @@ def calibration_patcher_context(
                 vars(mp).pop(k, None)
             else:
                 vars(mp)[k] = v
+
+
+def _tensor_nbytes(obj: Any) -> int:
+    import torch
+
+    if isinstance(obj, torch.Tensor):
+        return int(obj.numel()) * int(obj.element_size())
+    if type(obj).__name__ == "CompressedTimestep" and hasattr(obj, "data"):
+        return _tensor_nbytes(obj.data)
+    if isinstance(obj, (list, tuple)):
+        return sum(_tensor_nbytes(x) for x in obj)
+    if isinstance(obj, dict):
+        return sum(_tensor_nbytes(v) for v in obj.values())
+    return 0
+
+
+class BoundedStateStore:
+    """RAM-first intermediate state store that spills atomically to disk only when RAM is tight."""
+
+    def __init__(
+        self,
+        spill_parent: Path | str,
+        *,
+        max_ram_gib: float,
+        weights_only: bool = True,
+        ram_fraction: float = 0.45,
+        min_live_avail_gib: float = 5.0,
+        prefix: str = ".orbit_state_spill_",
+    ) -> None:
+        self.spill_parent = Path(spill_parent)
+        self.weights_only = bool(weights_only)
+        self.prefix = str(prefix)
+        self.min_live_avail_bytes = int(max(0.0, float(min_live_avail_gib)) * (1024**3))
+        live_avail = int(psutil.virtual_memory().available)
+        cap_by_cfg = int(max(0.0, float(max_ram_gib)) * float(ram_fraction) * (1024**3))
+        cap_by_live = max(0, live_avail - self.min_live_avail_bytes)
+        self.ram_budget_bytes = max(0, min(cap_by_cfg, cap_by_live))
+        self._ram: dict[str, tuple[Any, int]] = {}
+        self._disk: dict[str, Path] = {}
+        self._spill_dir: Path | None = None
+        self.ram_bytes = 0
+        self.ram_peak_bytes = 0
+        self.disk_write_bytes = 0
+        self.disk_spill_count = 0
+
+    def _ensure_spill_dir(self) -> Path:
+        if self._spill_dir is None:
+            self.spill_parent.mkdir(parents=True, exist_ok=True)
+            self._spill_dir = Path(tempfile.mkdtemp(prefix=self.prefix, dir=str(self.spill_parent)))
+        return self._spill_dir
+
+    def put(self, key: str, obj: Any) -> None:
+        import torch
+
+        obj_b = _tensor_nbytes(obj)
+        old_b = self._ram[key][1] if key in self._ram else 0
+        delta_b = obj_b - old_b
+        live_avail = int(psutil.virtual_memory().available)
+        fits_ram = (
+            (self.ram_bytes + delta_b <= self.ram_budget_bytes)
+            and (live_avail - max(0, delta_b) >= self.min_live_avail_bytes)
+        )
+        if fits_ram:
+            self._ram[key] = (obj, obj_b)
+            self.ram_bytes += delta_b
+            self.ram_peak_bytes = max(self.ram_peak_bytes, self.ram_bytes)
+            old_p = self._disk.pop(key, None)
+            if old_p is not None:
+                old_p.unlink(missing_ok=True)
+            return
+
+        if key in self._ram:
+            self._ram.pop(key)
+            self.ram_bytes -= old_b
+        sd = self._ensure_spill_dir()
+        dst = sd / f"{key}.pt"
+        tmp = sd / f".{key}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+        try:
+            torch.save(obj, tmp)
+            os.replace(tmp, dst)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
+        self._disk[key] = dst
+        self.disk_write_bytes += int(dst.stat().st_size)
+        self.disk_spill_count += 1
+
+    def get(self, key: str) -> Any:
+        import torch
+
+        if key in self._ram:
+            return self._ram[key][0]
+        return torch.load(self._disk[key], map_location="cpu", weights_only=self.weights_only)
+
+    def stats(self) -> dict[str, Any]:
+        if self.disk_spill_count == 0:
+            mode = "ram"
+        elif not self._ram:
+            mode = "disk"
+        else:
+            mode = "hybrid"
+        return {
+            "mode": mode,
+            "ram_items": len(self._ram),
+            "disk_items": len(self._disk),
+            "ram_peak_gib": round(self.ram_peak_bytes / (1024**3), 3),
+            "disk_write_gib": round(self.disk_write_bytes / (1024**3), 3),
+            "disk_spill_count": int(self.disk_spill_count),
+            "ram_budget_gib": round(self.ram_budget_bytes / (1024**3), 3),
+        }
+
+    def close(self) -> None:
+        self._ram.clear()
+        self._disk.clear()
+        self.ram_bytes = 0
+        if self._spill_dir is not None:
+            shutil.rmtree(self._spill_dir, ignore_errors=True)
+            self._spill_dir = None
+
+    def __enter__(self) -> "BoundedStateStore":
+        return self
+
+    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+        self.close()
 
 
 def preflight_hessian_cache_disk(hess_dir: Path, required_bytes: int) -> None:

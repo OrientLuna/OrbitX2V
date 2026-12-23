@@ -14,8 +14,10 @@ from __future__ import annotations
 import gc
 import hashlib
 import json
+import logging
 import os
 import secrets
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -189,6 +191,178 @@ def _dedup_block_groups(b_layers: list[LayerDescriptor]) -> tuple[dict[str, int]
     return group_k, layer_to_group
 
 
+class _SequentialIneligibleError(RuntimeError):
+    """Raised when a model's live block arguments cannot be replayed sequentially."""
+
+
+def _atomic_save_pt(path: Path, payload: Any) -> None:
+    import torch
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp")
+    try:
+        torch.save(payload, tmp)
+        os.replace(tmp, path)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _is_compressed_timestep(obj: Any) -> bool:
+    return (
+        type(obj).__name__ == "CompressedTimestep"
+        and hasattr(obj, "data")
+        and hasattr(obj, "patches_per_frame")
+    )
+
+
+def _serialize_state_obj(obj: Any) -> Any:
+    import torch
+
+    if obj is None or isinstance(obj, (bool, int, float, str)):
+        return obj
+    if isinstance(obj, torch.Tensor):
+        return obj.detach().to(device="cpu").clone()
+    if _is_compressed_timestep(obj):
+        return {
+            "__orbit_compressed_timestep__": True,
+            "data": obj.data.detach().to(device="cpu").clone(),
+            "patches_per_frame": int(obj.patches_per_frame),
+        }
+    if isinstance(obj, tuple):
+        return {"__orbit_tuple__": True, "items": [_serialize_state_obj(x) for x in obj]}
+    if isinstance(obj, list):
+        return [_serialize_state_obj(x) for x in obj]
+    if isinstance(obj, dict):
+        out: dict[Any, Any] = {}
+        for k, v in obj.items():
+            if not isinstance(k, (str, int, float, bool)):
+                raise _SequentialIneligibleError(
+                    f"Unsupported non-primitive dict key type in block state: {type(k).__name__}"
+                )
+            out[k] = _serialize_state_obj(v)
+        return out
+    raise _SequentialIneligibleError(
+        f"Unsupported non-serializable block argument type: {type(obj).__name__}"
+    )
+
+
+def _resolve_compressed_ts_cls(compressed_ts_cls: Any = None) -> Any:
+    if compressed_ts_cls is not None:
+        return compressed_ts_cls
+    try:
+        from comfy.ldm.lightricks.av_model import CompressedTimestep
+
+        return CompressedTimestep
+    except Exception as exc:
+        raise _SequentialIneligibleError(
+            f"CompressedTimestep class unavailable for deserialization: {exc}"
+        ) from exc
+
+
+def _deserialize_state_obj(obj: Any, device: Any, *, compressed_ts_cls: Any = None) -> Any:
+    import torch
+
+    if obj is None or isinstance(obj, (bool, int, float, str)):
+        return obj
+    if isinstance(obj, torch.Tensor):
+        return obj.to(device=device, non_blocking=False)
+    if isinstance(obj, dict):
+        if obj.get("__orbit_compressed_timestep__") is True and len(obj) == 3:
+            cls = _resolve_compressed_ts_cls(compressed_ts_cls)
+            data_t = obj["data"].to(device=device, non_blocking=False)
+            return cls(data_t, int(obj["patches_per_frame"]), per_frame=True)
+        if obj.get("__orbit_tuple__") is True and len(obj) == 2:
+            return tuple(
+                _deserialize_state_obj(x, device, compressed_ts_cls=compressed_ts_cls)
+                for x in obj["items"]
+            )
+        return {
+            k: _deserialize_state_obj(v, device, compressed_ts_cls=compressed_ts_cls)
+            for k, v in obj.items()
+        }
+    if isinstance(obj, list):
+        return [
+            _deserialize_state_obj(x, device, compressed_ts_cls=compressed_ts_cls)
+            for x in obj
+        ]
+    raise _SequentialIneligibleError(
+        f"Unexpected serialized state object type: {type(obj).__name__}"
+    )
+
+
+def _filter_serializable_value(obj: Any) -> tuple[bool, Any]:
+    import torch
+
+    if obj is None or isinstance(obj, (bool, int, float, str)):
+        return True, obj
+    if isinstance(obj, torch.Tensor) or _is_compressed_timestep(obj):
+        return True, obj
+    if isinstance(obj, tuple):
+        items = []
+        for x in obj:
+            ok, v = _filter_serializable_value(x)
+            if not ok:
+                return False, None
+            items.append(v)
+        return True, tuple(items)
+    if isinstance(obj, list):
+        items = []
+        for x in obj:
+            ok, v = _filter_serializable_value(x)
+            if not ok:
+                return False, None
+            items.append(v)
+        return True, items
+    if isinstance(obj, dict):
+        out: dict[Any, Any] = {}
+        for k, v in obj.items():
+            if not isinstance(k, (str, int, float, bool)):
+                continue
+            ok, fv = _filter_serializable_value(v)
+            if ok:
+                out[k] = fv
+        return True, out
+    return False, None
+
+
+def _sanitize_transformer_options(opts: Any) -> dict[str, Any]:
+    if opts is None:
+        return {}
+    if not isinstance(opts, dict):
+        raise _SequentialIneligibleError(
+            f"Unsupported transformer_options type: {type(opts).__name__}"
+        )
+    patches_replace = opts.get("patches_replace")
+    if isinstance(patches_replace, dict) and patches_replace.get("dit"):
+        raise _SequentialIneligibleError(
+            "transformer_options['patches_replace']['dit'] is non-empty; falling back to multi-pass"
+        )
+    patches = opts.get("patches")
+    if isinstance(patches, dict) and patches.get("double_block"):
+        raise _SequentialIneligibleError(
+            "transformer_options['patches']['double_block'] is non-empty; falling back to multi-pass"
+        )
+    if opts.get("stg_self_attn_blocks"):
+        raise _SequentialIneligibleError(
+            "transformer_options['stg_self_attn_blocks'] is non-empty; falling back to multi-pass"
+        )
+    _ok, cleaned = _filter_serializable_value(opts)
+    return cleaned if isinstance(cleaned, dict) else {}
+
+
+def _state_structure_sig(obj: Any) -> Any:
+    import torch
+
+    if isinstance(obj, torch.Tensor):
+        return "tensor"
+    if isinstance(obj, tuple) and obj and all(isinstance(x, torch.Tensor) for x in obj):
+        return ("tuple", len(obj))
+    if isinstance(obj, list) and obj and all(isinstance(x, torch.Tensor) for x in obj):
+        return ("list", len(obj))
+    return None
+
+
 def _estimate_block_hess_bytes(b_layers: list[LayerDescriptor]) -> int:
     group_k, _ = _dedup_block_groups(b_layers)
     return sum(4 * k * k for k in group_k.values())
@@ -226,6 +400,8 @@ class GenericBlockHessianCollector:
         blocks_per_pass: int = 0,
         chunk_size: int = 4096,
         force_cpu_accum: bool = False,
+        gpu_blocks_cap: int | None = None,
+        vram_reserve_bytes: int | None = None,
     ) -> None:
         self.model = model
         self.by_block = by_block
@@ -234,25 +410,43 @@ class GenericBlockHessianCollector:
         self.blocks_per_pass = int(blocks_per_pass)
         self.chunk_size = int(chunk_size)
         self.force_cpu_accum = bool(force_cpu_accum)
+        self.gpu_blocks_cap = None if gpu_blocks_cap is None else max(0, int(gpu_blocks_cap))
+        self.vram_reserve_bytes = None if vram_reserve_bytes is None else max(0, int(vram_reserve_bytes))
 
-    def _pick_chunk_device(self, chunk_bytes: int) -> str:
+    def _assign_block_devices(self, chunk_blocks: list[int]) -> dict[int, str]:
         import torch
 
-        if not self.force_cpu_accum and torch.cuda.is_available():
+        block_bytes = {b: _estimate_block_hess_bytes(self.by_block[b]) for b in chunk_blocks}
+        devs: dict[int, str] = {}
+        if not self.force_cpu_accum and torch.cuda.is_available() and self.max_vram_gib >= 0.25:
             free_vram, _ = torch.cuda.mem_get_info()
-            eff_vram_cap = min(int(self.max_vram_gib * (1024**3)), int(free_vram))
-            if chunk_bytes + (1536 << 20) <= eff_vram_cap:
-                return "cuda"
-        avail_ram = int(psutil.virtual_memory().available)
-        eff_ram_cap = min(avail_ram, int(self.max_ram_gib * (1024**3)))
-        need_ram = chunk_bytes + (1024 << 20)
-        if eff_ram_cap < need_ram:
-            raise MemoryError(
-                f"Insufficient memory for Hessian accumulator chunk: need {need_ram / (1024**3):.2f} GiB, "
-                f"effective host RAM budget {eff_ram_cap / (1024**3):.2f} GiB "
-                f"(live_avail={avail_ram / (1024**3):.2f} GiB, max_ram_gib={self.max_ram_gib:.2f})"
-            )
-        return "cpu"
+            reserve = self.vram_reserve_bytes if self.vram_reserve_bytes is not None else (1536 << 20)
+            gpu_budget = max(0, min(int(self.max_vram_gib * (1024**3)), int(free_vram)) - int(reserve))
+            used_gpu = 0
+            n_gpu = 0
+            for b_idx in chunk_blocks:
+                bb = block_bytes[b_idx]
+                cap_ok = (self.gpu_blocks_cap is None) or (n_gpu < self.gpu_blocks_cap)
+                if cap_ok and used_gpu + bb <= gpu_budget:
+                    devs[b_idx] = "cuda"
+                    used_gpu += bb
+                    n_gpu += 1
+        cpu_bytes = 0
+        for b_idx in chunk_blocks:
+            if b_idx not in devs:
+                devs[b_idx] = "cpu"
+                cpu_bytes += block_bytes[b_idx]
+        if cpu_bytes > 0:
+            avail_ram = int(psutil.virtual_memory().available)
+            eff_ram_cap = min(avail_ram, int(self.max_ram_gib * (1024**3)))
+            need_ram = cpu_bytes + (1024 << 20)
+            if eff_ram_cap < need_ram:
+                raise MemoryError(
+                    f"Insufficient memory for CPU Hessian accumulator chunk: need {need_ram / (1024**3):.2f} GiB, "
+                    f"effective host RAM budget {eff_ram_cap / (1024**3):.2f} GiB "
+                    f"(live_avail={avail_ram / (1024**3):.2f} GiB, max_ram_gib={self.max_ram_gib:.2f})"
+                )
+        return devs
 
     def collect_chunks(
         self,
@@ -270,7 +464,15 @@ class GenericBlockHessianCollector:
         missing = [b for b in ordered_blocks if not (hess_dir / f"block_{b:02d}_hess.pt").is_file()]
         hits = len(ordered_blocks) - len(missing)
         if not missing:
-            return {"hits": hits, "misses": 0, "passes": 0, "blocks_per_pass": 0}
+            return {
+                "strategy": "multipass",
+                "hits": hits,
+                "misses": 0,
+                "passes": 0,
+                "blocks_per_pass": 0,
+                "gpu_blocks_total": 0,
+                "ram_blocks_total": 0,
+            }
 
         bpp = _choose_blocks_per_pass(
             self.by_block,
@@ -280,10 +482,11 @@ class GenericBlockHessianCollector:
         )
         t0 = time.perf_counter()
         n_passes = 0
+        gpu_blocks_total = 0
+        ram_blocks_total = 0
         for i in range(0, len(missing), bpp):
             chunk_blocks = missing[i : i + bpp]
-            chunk_bytes = sum(_estimate_block_hess_bytes(self.by_block[b]) for b in chunk_blocks)
-            acc_dev = self._pick_chunk_device(chunk_bytes)
+            block_devs = self._assign_block_devices(chunk_blocks)
 
             accums: dict[tuple[int, str], HessianAccumulator] = {}
             l2g_by_block: dict[int, dict[str, str]] = {}
@@ -293,20 +496,56 @@ class GenericBlockHessianCollector:
                     b_layers = self.by_block[b_idx]
                     group_k, l2g = _dedup_block_groups(b_layers)
                     l2g_by_block[b_idx] = l2g
+                    seen_gid_order: list[tuple[str, str]] = []
                     seen_gid: set[str] = set()
                     for ld in b_layers:
                         gid = l2g[ld.name]
-                        if gid in seen_gid:
-                            continue
-                        seen_gid.add(gid)
-                        mod = self.model.get_submodule(ld.name)
-                        acc = HessianAccumulator(
-                            group_k[gid],
-                            device=acc_dev,
-                            chunk_size=self.chunk_size,
-                            allow_gpu_gram=(self.max_vram_gib >= 0.25),
-                        )
+                        if gid not in seen_gid:
+                            seen_gid.add(gid)
+                            seen_gid_order.append((gid, ld.name))
+
+                    dev_choice = block_devs[b_idx]
+                    b_accums: dict[str, HessianAccumulator] = {}
+                    try:
+                        for gid, _lname in seen_gid_order:
+                            b_accums[gid] = HessianAccumulator(
+                                group_k[gid],
+                                device=dev_choice,
+                                chunk_size=self.chunk_size,
+                                allow_gpu_gram=(self.max_vram_gib >= 0.25),
+                            )
+                    except torch.cuda.OutOfMemoryError:
+                        b_accums.clear()
+                        _cleanup_cuda()
+                        if dev_choice != "cuda":
+                            raise
+                        need_cpu = _estimate_block_hess_bytes(b_layers) + (1024 << 20)
+                        avail_ram = int(psutil.virtual_memory().available)
+                        eff_ram_cap = min(avail_ram, int(self.max_ram_gib * (1024**3)))
+                        if eff_ram_cap < need_cpu:
+                            raise MemoryError(
+                                f"CUDA OOM allocating Hessian for block {b_idx} and insufficient CPU RAM fallback: "
+                                f"need {need_cpu / (1024**3):.2f} GiB, budget {eff_ram_cap / (1024**3):.2f} GiB"
+                            )
+                        dev_choice = "cpu"
+                        block_devs[b_idx] = "cpu"
+                        for gid, _lname in seen_gid_order:
+                            b_accums[gid] = HessianAccumulator(
+                                group_k[gid],
+                                device="cpu",
+                                chunk_size=self.chunk_size,
+                                allow_gpu_gram=(self.max_vram_gib >= 0.25),
+                            )
+
+                    if dev_choice == "cuda":
+                        gpu_blocks_total += 1
+                    else:
+                        ram_blocks_total += 1
+
+                    for gid, lname in seen_gid_order:
+                        acc = b_accums[gid]
                         accums[(b_idx, gid)] = acc
+                        mod = self.model.get_submodule(lname)
 
                         def _make_hook(a: HessianAccumulator):
                             def _pre(_m: Any, inp: tuple[Any, ...]) -> None:
@@ -335,10 +574,13 @@ class GenericBlockHessianCollector:
             _cleanup_cuda()
 
         return {
+            "strategy": "multipass",
             "hits": hits,
             "misses": len(missing),
             "passes": n_passes,
             "blocks_per_pass": bpp,
+            "gpu_blocks_total": gpu_blocks_total,
+            "ram_blocks_total": ram_blocks_total,
             "collect_s": round(time.perf_counter() - t0, 3),
         }
 
@@ -380,6 +622,324 @@ def _validate_or_init_manifest(
     return dict(expected_manifest)
 
 
+def _run_nvme_sequential_replay(
+    *,
+    mp: Any,
+    dm: Any,
+    nvme_index: Any,
+    by_block: dict[int, list[LayerDescriptor]],
+    block_ids: list[int],
+    missing_blocks: list[int],
+    hess_dir: Path,
+    forward_fn: Callable[[], None],
+    exec_dev: Any,
+    prefetch_n: int,
+    max_vram_gib: float,
+    max_ram_gib: float,
+    stage1_pinned_vram_bytes: int,
+    stage1_pinned_ram_bytes: int = 0,
+    compressed_ts_cls: Any = None,
+) -> dict[str, Any]:
+    """Single-pass NVMe Tier-3 sequential block replay: capture at start_b, replay start_b..end_b."""
+    import torch
+    from .nvme_calibration import (
+        BoundedStateStore,
+        NVMeBlockStreamer,
+        calibration_patcher_context,
+        preflight_hessian_cache_disk,
+    )
+
+    t0 = time.perf_counter()
+    missing_set = set(missing_blocks)
+    hits = len(block_ids) - len(missing_blocks)
+    if not missing_blocks:
+        return {
+            "strategy": "sequential",
+            "hits": hits,
+            "misses": 0,
+            "passes": 0,
+            "n_samples": 0,
+            "capture_s": 0.0,
+            "replay_s": 0.0,
+            "collect_s": 0.0,
+            "stage1_pinned_blocks": 0,
+            "stage1_pinned_gib": 0.0,
+            "stage1_ram_cached_blocks": 0,
+            "stage1_ram_cached_gib": 0.0,
+            "stage2_gpu_hess_blocks": 0,
+            "stage2_ram_hess_blocks": 0,
+        }
+
+    start_b = min(missing_blocks)
+    end_b = max(missing_blocks)
+    preflight_hessian_cache_disk(hess_dir, 1 << 30)
+
+    n_samples = 0
+    input_sig: list[Any] = []
+    stage1_stats: dict[str, Any] = {}
+    stage2_gpu_blocks = 0
+    stage2_ram_blocks = 0
+
+    with BoundedStateStore(
+        hess_dir,
+        max_ram_gib=max_ram_gib,
+        weights_only=True,
+        prefix=".orbit_seq_states_",
+    ) as state_store:
+        # Stage 1: run forward_fn once with Tier-1 VRAM + Tier-2 Host-RAM block caching.
+        tc0 = time.perf_counter()
+        stage1_streamer = NVMeBlockStreamer(
+            dm,
+            nvme_index,
+            device=exec_dev,
+            prefetch=prefetch_n,
+            pinned_vram_bytes=stage1_pinned_vram_bytes,
+            pinned_ram_bytes=stage1_pinned_ram_bytes,
+        )
+        start_mod = dm.get_submodule(nvme_index.block_module_paths[start_b])
+        cap_err: list[BaseException] = []
+
+        def _cap_pre(_mod: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
+            nonlocal n_samples
+            if cap_err:
+                return
+            try:
+                if len(args) >= 1:
+                    state_target = ("pos", 0)
+                    state_val = args[0]
+                    rest_args = args[1:]
+                    kw_copy = dict(kwargs)
+                elif "x" in kwargs:
+                    state_target = ("kw", "x")
+                    state_val = kwargs["x"]
+                    rest_args = args
+                    kw_copy = {k: v for k, v in kwargs.items() if k != "x"}
+                else:
+                    raise _SequentialIneligibleError(
+                        f"Block {start_b} forward received neither positional arg[0] nor keyword 'x'"
+                    )
+
+                sig = _state_structure_sig(state_val)
+                if sig is None:
+                    raise _SequentialIneligibleError(
+                        f"Block {start_b} input state has unsupported structure: {type(state_val).__name__}"
+                    )
+                if not input_sig:
+                    input_sig.append(sig)
+
+                if "transformer_options" in kw_copy:
+                    kw_copy["transformer_options"] = _sanitize_transformer_options(
+                        kw_copy["transformer_options"]
+                    )
+
+                ser_state = _serialize_state_obj(state_val)
+                ser_static = (
+                    _serialize_state_obj(rest_args),
+                    _serialize_state_obj(kw_copy),
+                    state_target,
+                )
+                state_store.put(f"sample_{n_samples:04d}_state", ser_state)
+                state_store.put(f"sample_{n_samples:04d}_static", ser_static)
+                n_samples += 1
+            except _SequentialIneligibleError as exc:
+                cap_err.append(exc)
+                raise
+
+        post_checked = False
+
+        def _cap_post(_mod: Any, _args: tuple[Any, ...], out: Any) -> None:
+            nonlocal post_checked
+            if post_checked or cap_err:
+                return
+            post_checked = True
+            if input_sig:
+                out_sig = _state_structure_sig(out)
+                if out_sig != input_sig[0]:
+                    err = _SequentialIneligibleError(
+                        f"Block {start_b} output state signature {out_sig!r} != input signature {input_sig[0]!r}"
+                    )
+                    cap_err.append(err)
+                    raise err
+
+        pre_h = start_mod.register_forward_pre_hook(_cap_pre, with_kwargs=True)
+        post_h = start_mod.register_forward_hook(_cap_post)
+        try:
+            with calibration_patcher_context(mp, stage1_streamer, device=exec_dev):
+                with torch.inference_mode():
+                    forward_fn()
+            stage1_stats = stage1_streamer.stats()
+        finally:
+            pre_h.remove()
+            post_h.remove()
+            stage1_streamer.close()
+            _cleanup_cuda()
+
+        if cap_err:
+            raise cap_err[0]
+        if n_samples == 0:
+            raise _SequentialIneligibleError(
+                f"No input samples captured at block {start_b} for sequential replay"
+            )
+        capture_s = time.perf_counter() - tc0
+
+        # Stage 2: replay each block start_b..end_b exactly once synchronously.
+        tr0 = time.perf_counter()
+        replay_streamer = NVMeBlockStreamer(
+            dm,
+            nvme_index,
+            device=exec_dev,
+            prefetch=0,
+            pinned_vram_bytes=0,
+            pinned_ram_bytes=0,
+        )
+        try:
+            for b_idx in range(start_b, end_b + 1):
+                replay_streamer.load_block_sync(b_idx)
+                blk_mod = dm.get_submodule(nvme_index.block_module_paths[b_idx])
+                hooks: list[Any] = []
+                b_accums: dict[str, HessianAccumulator] = {}
+                l2g: dict[str, str] = {}
+                try:
+                    if b_idx in missing_set:
+                        b_layers = by_block[b_idx]
+                        group_k, l2g = _dedup_block_groups(b_layers)
+                        blk_hess_bytes = _estimate_block_hess_bytes(b_layers)
+                        dev_choice = "cpu"
+                        if exec_dev.type == "cuda" and torch.cuda.is_available() and float(max_vram_gib) >= 0.25:
+                            free_vram, _ = torch.cuda.mem_get_info(exec_dev)
+                            eff_vram = min(int(free_vram), int(float(max_vram_gib) * (1024**3)))
+                            if blk_hess_bytes + (1536 << 20) <= eff_vram:
+                                dev_choice = "cuda"
+
+                        seen_gid_order: list[tuple[str, str]] = []
+                        seen_gid: set[str] = set()
+                        for ld in b_layers:
+                            gid = l2g[ld.name]
+                            if gid not in seen_gid:
+                                seen_gid.add(gid)
+                                seen_gid_order.append((gid, ld.name))
+
+                        try:
+                            for gid, _lname in seen_gid_order:
+                                b_accums[gid] = HessianAccumulator(
+                                    group_k[gid],
+                                    device=dev_choice,
+                                    allow_gpu_gram=(float(max_vram_gib) >= 0.25),
+                                )
+                        except torch.cuda.OutOfMemoryError:
+                            b_accums.clear()
+                            _cleanup_cuda()
+                            if dev_choice != "cuda":
+                                raise
+                            dev_choice = "cpu"
+                            for gid, _lname in seen_gid_order:
+                                b_accums[gid] = HessianAccumulator(
+                                    group_k[gid],
+                                    device="cpu",
+                                    allow_gpu_gram=(float(max_vram_gib) >= 0.25),
+                                )
+
+                        if dev_choice == "cuda":
+                            stage2_gpu_blocks += 1
+                        else:
+                            stage2_ram_blocks += 1
+
+                        for gid, lname in seen_gid_order:
+                            acc = b_accums[gid]
+                            mod = dm.get_submodule(lname)
+
+                            def _make_hook(a: HessianAccumulator):
+                                def _pre(_m: Any, inp: tuple[Any, ...]) -> None:
+                                    if inp and isinstance(inp[0], torch.Tensor):
+                                        a.update(inp[0])
+
+                                return _pre
+
+                            hooks.append(mod.register_forward_pre_hook(_make_hook(acc)))
+
+                    with torch.inference_mode():
+                        for k in range(n_samples):
+                            st_key = f"sample_{k:04d}_state"
+                            sf_key = f"sample_{k:04d}_static"
+                            raw_state = state_store.get(st_key)
+                            raw_args, raw_kwargs, state_target = state_store.get(sf_key)
+                            state_val = _deserialize_state_obj(
+                                raw_state, exec_dev, compressed_ts_cls=compressed_ts_cls
+                            )
+                            static_args = _deserialize_state_obj(
+                                raw_args, exec_dev, compressed_ts_cls=compressed_ts_cls
+                            )
+                            static_kwargs = _deserialize_state_obj(
+                                raw_kwargs, exec_dev, compressed_ts_cls=compressed_ts_cls
+                            )
+                            if (
+                                isinstance(static_kwargs.get("transformer_options"), dict)
+                                and "block_index" in static_kwargs["transformer_options"]
+                            ):
+                                static_kwargs["transformer_options"]["block_index"] = b_idx
+                            if state_target == ("pos", 0):
+                                out = blk_mod(state_val, *static_args, **static_kwargs)
+                            else:
+                                out = blk_mod(*static_args, x=state_val, **static_kwargs)
+                            if b_idx < end_b:
+                                state_store.put(st_key, _serialize_state_obj(out))
+                            del raw_state, raw_args, raw_kwargs, state_val, static_args, static_kwargs, out
+                finally:
+                    for h in hooks:
+                        h.remove()
+
+                if b_idx in missing_set:
+                    g_stats = {
+                        gid: b_accums[gid].finalize(to_cpu=True, basis="original")
+                        for gid in sorted(b_accums)
+                    }
+                    save_block_hessians(hess_dir / f"block_{b_idx:02d}_hess.pt", g_stats, l2g)
+                    del g_stats
+                b_accums.clear()
+                replay_streamer.release_block_sync(b_idx)
+                _cleanup_cuda()
+
+            stage2_stats = replay_streamer.stats()
+        finally:
+            replay_streamer.close()
+        replay_s = time.perf_counter() - tr0
+        state_store_stats = state_store.stats()
+
+    comb_bytes = int(stage1_stats.get("streamed_bytes", 0)) + int(stage2_stats.get("streamed_bytes", 0))
+    comb_io_s = float(stage1_stats.get("io_s", 0.0)) + float(stage2_stats.get("io_s", 0.0))
+    comb_loads = int(stage1_stats.get("n_block_loads", 0)) + int(stage2_stats.get("n_block_loads", 0))
+    return {
+        "strategy": "sequential",
+        "hits": hits,
+        "misses": len(missing_blocks),
+        "passes": 1,
+        "n_samples": n_samples,
+        "capture_s": round(capture_s, 3),
+        "replay_s": round(replay_s, 3),
+        "collect_s": round(time.perf_counter() - t0, 3),
+        "stage1_pinned_blocks": int(stage1_stats.get("pinned_blocks", 0)),
+        "stage1_pinned_gib": float(stage1_stats.get("pinned_gib", 0.0)),
+        "stage1_ram_cached_blocks": int(stage1_stats.get("ram_cached_blocks", 0)),
+        "stage1_ram_cached_gib": float(stage1_stats.get("ram_cached_gib", 0.0)),
+        "stage2_gpu_hess_blocks": int(stage2_gpu_blocks),
+        "stage2_ram_hess_blocks": int(stage2_ram_blocks),
+        "state_store": state_store_stats,
+        "nvme_stream": {
+            "streamed_bytes": comb_bytes,
+            "streamed_gib": round(comb_bytes / (1024**3), 3),
+            "io_s": round(comb_io_s, 3),
+            "n_block_loads": comb_loads,
+            "prefetch": int(prefetch_n),
+            "pinned_blocks": int(stage1_stats.get("pinned_blocks", 0)),
+            "pinned_bytes": int(stage1_stats.get("pinned_bytes", 0)),
+            "pinned_gib": float(stage1_stats.get("pinned_gib", 0.0)),
+            "ram_cached_blocks": int(stage1_stats.get("ram_cached_blocks", 0)),
+            "ram_cached_bytes": int(stage1_stats.get("ram_cached_bytes", 0)),
+            "ram_cached_gib": float(stage1_stats.get("ram_cached_gib", 0.0)),
+        },
+    }
+
+
 def _run_comfy_calibration_forwards(
     src_path: Path,
     calib_dir: Path,
@@ -393,8 +953,8 @@ def _run_comfy_calibration_forwards(
     max_ram_gib: float,
     calibration_loading: str = "comfy",
     calibration_prefetch: int = 0,
+    calibration_strategy: str = "auto",
 ) -> dict[str, Any]:
-    import logging
     import torch
     import comfy.model_management as mm
     import comfy.samplers as comfy_samplers
@@ -405,6 +965,13 @@ def _run_comfy_calibration_forwards(
     load_mode = str(calibration_loading).strip().lower()
     if load_mode not in ("comfy", "nvme"):
         raise ValueError(f"Unsupported calibration_loading={calibration_loading!r}; expected 'comfy' or 'nvme'")
+    strategy_mode = str(calibration_strategy).strip().lower()
+    if strategy_mode not in ("auto", "multipass", "sequential"):
+        raise ValueError(
+            f"Unsupported calibration_strategy={calibration_strategy!r}; expected 'auto', 'multipass', or 'sequential'"
+        )
+    if strategy_mode == "sequential" and load_mode != "nvme":
+        raise ValueError("--calibration-strategy=sequential requires --calibration-loading nvme")
     prefetch_n = max(0, min(1, int(calibration_prefetch)))
 
     packs = sorted(calib_dir.glob("*.pt"))
@@ -414,24 +981,31 @@ def _run_comfy_calibration_forwards(
     mp = None
     nvme_reader = None
     nvme_streamer = None
+    nvme_index = None
+    exec_dev = None
     storage_info: dict[str, Any] | None = None
+    missing_blocks: list[int] = [b for b in block_ids if not (hess_dir / f"block_{b:02d}_hess.pt").is_file()]
     try:
         if load_mode == "nvme":
             from .nvme_calibration import (
                 NVMeBlockStreamer,
                 build_nvme_calibration_model,
                 calibration_patcher_context,
-                compute_tier3_blocks_per_pass,
                 detect_calibration_storage,
+                is_sequential_replay_eligible,
+                plan_tier3_calibration_budget,
                 preflight_hessian_cache_disk,
             )
 
-            missing_blocks = [b for b in block_ids if not (hess_dir / f"block_{b:02d}_hess.pt").is_file()]
             if missing_blocks:
                 est_cache_bytes = sum(_estimate_block_hess_bytes(by_block[b]) for b in missing_blocks)
                 preflight_hessian_cache_disk(hess_dir, est_cache_bytes)
 
-            exec_dev = torch.device("cuda", torch.cuda.current_device()) if (max_vram_gib >= 0.25 and torch.cuda.is_available()) else torch.device("cpu")
+            exec_dev = (
+                torch.device("cuda", torch.cuda.current_device())
+                if (max_vram_gib >= 0.25 and torch.cuda.is_available())
+                else torch.device("cpu")
+            )
             storage_info = detect_calibration_storage(src_path)
             mp, nvme_reader, nvme_index = build_nvme_calibration_model(
                 src_path,
@@ -441,39 +1015,11 @@ def _run_comfy_calibration_forwards(
                 prefetch=prefetch_n,
             )
             dm = mp.model.diffusion_model
-            eff_bpp = compute_tier3_blocks_per_pass(
-                by_block,
-                missing_blocks or block_ids,
-                max_ram_gib=max_ram_gib,
-                resident_bytes=nvme_index.resident_bytes,
-                max_block_bytes=nvme_index.max_block_bytes,
-                prefetch=prefetch_n,
-                requested=blocks_per_pass,
-                estimate_block_hess_bytes_fn=_estimate_block_hess_bytes,
-            )
-            n_passes_est = max(1, (len(missing_blocks) + eff_bpp - 1) // eff_bpp) if missing_blocks else 0
-            proj_read_gib = (
-                (nvme_index.total_block_bytes / (1024**3))
-                * len(packs)
-                * max(1, int(steps_per_scene))
-                * n_passes_est
-            )
-            if not storage_info.get("is_nvme_or_tmpfs"):
-                cal_log.warning(
-                    "NVMe Tier-3 calibration on non-NVMe storage (transport=%s, kind=%s): "
-                    "projected block read volume ~%.1f GiB across %d passes; SATA/HDD can be very slow.",
-                    storage_info.get("transport"),
-                    storage_info.get("storage_kind"),
-                    proj_read_gib,
-                    n_passes_est,
-                )
-            nvme_streamer = NVMeBlockStreamer(dm, nvme_index, device=exec_dev, prefetch=prefetch_n)
         else:
             mp = comfy.sd.load_diffusion_model(str(src_path))
             dm = getattr(getattr(mp, "model", None), "diffusion_model", None)
             if dm is None:
                 raise RuntimeError(f"Loaded ComfyUI model from {src_path} has no .model.diffusion_model")
-            eff_bpp = blocks_per_pass
 
         sigmas_full = comfy_samplers.calculate_sigmas(
             mp.get_model_object("model_sampling"), "simple", max(steps_per_scene, 20)
@@ -569,22 +1115,195 @@ def _run_comfy_calibration_forwards(
                 )[0]
                 del pack, guider, latent
 
-        collector = GenericBlockHessianCollector(
-            dm,
-            by_block,
-            max_vram_gib=max_vram_gib,
-            max_ram_gib=max_ram_gib,
-            blocks_per_pass=eff_bpp,
-            force_cpu_accum=(load_mode == "nvme"),
-        )
-        if load_mode == "nvme" and nvme_streamer is not None:
+        if load_mode == "nvme" and nvme_index is not None and exec_dev is not None:
+            free_vram = int(torch.cuda.mem_get_info(exec_dev)[0]) if exec_dev.type == "cuda" else 0
+            plan_blocks = missing_blocks or block_ids
+            mp_budget = plan_tier3_calibration_budget(
+                by_block,
+                plan_blocks,
+                max_ram_gib=max_ram_gib,
+                max_vram_gib=max_vram_gib,
+                free_vram_bytes=free_vram,
+                resident_bytes=nvme_index.resident_bytes,
+                max_block_bytes=nvme_index.max_block_bytes,
+                prefetch=prefetch_n,
+                requested=blocks_per_pass,
+                estimate_block_hess_bytes_fn=_estimate_block_hess_bytes,
+                sequential_capture=False,
+            )
+            seq_ok, seq_reason = is_sequential_replay_eligible(nvme_index)
+            if strategy_mode == "sequential":
+                if not seq_ok:
+                    raise ValueError(
+                        f"--calibration-strategy=sequential is not supported for this checkpoint: {seq_reason}"
+                    )
+                seq_plan = plan_tier3_calibration_budget(
+                    by_block,
+                    plan_blocks,
+                    max_ram_gib=max_ram_gib,
+                    max_vram_gib=max_vram_gib,
+                    free_vram_bytes=free_vram,
+                    resident_bytes=nvme_index.resident_bytes,
+                    max_block_bytes=nvme_index.max_block_bytes,
+                    prefetch=prefetch_n,
+                    requested=0,
+                    estimate_block_hess_bytes_fn=_estimate_block_hess_bytes,
+                    sequential_capture=True,
+                )
+                est_hess_gib = (
+                    sum(_estimate_block_hess_bytes(by_block[b]) for b in missing_blocks) / (1024**3)
+                )
+                cal_log.info(
+                    "Tiered calibration (sequential): VRAM pin=%.2f GiB, Host-RAM cache=%.2f GiB, "
+                    "est Hessian cache write=%.2f GiB (streaming reads do not consume SSD TBW; reuse --hessian-cache-dir).",
+                    seq_plan["pinned_vram_bytes"] / (1024**3),
+                    seq_plan["pinned_ram_bytes"] / (1024**3),
+                    est_hess_gib,
+                )
+                rep = _run_nvme_sequential_replay(
+                    mp=mp,
+                    dm=dm,
+                    nvme_index=nvme_index,
+                    by_block=by_block,
+                    block_ids=block_ids,
+                    missing_blocks=missing_blocks,
+                    hess_dir=hess_dir,
+                    forward_fn=_forward_all,
+                    exec_dev=exec_dev,
+                    prefetch_n=prefetch_n,
+                    max_vram_gib=max_vram_gib,
+                    max_ram_gib=max_ram_gib,
+                    stage1_pinned_vram_bytes=seq_plan["pinned_vram_bytes"],
+                    stage1_pinned_ram_bytes=seq_plan["pinned_ram_bytes"],
+                )
+                rep["calibration_loading"] = "nvme"
+                rep["calibration_prefetch"] = prefetch_n
+                rep["storage"] = storage_info
+                rep["budget_plan"] = seq_plan
+                return rep
+
+            if (
+                strategy_mode == "auto"
+                and seq_ok
+                and int(blocks_per_pass) == 0
+                and int(mp_budget["projected_passes"]) > 1
+            ):
+                seq_plan = plan_tier3_calibration_budget(
+                    by_block,
+                    plan_blocks,
+                    max_ram_gib=max_ram_gib,
+                    max_vram_gib=max_vram_gib,
+                    free_vram_bytes=free_vram,
+                    resident_bytes=nvme_index.resident_bytes,
+                    max_block_bytes=nvme_index.max_block_bytes,
+                    prefetch=prefetch_n,
+                    requested=0,
+                    estimate_block_hess_bytes_fn=_estimate_block_hess_bytes,
+                    sequential_capture=True,
+                )
+                try:
+                    est_hess_gib = (
+                        sum(_estimate_block_hess_bytes(by_block[b]) for b in missing_blocks) / (1024**3)
+                    )
+                    cal_log.info(
+                        "Tiered calibration (auto->sequential): VRAM pin=%.2f GiB, Host-RAM cache=%.2f GiB, "
+                        "est Hessian cache write=%.2f GiB (streaming reads do not consume SSD TBW; reuse --hessian-cache-dir).",
+                        seq_plan["pinned_vram_bytes"] / (1024**3),
+                        seq_plan["pinned_ram_bytes"] / (1024**3),
+                        est_hess_gib,
+                    )
+                    rep = _run_nvme_sequential_replay(
+                        mp=mp,
+                        dm=dm,
+                        nvme_index=nvme_index,
+                        by_block=by_block,
+                        block_ids=block_ids,
+                        missing_blocks=missing_blocks,
+                        hess_dir=hess_dir,
+                        forward_fn=_forward_all,
+                        exec_dev=exec_dev,
+                        prefetch_n=prefetch_n,
+                        max_vram_gib=max_vram_gib,
+                        max_ram_gib=max_ram_gib,
+                        stage1_pinned_vram_bytes=seq_plan["pinned_vram_bytes"],
+                        stage1_pinned_ram_bytes=seq_plan["pinned_ram_bytes"],
+                    )
+                    rep["calibration_loading"] = "nvme"
+                    rep["calibration_prefetch"] = prefetch_n
+                    rep["storage"] = storage_info
+                    rep["budget_plan"] = seq_plan
+                    return rep
+                except _SequentialIneligibleError as exc:
+                    cal_log.warning(
+                        "Sequential replay ineligible (%s); falling back to hybrid VRAM+RAM multi-pass calibration.",
+                        exc,
+                    )
+
+            n_passes_est = int(mp_budget["projected_passes"])
+            proj_read_gib = (
+                (nvme_index.total_block_bytes / (1024**3))
+                * len(packs)
+                * max(1, int(steps_per_scene))
+                * n_passes_est
+            )
+            if storage_info is not None and not storage_info.get("is_nvme_or_tmpfs"):
+                cal_log.warning(
+                    "NVMe Tier-3 calibration on non-NVMe storage (transport=%s, kind=%s): "
+                    "projected block read volume ~%.1f GiB across %d passes; SATA/HDD can be very slow.",
+                    storage_info.get("transport"),
+                    storage_info.get("storage_kind"),
+                    proj_read_gib,
+                    n_passes_est,
+                )
+            est_hess_gib = (
+                sum(_estimate_block_hess_bytes(by_block[b]) for b in missing_blocks) / (1024**3)
+            )
+            cal_log.info(
+                "Tiered calibration (multipass): passes=%d (gpu_bpp=%d, ram_bpp=%d), "
+                "VRAM pin=%.2f GiB, Host-RAM cache=%.2f GiB, est Hessian cache write=%.2f GiB "
+                "(streaming reads do not consume SSD TBW; reuse --hessian-cache-dir).",
+                n_passes_est,
+                int(mp_budget["gpu_bpp"]),
+                int(mp_budget["ram_bpp_used"]),
+                mp_budget["pinned_vram_bytes"] / (1024**3),
+                mp_budget["pinned_ram_bytes"] / (1024**3),
+                est_hess_gib,
+            )
+            nvme_streamer = NVMeBlockStreamer(
+                dm,
+                nvme_index,
+                device=exec_dev,
+                prefetch=prefetch_n,
+                pinned_vram_bytes=mp_budget["pinned_vram_bytes"],
+                pinned_ram_bytes=mp_budget["pinned_ram_bytes"],
+            )
+            collector = GenericBlockHessianCollector(
+                dm,
+                by_block,
+                max_vram_gib=max_vram_gib,
+                max_ram_gib=max_ram_gib,
+                blocks_per_pass=int(mp_budget["total_bpp"]),
+                force_cpu_accum=False,
+                gpu_blocks_cap=int(mp_budget["gpu_bpp"]),
+                vram_reserve_bytes=int(mp_budget["vram_reserve_bytes"]),
+            )
             with calibration_patcher_context(mp, nvme_streamer, device=nvme_streamer.device):
                 rep = collector.collect_chunks(_forward_all, hess_dir, block_ids=block_ids)
             rep["calibration_loading"] = "nvme"
             rep["calibration_prefetch"] = prefetch_n
             rep["storage"] = storage_info
+            rep["budget_plan"] = mp_budget
             rep["nvme_stream"] = nvme_streamer.stats()
             return rep
+
+        collector = GenericBlockHessianCollector(
+            dm,
+            by_block,
+            max_vram_gib=max_vram_gib,
+            max_ram_gib=max_ram_gib,
+            blocks_per_pass=blocks_per_pass,
+            force_cpu_accum=False,
+        )
         rep = collector.collect_chunks(_forward_all, hess_dir, block_ids=block_ids)
         rep["calibration_loading"] = "comfy"
         return rep
@@ -623,6 +1342,7 @@ def run_generic_streaming_ldlq(
     blocks_per_pass: int = 0,
     calibration_loading: str = "comfy",
     calibration_prefetch: int = 0,
+    calibration_strategy: str = "auto",
     w6_edge: int = 2,
     w6_tail: int = 10,
     w6_layer_names: set[str] | None = None,
@@ -715,6 +1435,7 @@ def run_generic_streaming_ldlq(
                     max_ram_gib=max_ram_gib,
                     calibration_loading=load_mode,
                     calibration_prefetch=calibration_prefetch,
+                    calibration_strategy=calibration_strategy,
                 )
 
         def _stats_provider(b_idx: int, b_layers: list[LayerDescriptor]) -> dict[str, HessianStats]:

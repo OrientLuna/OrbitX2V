@@ -289,6 +289,16 @@ def estimate_quantize_plan(
             est_pass_bytes += el * _DTYPE_BYTES.get(dt, 2)
 
     est_out_bytes = est_quant_bytes + est_pass_bytes
+    est_hess_bytes = 0
+    if solver.requires_hessian:
+        seen_hess_groups: set[tuple[int | None, str]] = set()
+        for layer in layers:
+            gid = (layer.block_idx, layer.shared_input_group or layer.name)
+            if gid not in seen_hess_groups:
+                seen_hess_groups.add(gid)
+                est_hess_bytes += 4 * int(layer.in_features) * int(layer.in_features)
+    out_write_gib = round(est_out_bytes * (2 if has_work_dir else 1) / (1024**3), 3)
+    hess_write_gib = round(est_hess_bytes / (1024**3), 3)
     usable_ram = budget.usable_ram_bytes
     fits_ram = max_ram_bytes <= usable_ram
     disk_info: dict[str, Any] | None = None
@@ -335,6 +345,13 @@ def estimate_quantize_plan(
             "max_vram_gib": max_vram_gib,
             "max_ram_gib": max_ram_gib,
             "fits_ram": fits_ram,
+        },
+        "io_estimate": {
+            "hessian_cache_gib": hess_write_gib,
+            "output_write_gib": out_write_gib,
+            "projected_write_gib": round(out_write_gib + hess_write_gib, 3),
+            "states_mode": "ram_first_disk_spill",
+            "note": "Streaming SSD reads do not consume TBW; reuse --hessian-cache-dir to avoid rewriting Hessian cache.",
         },
     }
     if disk_info is not None:

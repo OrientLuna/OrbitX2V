@@ -1495,6 +1495,14 @@ def _cmd_quantize_plan(args: argparse.Namespace) -> None:
         f"run_dev={plan['recommended_run_devices']} | "
         f"requires_hessian={plan['requires_hessian']}"
     )
+    if "io_estimate" in plan:
+        ioe = plan["io_estimate"]
+        print(
+            f"  io_est: hessian_cache_write={ioe['hessian_cache_gib']:.2f} GiB | "
+            f"output_write={ioe['output_write_gib']:.2f} GiB | "
+            f"projected_write={ioe['projected_write_gib']:.2f} GiB "
+            f"(states={ioe['states_mode']}; reads do not consume TBW, reuse --hessian-cache-dir)"
+        )
     if "disk" in plan:
         dk = plan["disk"]
         print(
@@ -1615,6 +1623,8 @@ def _cmd_quantize_run(args: argparse.Namespace) -> None:
             zero_dead_channels=not args.no_zero_dead_channels,
             source_dtype=args.source_dtype,
             steps_per_scene=args.steps_per_scene,
+            calibration_loading=args.calibration_loading,
+            calibration_prefetch=args.calibration_prefetch,
             w6_edge=args.w6_edge,
             w6_tail=args.w6_tail,
             w6_layer_names=w6_names,
@@ -1643,6 +1653,7 @@ def _cmd_quantize_run(args: argparse.Namespace) -> None:
             blocks_per_pass=args.blocks_per_pass,
             calibration_loading=args.calibration_loading,
             calibration_prefetch=args.calibration_prefetch,
+            calibration_strategy=args.calibration_strategy,
             w6_edge=args.w6_edge,
             w6_tail=args.w6_tail,
             w6_layer_names=w6_names,
@@ -1937,6 +1948,12 @@ def main() -> None:
         choices=[0, 1],
         default=0,
         help="NVMe Tier-3 lookahead prefetch (0=sync single slot, 1=double-buffered background IO)",
+    )
+    p_qr.add_argument(
+        "--calibration-strategy",
+        choices=["auto", "multipass", "sequential"],
+        default="auto",
+        help="Calibration execution strategy: auto-select single-pass sequential replay when eligible, or hybrid VRAM+RAM multipass",
     )
     p_qr.add_argument("--work-dir", default=None, help="Directory for atomic per-block resume shards")
     p_qr.add_argument("--resume", action="store_true", help="Resume from existing matching journal in --work-dir")

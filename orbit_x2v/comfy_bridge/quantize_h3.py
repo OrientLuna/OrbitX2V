@@ -224,91 +224,175 @@ def _capture_block0_states(
     cond_paths: list[Path],
     tmp_states_dir: Path,
     steps_per_scene: int,
-) -> tuple[dict[str, Any], list[Path]]:
+    *,
+    calibration_loading: str = "comfy",
+    calibration_prefetch: int = 1,
+    max_ram_gib: float = 30.0,
+    max_vram_gib: float = 16.0,
+    state_store: Any = None,
+) -> tuple[dict[str, Any], list[Any]]:
     import torch
     import comfy.model_management as mm
     import comfy.samplers as cs
     import comfy.sd
     from comfy_extras.nodes_custom_sampler import BasicGuider, KSamplerSelect, RandomNoise, SamplerCustomAdvanced
 
-    if tmp_states_dir.exists():
-        shutil.rmtree(tmp_states_dir)
-    tmp_states_dir.mkdir(parents=True, exist_ok=True)
-    sample_paths: list[Path] = []
+    load_mode = str(calibration_loading).strip().lower()
+    if load_mode not in ("comfy", "nvme"):
+        raise ValueError(f"Unsupported calibration_loading={calibration_loading!r}; expected 'comfy' or 'nvme'")
+
+    if state_store is None:
+        if tmp_states_dir.exists():
+            shutil.rmtree(tmp_states_dir)
+        tmp_states_dir.mkdir(parents=True, exist_ok=True)
+    sample_paths: list[Any] = []
     spec: dict[str, Any] = {}
 
-    with torch.inference_mode():
-        mp = comfy.sd.load_diffusion_model(str(src_path))
-        dm = mp.model.diffusion_model
-        b0 = dm.blocks[0]
-        spec = {
-            "n_blocks": len(dm.blocks),
-            "hidden": int(b0.attn.qkv_proj.weight.shape[1]),
-            "heads": int(b0.attn.heads),
-            "head_dim": int(b0.attn.head_dim),
-            "ffn": int(b0.mlp.fc1.weight.shape[0] // 2),
-            "t_dim": int(b0.adaln_proj.linear.weight.shape[1]),
-            "eps": float(getattr(b0.norm1, "eps", 1e-6)),
-            "qk_eps": float(getattr(b0.attn.q_norm, "eps", 1e-6)),
-            "apply_silu": bool(getattr(b0.adaln_proj, "apply_silu", True)),
-            "adaln_dtype": b0.adaln_proj.linear.weight.dtype,
-        }
+    mp = None
+    nvme_reader = None
+    nvme_streamer = None
+    try:
+        with torch.inference_mode():
+            if load_mode == "nvme":
+                from .nvme_calibration import (
+                    NVMeBlockStreamer,
+                    build_nvme_calibration_model,
+                    calibration_patcher_context,
+                    plan_tier3_calibration_budget,
+                )
 
-        def _clone_seg(seg: Any) -> Any:
-            if seg is None:
-                return None
-            if isinstance(seg, torch.Tensor):
-                return seg.detach().cpu().clone()
-            if isinstance(seg, (list, tuple)):
-                return type(seg)(_clone_seg(x) for x in seg)
-            if isinstance(seg, dict):
-                return {k: _clone_seg(v) for k, v in seg.items()}
-            return seg
+                exec_dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+                prefetch_n = max(0, min(1, int(calibration_prefetch)))
+                mp, nvme_reader, nvme_index = build_nvme_calibration_model(
+                    src_path,
+                    device=exec_dev,
+                    max_ram_gib=max_ram_gib,
+                    max_vram_gib=max_vram_gib,
+                    prefetch=prefetch_n,
+                )
+                pin_bytes = 0
+                pin_ram_bytes = 0
+                if exec_dev.type == "cuda" and torch.cuda.is_available() and hasattr(nvme_index, "max_block_bytes"):
+                    free_vram, _ = torch.cuda.mem_get_info(exec_dev)
+                    seq_plan = plan_tier3_calibration_budget(
+                        {},
+                        [],
+                        max_ram_gib=max_ram_gib,
+                        max_vram_gib=max_vram_gib,
+                        free_vram_bytes=int(free_vram),
+                        resident_bytes=int(nvme_index.resident_bytes),
+                        max_block_bytes=int(nvme_index.max_block_bytes),
+                        prefetch=prefetch_n,
+                        requested=0,
+                        estimate_block_hess_bytes_fn=lambda _ls: 0,
+                        sequential_capture=True,
+                    )
+                    pin_bytes = int(seq_plan["pinned_vram_bytes"])
+                    pin_ram_bytes = int(seq_plan["pinned_ram_bytes"])
+                nvme_streamer = NVMeBlockStreamer(
+                    mp.model.diffusion_model,
+                    nvme_index,
+                    device=exec_dev,
+                    prefetch=prefetch_n,
+                    pinned_vram_bytes=pin_bytes,
+                    pinned_ram_bytes=pin_ram_bytes,
+                )
+            else:
+                mp = comfy.sd.load_diffusion_model(str(src_path))
+            dm = mp.model.diffusion_model
+            b0 = dm.blocks[0]
+            spec = {
+                "n_blocks": len(dm.blocks),
+                "hidden": int(b0.attn.qkv_proj.weight.shape[1]),
+                "heads": int(b0.attn.heads),
+                "head_dim": int(b0.attn.head_dim),
+                "ffn": int(b0.mlp.fc1.weight.shape[0] // 2),
+                "t_dim": int(b0.adaln_proj.linear.weight.shape[1]),
+                "eps": float(getattr(b0.norm1, "eps", 1e-6)),
+                "qk_eps": float(getattr(b0.attn.q_norm, "eps", 1e-6)),
+                "apply_silu": bool(getattr(b0.adaln_proj, "apply_silu", True)),
+                "adaln_dtype": b0.adaln_proj.linear.weight.dtype,
+            }
 
-        cur_scene_count = 0
+            def _clone_seg(seg: Any) -> Any:
+                if seg is None:
+                    return None
+                if isinstance(seg, torch.Tensor):
+                    return seg.detach().cpu().clone()
+                if isinstance(seg, (list, tuple)):
+                    return type(seg)(_clone_seg(x) for x in seg)
+                if isinstance(seg, dict):
+                    return {k: _clone_seg(v) for k, v in seg.items()}
+                return seg
 
-        def _pre(_mod: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
-            nonlocal cur_scene_count
-            if cur_scene_count >= steps_per_scene:
-                return
-            x = args[0] if len(args) > 0 else kwargs["x"]
-            t_emb = args[1] if len(args) > 1 else kwargs["t_emb"]
-            mod_seg = args[2] if len(args) > 2 else kwargs["mod_segments"]
-            rope = args[3] if len(args) > 3 else kwargs["rope_freqs"]
-            sp = tmp_states_dir / f"sample_{len(sample_paths):02d}.pt"
-            _atomic_save_state(
-                sp,
-                {
+            cur_scene_count = 0
+
+            def _pre(_mod: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
+                nonlocal cur_scene_count
+                if cur_scene_count >= steps_per_scene:
+                    return
+                x = args[0] if len(args) > 0 else kwargs["x"]
+                t_emb = args[1] if len(args) > 1 else kwargs["t_emb"]
+                mod_seg = args[2] if len(args) > 2 else kwargs["mod_segments"]
+                rope = args[3] if len(args) > 3 else kwargs["rope_freqs"]
+                payload = {
                     "x": x.detach().to(device="cpu", dtype=torch.bfloat16).clone(),
-                    "t_emb": t_emb.detach().to(device="cpu", dtype=torch.bfloat16).clone(),
+                    "t_emb": t_emb.detach().to(device="cpu").clone(),
                     "mod_segments": _clone_seg(mod_seg),
                     "rope_freqs": rope.detach().to(device="cpu").clone() if isinstance(rope, torch.Tensor) else rope,
-                },
-            )
-            sample_paths.append(sp)
-            cur_scene_count += 1
+                }
+                if state_store is not None:
+                    sk = f"sample_{len(sample_paths):02d}"
+                    state_store.put(sk, payload)
+                    sample_paths.append(sk)
+                else:
+                    sp = tmp_states_dir / f"sample_{len(sample_paths):02d}.pt"
+                    _atomic_save_state(sp, payload)
+                    sample_paths.append(sp)
+                cur_scene_count += 1
 
-        hook = b0.register_forward_pre_hook(_pre, with_kwargs=True)
-        try:
-            sigmas = cs.calculate_sigmas(mp.get_model_object("model_sampling"), "simple", steps_per_scene)
-            for s_idx, cp in enumerate(cond_paths):
-                cur_scene_count = 0
-                pack = torch.load(cp, map_location="cpu", weights_only=False)
-                _ = SamplerCustomAdvanced.execute(
-                    RandomNoise.execute(4207 + s_idx)[0],
-                    BasicGuider.execute(mp, pack["cond"])[0],
-                    KSamplerSelect.execute("euler")[0],
-                    sigmas,
-                    pack["latent"],
-                )
-                del pack
-        finally:
-            hook.remove()
-            mp.detach(unpatch_all=True)
-            del mp, dm, b0
-            mm.unload_all_models()
-            mm.soft_empty_cache()
-            _tight_cleanup()
+            def _run_scenes() -> None:
+                nonlocal cur_scene_count
+                hook = b0.register_forward_pre_hook(_pre, with_kwargs=True)
+                try:
+                    sigmas = cs.calculate_sigmas(mp.get_model_object("model_sampling"), "simple", steps_per_scene)
+                    for s_idx, cp in enumerate(cond_paths):
+                        cur_scene_count = 0
+                        pack = torch.load(cp, map_location="cpu", weights_only=False)
+                        _ = SamplerCustomAdvanced.execute(
+                            RandomNoise.execute(4207 + s_idx)[0],
+                            BasicGuider.execute(mp, pack["cond"])[0],
+                            KSamplerSelect.execute("euler")[0],
+                            sigmas,
+                            pack["latent"],
+                        )
+                        del pack
+                finally:
+                    hook.remove()
+
+            if load_mode == "nvme" and nvme_streamer is not None:
+                with calibration_patcher_context(mp, nvme_streamer, device=nvme_streamer.device):
+                    _run_scenes()
+            else:
+                _run_scenes()
+    finally:
+        if nvme_streamer is not None:
+            nvme_streamer.close()
+        if mp is not None and load_mode != "nvme":
+            try:
+                mp.detach(unpatch_all=True)
+            except Exception:
+                pass
+        del mp
+        if nvme_reader is not None:
+            nvme_reader.close()
+        if load_mode != "nvme":
+            try:
+                mm.unload_all_models()
+                mm.soft_empty_cache()
+            except Exception:
+                pass
+        _tight_cleanup()
 
     if not sample_paths:
         raise RuntimeError("No block[0] samples captured for MiniMax-H3 Hessian calibration")
@@ -327,6 +411,8 @@ def run_h3_streaming_ldlq(
     group_act_order: bool = False,
     zero_dead_channels: bool = True,
     steps_per_scene: int = 4,
+    calibration_loading: str = "comfy",
+    calibration_prefetch: int = 1,
     w6_edge: int = 2,
     w6_tail: int = 10,
     w6_layer_names: set[str] | None = None,
@@ -391,14 +477,22 @@ def run_h3_streaming_ldlq(
         for cp in cond_paths:
             _check_not_holdout("calibration cond file", cp.name)
 
-    tmp_states_dir = Path(tempfile.mkdtemp(prefix="orbit_h3_calib_"))
+    from .nvme_calibration import BoundedStateStore
+
+    state_store = BoundedStateStore(
+        spill_parent=(hess_dir if hess_dir is not None else out_p.parent),
+        max_ram_gib=max_ram_gib,
+        weights_only=False,
+        prefix="orbit_h3_calib_",
+    )
+    tmp_states_dir = out_p.parent / ".unused_orbit_h3_calib"
     t0 = time.perf_counter()
     capture_s = 0.0
     hess_hits = 0
     hess_misses = 0
     try:
         blk = None
-        sample_paths: list[Path] = []
+        sample_paths: list[Any] = []
         sf_handle = None
         all_keys: set[str] = set()
 
@@ -407,7 +501,17 @@ def run_h3_streaming_ldlq(
             import comfy.ops
 
             tc0 = time.perf_counter()
-            spec, sample_paths = _capture_block0_states(src_p, cond_paths, tmp_states_dir, steps_per_scene)
+            spec, sample_paths = _capture_block0_states(
+                src_p,
+                cond_paths,
+                tmp_states_dir,
+                steps_per_scene,
+                calibration_loading=calibration_loading,
+                calibration_prefetch=calibration_prefetch,
+                max_ram_gib=max_ram_gib,
+                max_vram_gib=max_vram_gib,
+                state_store=state_store,
+            )
             capture_s = time.perf_counter() - tc0
             blk = mm_h3.DiTBlock(
                 hidden=spec["hidden"],
@@ -433,14 +537,14 @@ def run_h3_streaming_ldlq(
             _load_block_weights(sf_handle, all_keys, b_idx, blk, key_prefix=key_prefix)
             with torch.inference_mode():
                 for sp in sample_paths:
-                    st = torch.load(sp, map_location="cpu", weights_only=False)
+                    st = state_store.get(sp)
                     x = st["x"].cuda()
-                    t_emb = st["t_emb"].cuda()
+                    t_emb = st["t_emb"].to(device="cuda", dtype=blk.adaln_proj.linear.weight.dtype)
                     mod_seg = _to_cuda_nested(st["mod_segments"])
                     rope = st["rope_freqs"].cuda() if isinstance(st["rope_freqs"], torch.Tensor) else st["rope_freqs"]
                     out = blk(x, t_emb, mod_seg, rope, transformer_options={})
                     st["x"] = out.detach().to(device="cpu", dtype=torch.bfloat16)
-                    _atomic_save_state(sp, st)
+                    state_store.put(sp, st)
                     del st, x, t_emb, mod_seg, rope, out
             _tight_cleanup()
 
@@ -499,14 +603,14 @@ def run_h3_streaming_ldlq(
 
             with torch.inference_mode():
                 for sp in sample_paths:
-                    st = torch.load(sp, map_location="cpu", weights_only=False)
+                    st = state_store.get(sp)
                     x = st["x"].cuda()
-                    t_emb = st["t_emb"].cuda()
+                    t_emb = st["t_emb"].to(device="cuda", dtype=blk.adaln_proj.linear.weight.dtype)
                     mod_seg = _to_cuda_nested(st["mod_segments"])
                     rope = st["rope_freqs"].cuda() if isinstance(st["rope_freqs"], torch.Tensor) else st["rope_freqs"]
                     out = blk(x, t_emb, mod_seg, rope, transformer_options={})
                     st["x"] = out.detach().to(device="cpu", dtype=torch.bfloat16)
-                    _atomic_save_state(sp, st)
+                    state_store.put(sp, st)
                     del st, x, t_emb, mod_seg, rope, out
 
             for h in hooks:
@@ -576,12 +680,13 @@ def run_h3_streaming_ldlq(
         rep["hessian_cache_hits"] = hess_hits
         rep["hessian_cache_misses"] = hess_misses
         rep["all_hessian_cached"] = all_hess_cached
+        rep["state_store"] = state_store.stats()
         rep["elapsed_total_s"] = round(time.perf_counter() - t0, 3)
         return rep
     finally:
         if "sf_handle" in locals() and sf_handle is not None and hasattr(sf_handle, "close"):
             sf_handle.close()
-        shutil.rmtree(tmp_states_dir, ignore_errors=True)
+        state_store.close()
         _tight_cleanup()
 
 
