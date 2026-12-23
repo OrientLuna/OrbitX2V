@@ -2,6 +2,16 @@
 
 All notable changes to **OrbitX2V (`orbit-x2v`)** are documented in this file.
 
+## [0.9.2] - 2026-12-23
+
+[Release notes](docs/RELEASE_NOTES_v0.9.2.md) · [中文说明](docs/RELEASE_NOTES_v0.9.2_zh.md)
+
+### Added & Improved
+- **3-Tier Calibration Caching (`VRAM -> Host RAM -> SSD`) & Hybrid Hessian Pool (`orbit_x2v/comfy_bridge/nvme_calibration.py`, `quantize_calibrate.py`)**: Upgraded `NVMeBlockStreamer` with Tier-1 GPU VRAM prefix pinning (`pinned_vram_bytes`) and Tier-2 Host-RAM block caching (`pinned_ram_bytes`), falling back to Tier-3 SSD streaming only for overflow blocks. Added `plan_tier3_calibration_budget(...)`, `is_sequential_replay_eligible(...)`, and per-block hybrid GPU/CPU assignment with CUDA OOM fallback in `GenericBlockHessianCollector`.
+- **Single-Pass Sequential Block Replay (`--calibration-strategy {auto,multipass,sequential}`)**: Added `weights_only=True`-safe state capture/replay (`CompressedTimestep`, `.clone()` protection against in-place mutations, `transformer_options` sanitization with auto fallback to multi-pass, and partial cache resume). On `RTX 3080 20 GiB + 31 GiB RAM` (`LTX-2.5 22B BF16`, 6-scene 12-block slice `0..11` vs `7`-pass baseline `7,309.1 s` / `5,810.2 GiB`): extrapolated **`1,248.1 s` (`5.86×` faster)**, **`~618 GiB` NVMe read (`9.4×` less)**, `VmHWM=4.786 GiB`, **`min_cos=1.00000000` / `max_rel_l2=1.9e-06`**.
+- **RAM-First `BoundedStateStore` & Transparent `io_estimate` Preflight (`nvme_calibration.py`, `quantize_h3.py`, `streaming.py`, `cli.py`)**: Keeps intermediate states in host RAM (`disk_write_gib=0.0`) when RAM suffices and spills atomically only when tight. `orbit-x2v quantize plan` now reports `hessian_cache_write`, `output_write`, and `projected_write` (`LTX-2.5 22B`: `91.50 GiB` predicted vs `92 GiB` actual) and clarifies that streaming reads do not consume SSD TBW.
+- **`MiniMax-H3` NVMe Tier-3 Alignment & Real Consumer-GPU Validations**: Fixed resident tensor dtype alignment (`video_patch_proj`/`audio_patch_proj` `float32`) and pruned AdaLN `t_emb` replay dtype. Validated full `SingularityV3-x-10ErosMax-Ref2VA` (`37.54 GiB BF16`) -> 4 variants on `RTX 5060 Ti 16 GiB` (`kagura_yorozuya`: `convrot_ldlq_hybrid_w6` **`24.32 dB`**, `w4a8` **`21.28 dB`** vs `rtn` `14.86 dB` & uncalibrated-mid `hybrid_nvfp4_w6` `14.57 dB`) and full 6-scene `LTX-2.5 22B` on `RTX 3080` (`holdout_02_platform` **`+3.75 / +4.68 dB`** vs RTN) + `5060 Ti 16 GiB` stock ComfyUI (`w4a8` **`1.11 s/it`**, `hybrid_w6` **`1.17 s/it`**, zero OOM).
+
 ## [0.9.1] - 2026-12-22
 
 [Release notes](docs/RELEASE_NOTES_v0.9.1.md) · [中文说明](docs/RELEASE_NOTES_v0.9.1_zh.md)

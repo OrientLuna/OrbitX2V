@@ -1,4 +1,4 @@
-# OrbitX2V Streaming Quantization Engine (`v0.9.1`)
+# OrbitX2V Streaming Quantization Engine (`v0.9.2`)
 
 The OrbitX2V streaming quantization engine (`orbit_x2v/quantize/`) converts large DiT checkpoints into **stock-ComfyUI** quantized weights (`asym_w4a8_int8`, `w6a8_int8`, `w5a8_int8`, `w3a8_int8`, `nvfp4`, and mixed `hybrid_w6` / `hybrid_nvfp4_w6`) on consumer GPUs and **31–32 GiB host RAM** — with **zero ComfyUI dependency** in the core package and **zero `torch` import** in planning mode.
 
@@ -106,4 +106,9 @@ orbit-x2v quantize run model.safetensors -o out_w4a8_ldlq.safetensors \
 - **Telemetry note**: `memory.peak_rss_gib` reports the sampled maximum across read/solve/write/passthrough checkpoints (`RSS` sampled after tensor read, solve, and during passthrough); it excludes instantaneous temporary spikes inside third-party CUDA/allocator calls.
 - **Disk preflight**: `quantize plan --output-dir` probes the output filesystem (`1× est_out + header + 1 GiB`, or `2× est_out + header + 1 GiB` with `--with-work-dir`). If `--work-dir` resides on a separate mount or already contains resumed shards, check that mount independently.
 - **Calibration packs**: Generic ComfyUI calibration expects `weights_only=True`-safe `.pt` dicts containing either `latent` or plain-tensor `('video_latent','audio_latent')` (`av_concat="ltxv"`), plus `('positive','negative')` or `'cond'`, optional validated `'sigmas'` (`<= 4096`, finite non-increasing positive nonterminal values), `'cfg'` (`1.0` uses `BasicGuider`), and `'seed'`. Zero-calibration `rtn` and `nvfp4_rtn` work standalone with no ComfyUI runtime.
+- **3-Tier Caching, Sequential Replay & I/O Preflight (`v0.9.2`)**:
+  - `--calibration-strategy {auto,multipass,sequential}` (default `auto`): when blocks are contiguous and homogeneous, captures inputs at `block[start_b]` using Tier-1 VRAM prefix pinning + Tier-2 Host-RAM block caching and replays each block `start_b..end_b` once synchronously (automatic fallback to hybrid VRAM+RAM multi-pass if block arguments are ineligible).
+  - `BoundedStateStore`: keeps intermediate activation states in host RAM (`disk_write_gib=0.0`) when RAM suffices and spills atomically to disk only under memory pressure (auto-cleaned on exit).
+  - `quantize plan` reports `io_estimate` (`hessian_cache_write`, `output_write`, `projected_write`, noting that streaming SSD reads do not consume TBW and advising reuse of `--hessian-cache-dir`).
+  - Measured `RTX 3080 20 GiB + 31 GiB RAM` (`LTX-2.5 22B BF16`, 6 scenes × 4 steps, 12-block slice `0..11` vs 7-pass baseline `7,309.1 s` / `5,810.2 GiB`): Stage-1 `692.5 s` (`15` pinned blocks / `10.81 GiB`, `28.2 s/it`) + Stage-2 `138.9 s` (`12/12` GPU Hessian blocks) → extrapolated 48-block **`1,248.1 s` (`5.86×` faster)**, **`~618 GiB` read (`9.4×` less)**, `VmHWM=4.786 GiB`, **`min_cos=1.00000000` / `max_rel_l2=1.9e-06`**.
 - **Legacy pre-`2b90a27` fallback**: Non-4-bit `w3a8`/`w5a8`/`w6a8` files written via the old pure-PyTorch contiguous bitstream fallback must be re-exported.

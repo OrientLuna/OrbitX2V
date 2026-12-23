@@ -8,7 +8,7 @@
   <p><strong>Run video and audio-video generation models on consumer GPUs.</strong></p>
 
   <p>
-    <a href="docs/RELEASE_NOTES_v0.9.1.md">v0.9.1</a>
+    <a href="docs/RELEASE_NOTES_v0.9.2.md">v0.9.2</a>
     &nbsp;·&nbsp;
     <a href="#quickstart">Quick Start</a>
     &nbsp;·&nbsp;
@@ -28,7 +28,7 @@
   </a>
 </div>
 
-- **Adds a ComfyUI-free streaming quantization engine (`v0.9.1`).** Convert large DiT checkpoints (`MiniMax-H3`, `LTX-2.5 22B`, `Wan2.2 14B`, `HunyuanVideo 1.5`) into stock-ComfyUI `W4A8`/`W6A8`/`NVFP4` weights on consumer GPUs and 31–32 GiB RAM with zero-`mmap` I/O, zero-copy padded header writing, GPU ConvRot + Triton LDLQ, and explicit NVMe Tier-3 block-streaming calibration. See the [Quantization Engine guide](docs/QUANTIZATION_ENGINE.md).
+- **Adds a ComfyUI-free streaming quantization engine (`v0.9.1–v0.9.2`).** Convert large DiT checkpoints (`MiniMax-H3`, `LTX-2.5 22B`, `Wan2.2 14B`, `HunyuanVideo 1.5`) into stock-ComfyUI `W4A8`/`W6A8`/`NVFP4` weights on consumer GPUs and 31–32 GiB RAM with zero-`mmap` I/O, zero-copy padded header writing, GPU ConvRot + Triton LDLQ, **3-tier `VRAM → RAM → SSD` caching**, **single-pass sequential replay (`5.86×` faster, `9.4×` less SSD read on `LTX-2.5 22B`)**, RAM-first zero-spill state buffers, and transparent `io_estimate` preflight. See the [Quantization Engine guide](docs/QUANTIZATION_ENGINE.md).
 - **Adds `Sol-Attn`, `SLA`, and `VSA2` sparse attention (`DiT only`).** Same weights, `832×480`, 124 frames, 20 steps: `RTX 5060 Ti` `249.89 s → 117.05 s`, `RTX 4090 D` `89.35 s → 42.82 s`, `RTX 3080 20 GB` (harness) `571.79 s → 106.35 s`. Note: sparse attention can change composition and motion trajectories.
 - **Generate video on a GPU with 10 GB of physical VRAM.** Block streaming ran HunyuanVideo 1.5, Wan2.2 A14B, and MiniMini-H3 FL2VA workflows end to end on a 10 GB CMP 90HX.
 - **Run multiple model families from ComfyUI, the CLI, or the terminal UI.** OrbitX2V supports the MiniMax-H3 family, LTX-2.5, HunyuanVideo 1.5, and Wan2.2. Community checkpoints work with supported architectures and checkpoint formats.

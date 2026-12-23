@@ -8,7 +8,7 @@
   <p><strong>在消费级显卡上运行视频与音视频生成模型。</strong></p>
 
   <p>
-    <a href="docs/RELEASE_NOTES_v0.9.1_zh.md">v0.9.1</a>
+    <a href="docs/RELEASE_NOTES_v0.9.2_zh.md">v0.9.2</a>
     &nbsp;·&nbsp;
     <a href="#quickstart">快速开始</a>
     &nbsp;·&nbsp;
@@ -28,7 +28,7 @@
   </a>
 </div>
 
-- **新增零 ComfyUI 依赖流式量化引擎（`v0.9.1`）。** 支持在消费级显卡与 31–32 GiB 内存上将 `MiniMax-H3`、`LTX-2.5 22B`、`Wan2.2 14B`、`HunyuanVideo 1.5` 量化为原生 ComfyUI 兼容的 `W4A8`/`W6A8`/`NVFP4` 权重，具备零 `mmap` 读取、零拷贝预留对齐写入、GPU ConvRot + 融合 Triton LDLQ 及显式 NVMe Tier-3 流式校准。详见 [量化引擎指南](docs/QUANTIZATION_ENGINE.md)。
+- **新增零 ComfyUI 依赖流式量化引擎（`v0.9.1–v0.9.2`）。** 支持在消费级显卡与 31–32 GiB 内存上将 `MiniMax-H3`、`LTX-2.5 22B`、`Wan2.2 14B`、`HunyuanVideo 1.5` 量化为原生 ComfyUI 兼容的 `W4A8`/`W6A8`/`NVFP4` 权重，具备零 `mmap` 读取、零拷贝预留对齐写入、GPU ConvRot + 融合 Triton LDLQ、**`VRAM → 内存 → SSD` 三级缓存**、**单次顺序逐块回放（`LTX-2.5 22B` 外推 `5.86×` 提速、`9.4×` 降读盘）**、RAM 优先零落盘状态存储与透明 `io_estimate` 读写预估。详见 [量化引擎指南](docs/QUANTIZATION_ENGINE.md)。
 - **新增 `Sol-Attn` / `SLA` / `VSA2` 稀疏注意力（`DiT only`）。** 同权重 `832×480`、124 帧、20 步：`RTX 5060 Ti` `249.89 s → 117.05 s`、`RTX 4090 D` `89.35 s → 42.82 s`、`RTX 3080 20 GB`（Harness）`571.79 s → 106.35 s`（注意：稀疏注意力可能改变构图与运动轨迹）。
 - **10 GB 物理显存也能生成视频。** 按块流式加载已在 10 GB 物理显存显卡（CMP 90HX）上跑通 HunyuanVideo 1.5、Wan2.2 A14B 和 MiniMini-H3 FL2VA 的指定工作流。
 - **一个引擎，多种模型和入口。** 在 ComfyUI、命令行或终端界面（TUI）运行 MiniMax-H3 家族、LTX-2.5、HunyuanVideo 1.5 和 Wan2.2。社区权重在架构与格式受支持时也可直接使用。
