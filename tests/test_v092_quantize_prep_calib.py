@@ -70,11 +70,13 @@ def test_plan_calib_prep_autodetect_and_zero_torch_cli_dry_run(tmp_path: Path) -
             "-c",
             (
                 "import sys; from orbit_x2v.cli import main; "
-                f"sys.argv=['orbit-x2v','quantize','prep-calib','{h3_ckpt}','-o','{tmp_path}/c2','--num-scenes','2','--dry-run','--json']; "
+                "sys.argv=['orbit-x2v','quantize','prep-calib',sys.argv[1],'-o',sys.argv[2],'--num-scenes','2','--dry-run','--json']; "
                 "main(); "
                 "assert 'torch' not in sys.modules, 'torch must not load on dry-run'; "
                 "assert 'comfy' not in sys.modules, 'comfy must not load on dry-run'"
             ),
+            str(h3_ckpt),
+            str(tmp_path / "c2"),
         ],
         capture_output=True,
         text=True,
