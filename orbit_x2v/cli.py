@@ -1657,8 +1657,10 @@ def _cmd_quantize_run(args: argparse.Namespace) -> None:
         )
     if args.calib_dir:
         from .comfy_bridge.quantize_prep_calib import bootstrap_comfy_environment
+        from .core.discovery import discover_comfyui_dir
 
-        bootstrap_comfy_environment(getattr(args, "comfyui_dir", None), getattr(args, "models_dir", None))
+        if getattr(args, "comfyui_dir", None) or discover_comfyui_dir(None):
+            bootstrap_comfy_environment(getattr(args, "comfyui_dir", None), getattr(args, "models_dir", None))
     from .quantize.profiles import discover_model_layers
     from .quantize.streaming import read_safetensors_header_cpu
 
