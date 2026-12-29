@@ -104,7 +104,13 @@ orbit-x2v tui
 
 ```bash
 orbit-x2v quantize plan model_bf16.safetensors --solver rtn --format w4a8 --output-dir ./out
-orbit-x2v quantize run model_bf16.safetensors -o ./out/model_w4a8.safetensors --solver rtn --format w4a8 --resume
+orbit-x2v quantize run model_bf16.safetensors -o ./out/model_w4a8.safetensors --solver rtn --format w4a8 --resume --emit-card ./out/MODEL_CARD_SNIPPET.md
+```
+
+*Built and published a quantized model with OrbitX2V? Feel free to add the `orbit-x2v` tag or the badge below so others can reproduce and discover it ([browse community models](https://huggingface.co/models?other=orbit-x2v)) — completely optional under Apache-2.0:*
+
+```markdown
+[![Quantized with OrbitX2V](https://img.shields.io/badge/Quantized%20with-OrbitX2V-0F172A?style=flat-square)](https://github.com/OrientLuna/OrbitX2V)
 ```
 
 <p align="center">

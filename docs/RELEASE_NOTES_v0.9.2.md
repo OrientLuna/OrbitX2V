@@ -49,6 +49,10 @@
     - `w4a8` (`14.36 GiB`): **`1.11 s/it`** (`14.06 s / 9.29 s`), `peak_vram_alloc=14.97 GiB / reserved=15.08 GiB`.
     - `hybrid_w6` (`15.44 GiB`): **`1.17 s/it`** (`14.61 s / 9.50 s`), `peak_vram_alloc=14.34 GiB / reserved=14.57 GiB`.
 
+### 5. End-to-End `prep-calib` Pipeline & `--emit-card` Model-Card Helper
+- **`orbit-x2v quantize prep-calib` (`orbit_x2v/comfy_bridge/quantize_prep_calib.py`)**: Wired end-to-end calibration pack generation with automatic model family detection, pure-CPU `--dry-run`, MiniMax-H3 `t2va` support, and ComfyUI auto-bootstrap inside `orbit-x2v quantize run`.
+- **`--emit-card` (`orbit_x2v/quantize/model_card.py`)**: Pure-stdlib (zero `torch` dependency) helper available on both `orbit-x2v quantize run` and `orbit-x2v quantize verify` that writes a copy-ready Markdown model-card snippet containing suggested `orbit-x2v` YAML tags, an optional `Quantized with OrbitX2V` badge, measured layer formats/size/FP64 SQNR metrics, reproduce commands, and a polite optional Apache-2.0 attribution note.
+
 ---
 
 ## Verification & Known Limits

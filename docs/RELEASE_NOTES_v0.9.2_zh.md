@@ -49,6 +49,10 @@
     - `w4a8`（`14.36 GiB`）：**`1.11 s/it`**（`14.06 s / 9.29 s`），`peak_vram_alloc=14.97 GiB / reserved=15.08 GiB`。
     - `hybrid_w6`（`15.44 GiB`）：**`1.17 s/it`**（`14.61 s / 9.50 s`），`peak_vram_alloc=14.34 GiB / reserved=14.57 GiB`。
 
+### 5. 端到端 `prep-calib` 校准链路与 `--emit-card` 模型卡生成
+- **`orbit-x2v quantize prep-calib`（`orbit_x2v/comfy_bridge/quantize_prep_calib.py`）**：打通校准包生成链路，支持自动模型族识别、纯 CPU `--dry-run`、MiniMax-H3 `t2va`，并在 `orbit-x2v quantize run` 中自动引导 ComfyUI 环境。
+- **`--emit-card`（`orbit_x2v/quantize/model_card.py`）**：纯标准库实现（零 `torch` 依赖），接入 `quantize run` 与 `quantize verify`，一键生成可直接复制的 Markdown 模型卡片段（含 `orbit-x2v` YAML 标签、可选徽章、实测体积/层数/FP64 SQNR 校验表、复现命令及自愿 Apache-2.0 署名倡议）。
+
 ---
 
 ## 验证与已知局限

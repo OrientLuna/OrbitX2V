@@ -35,8 +35,35 @@ orbit-x2v quantize run model_bf16.safetensors -o ./out/model_w4a8.safetensors \
   --solver rtn --format w4a8 --max-vram 9.5 --max-ram 28.0 \
   --work-dir ./out/journal --resume --report-json ./out/report.json
 
-# 3. Verify integrity + sample exact FP64 SQNR/cosine against the source checkpoint
+# 3. Verify integrity + sample exact FP64 SQNR/cosine + emit copy-ready model card snippet
 orbit-x2v quantize verify ./out/model_w4a8.safetensors \
+  --compare-source model_bf16.safetensors --sample-layers 16 \
+  --emit-card ./out/MODEL_CARD_SNIPPET.md --json
+```
+
+*Built and published a quantized model with OrbitX2V? Feel free to add the `orbit-x2v` tag or the badge below so others can reproduce and discover it ([browse community models](https://huggingface.co/models?other=orbit-x2v)) — completely optional under Apache-2.0:*
+
+```markdown
+[![Quantized with OrbitX2V](https://img.shields.io/badge/Quantized%20with-OrbitX2V-0F172A?style=flat-square)](https://github.com/OrientLuna/OrbitX2V)
+```
+
+### Calibrated Quantization Quickstart (`prep-calib` → `run` → `verify`)
+
+For Hessian-guided solvers (`convrot_ldlq` / `hybrid_w6` / `nvfp4_ldlq`), use `orbit-x2v quantize prep-calib` to build calibration `.pt` packs from a built-in starter prompt set, your own `--prompts-file` (`.json` / `.txt`), or reference images (`--refs-dir`):
+
+```bash
+# 0. Pure-CPU dry-run plan (zero torch / ComfyUI import)
+orbit-x2v quantize prep-calib model_bf16.safetensors -o ./calib --dry-run
+
+# 1. Encode calibration packs (auto-discovers ORBIT_COMFYUI_DIR & ORBIT_MODELS_DIR)
+orbit-x2v quantize prep-calib model_bf16.safetensors -o ./calib --num-scenes 4
+
+# 2. Run calibrated streaming quantization (auto-bootstraps ComfyUI)
+orbit-x2v quantize run model_bf16.safetensors -o ./out/model_hybrid_w6.safetensors \
+  --solver convrot_ldlq --format hybrid_w6 --calib-dir ./calib --resume
+
+# 3. Verify integrity + FP64 SQNR/cosine
+orbit-x2v quantize verify ./out/model_hybrid_w6.safetensors \
   --compare-source model_bf16.safetensors --sample-layers 16 --json
 ```
 

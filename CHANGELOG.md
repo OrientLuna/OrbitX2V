@@ -2,7 +2,7 @@
 
 All notable changes to **OrbitX2V (`orbit-x2v`)** are documented in this file.
 
-## [0.9.2] - 2026-12-23
+## [0.9.2] - 2026-12-29
 
 [Release notes](docs/RELEASE_NOTES_v0.9.2.md) · [中文说明](docs/RELEASE_NOTES_v0.9.2_zh.md)
 
@@ -11,6 +11,7 @@ All notable changes to **OrbitX2V (`orbit-x2v`)** are documented in this file.
 - **Single-Pass Sequential Block Replay (`--calibration-strategy {auto,multipass,sequential}`)**: Added `weights_only=True`-safe state capture/replay (`CompressedTimestep`, `.clone()` protection against in-place mutations, `transformer_options` sanitization with auto fallback to multi-pass, and partial cache resume). On `RTX 3080 20 GiB + 31 GiB RAM` (`LTX-2.5 22B BF16`, 6-scene 12-block slice `0..11` vs `7`-pass baseline `7,309.1 s` / `5,810.2 GiB`): extrapolated **`1,248.1 s` (`5.86×` faster)**, **`~618 GiB` NVMe read (`9.4×` less)**, `VmHWM=4.786 GiB`, **`min_cos=1.00000000` / `max_rel_l2=1.9e-06`**.
 - **RAM-First `BoundedStateStore` & Transparent `io_estimate` Preflight (`nvme_calibration.py`, `quantize_h3.py`, `streaming.py`, `cli.py`)**: Keeps intermediate states in host RAM (`disk_write_gib=0.0`) when RAM suffices and spills atomically only when tight. `orbit-x2v quantize plan` now reports `hessian_cache_write`, `output_write`, and `projected_write` (`LTX-2.5 22B`: `91.50 GiB` predicted vs `92 GiB` actual) and clarifies that streaming reads do not consume SSD TBW.
 - **`MiniMax-H3` NVMe Tier-3 Alignment & Real Consumer-GPU Validations**: Fixed resident tensor dtype alignment (`video_patch_proj`/`audio_patch_proj` `float32`) and pruned AdaLN `t_emb` replay dtype. Validated full `SingularityV3-x-10ErosMax-Ref2VA` (`37.54 GiB BF16`) -> 4 variants on `RTX 5060 Ti 16 GiB` (`kagura_yorozuya`: `convrot_ldlq_hybrid_w6` **`24.32 dB`**, `w4a8` **`21.28 dB`** vs `rtn` `14.86 dB` & uncalibrated-mid `hybrid_nvfp4_w6` `14.57 dB`) and full 6-scene `LTX-2.5 22B` on `RTX 3080` (`holdout_02_platform` **`+3.75 / +4.68 dB`** vs RTN) + `5060 Ti 16 GiB` stock ComfyUI (`w4a8` **`1.11 s/it`**, `hybrid_w6` **`1.17 s/it`**, zero OOM).
+- **End-to-End `prep-calib` Pipeline & `--emit-card` Model-Card Helper (`orbit_x2v/comfy_bridge/quantize_prep_calib.py`, `orbit_x2v/quantize/model_card.py`, `cli.py`)**: Added `orbit-x2v quantize prep-calib` with auto family detection, pure-CPU `--dry-run`, MiniMax-H3 `t2va` support, and ComfyUI auto-bootstrap inside `quantize run`. Added `--emit-card` (pure stdlib, zero `torch` dependency) to `quantize run` and `quantize verify` to emit copy-ready Markdown model-card snippets with `orbit-x2v` tag, optional Shields.io badge, and measured verification metrics.
 
 ## [0.9.1] - 2026-12-22
 

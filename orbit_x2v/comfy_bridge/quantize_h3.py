@@ -190,6 +190,15 @@ def encode_h3_calib_corpus(
                         ref_image_size="match",
                         ref_images={"ref_image_1": img_t},
                     )
+                elif task == "t2va":
+                    cond, lat = MiniMaxH3ImageToVideo.execute(
+                        clip=clip_obj,
+                        vae=vvae,
+                        prompt=base_prompt,
+                        width=width,
+                        height=height,
+                        length=length,
+                    )
                 else:
                     cond, lat = MiniMaxH3ImageToVideo.execute(
                         clip=clip_obj,

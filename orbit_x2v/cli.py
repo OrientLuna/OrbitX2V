@@ -1521,6 +1521,10 @@ def _cmd_quantize_verify(args: argparse.Namespace) -> None:
         compare_source=args.compare_source,
         source_dtype=args.source_dtype,
     )
+    if args.emit_card:
+        from .quantize.model_card import write_quantize_model_card
+
+        write_quantize_model_card(rep, args.emit_card, mode="verify")
     if args.json:
         print(json.dumps(rep, indent=2, ensure_ascii=False))
     else:
@@ -1563,6 +1567,50 @@ def _check_report_json_conflict(report_json: str | None, src: str, output: str) 
             raise SystemExit(f"--report-json ({report_json!r}) must not point to the same file as {label} ({other!r}).")
 
 
+def _cmd_quantize_prep_calib(args: argparse.Namespace) -> None:
+    from .comfy_bridge.quantize_prep_calib import prepare_calib_corpus
+
+    rep = prepare_calib_corpus(
+        args.src,
+        args.output_dir,
+        family=args.family,
+        task=args.task,
+        prompts_file=args.prompts_file,
+        refs_dir=args.refs_dir,
+        num_scenes=args.num_scenes,
+        prompt_override=args.prompt,
+        exclude_patterns=args.exclude_pattern,
+        width=args.width,
+        height=args.height,
+        frames=args.frames,
+        fps=args.fps,
+        cfg=args.cfg,
+        sigmas=args.sigmas,
+        comfyui_dir=args.comfyui_dir,
+        models_dir=args.models_dir,
+        clip_name=args.clip_name,
+        clip_type=args.clip_type,
+        video_vae=args.video_vae,
+        audio_vae=args.audio_vae,
+        skip_existing=not args.overwrite,
+        dry_run=args.dry_run,
+    )
+    if args.json:
+        print(json.dumps(rep, indent=2, ensure_ascii=False))
+        return
+    mode_lbl = "DRY-RUN" if rep.get("dry_run") else "DONE"
+    print(
+        f"[orbit:quantize:prep-calib] {mode_lbl} family={rep['family']} task={rep['task']} "
+        f"scenes={rep['num_scenes']} size={rep['width']}x{rep['height']}x{rep['frames']}"
+    )
+    if not rep.get("dry_run"):
+        print(f"  written={rep['written_count']} skipped={rep['skipped_count']} out_dir={rep['out_dir']}")
+    else:
+        for p_file in rep.get("planned_files", []):
+            print(f"  plan: {p_file}")
+    print(f"  next: {rep['next_command']}")
+
+
 def _cmd_quantize_run(args: argparse.Namespace) -> None:
     from .quantize.streaming import quantize_safetensors_standalone
 
@@ -1594,15 +1642,23 @@ def _cmd_quantize_run(args: argparse.Namespace) -> None:
             rp = Path(args.report_json)
             rp.parent.mkdir(parents=True, exist_ok=True)
             rp.write_text(json.dumps(rep, indent=2, ensure_ascii=False), encoding="utf-8")
+        if args.emit_card:
+            from .quantize.model_card import write_quantize_model_card
+
+            write_quantize_model_card(rep, args.emit_card, mode="run")
         print(json.dumps(summary, indent=2, ensure_ascii=False))
         return
 
     if not args.calib_dir and not args.hessian_cache_dir:
         raise SystemExit(
             f"Solver {solver_name!r} requires --calib-dir or --hessian-cache-dir with pre-encoded scenes/Hessians. "
-            "Use `--solver rtn` or `--solver nvfp4_rtn` for zero-calibration standalone runs, or "
-            "`orbit-x2v quantize plan` to inspect capacity first."
+            f"Generate calibration packs with: `orbit-x2v quantize prep-calib {args.src} -o ./calib`, "
+            "or use `--solver rtn` / `--solver nvfp4_rtn` for zero-calibration standalone runs."
         )
+    if args.calib_dir:
+        from .comfy_bridge.quantize_prep_calib import bootstrap_comfy_environment
+
+        bootstrap_comfy_environment(getattr(args, "comfyui_dir", None), getattr(args, "models_dir", None))
     from .quantize.profiles import discover_model_layers
     from .quantize.streaming import read_safetensors_header_cpu
 
@@ -1670,6 +1726,10 @@ def _cmd_quantize_run(args: argparse.Namespace) -> None:
         rp = Path(args.report_json)
         rp.parent.mkdir(parents=True, exist_ok=True)
         rp.write_text(json.dumps(rep, indent=2, ensure_ascii=False), encoding="utf-8")
+    if args.emit_card:
+        from .quantize.model_card import write_quantize_model_card
+
+        write_quantize_model_card(rep, args.emit_card, mode="run")
     print(json.dumps(summary, indent=2, ensure_ascii=False))
 
 
@@ -1918,6 +1978,33 @@ def main() -> None:
     p_qp.add_argument("--json", action="store_true", help="Print JSON output")
     p_qp.set_defaults(func=_cmd_quantize_plan)
 
+    p_qpc = q_sub.add_parser("prep-calib", help="Build calibration .pt packs for Hessian-guided quantization")
+    p_qpc.add_argument("src", nargs="?", default=None, help="Optional source safetensors path for auto family detection")
+    p_qpc.add_argument("-o", "--output-dir", required=True, help="Output directory for encoded calibration .pt packs")
+    p_qpc.add_argument("--family", choices=["auto", "minimax_h3", "ltx25", "wan22", "hunyuan15"], default="auto")
+    p_qpc.add_argument("--task", choices=["auto", "t2va", "fl2va", "ref2va", "t2v"], default="auto")
+    p_qpc.add_argument("--prompts-file", default=None, help="Optional .json or .txt prompt list")
+    p_qpc.add_argument("--refs-dir", default=None, help="Optional directory of reference images for fl2va/ref2va")
+    p_qpc.add_argument("--prompt", default=None, help="Optional single prompt override")
+    p_qpc.add_argument("--num-scenes", type=int, default=4, help="Number of starter/image scenes to encode")
+    p_qpc.add_argument("--exclude-pattern", action="append", default=[], help="Reject scene/ref names matching substring (repeatable)")
+    p_qpc.add_argument("--width", type=int, default=None)
+    p_qpc.add_argument("--height", type=int, default=None)
+    p_qpc.add_argument("--frames", type=int, default=None)
+    p_qpc.add_argument("--fps", type=float, default=24.0)
+    p_qpc.add_argument("--cfg", type=float, default=1.0)
+    p_qpc.add_argument("--sigmas", default="auto", help="Comma-separated sigmas, 'auto', or 'none'")
+    p_qpc.add_argument("--comfyui-dir", default=None, help="Path to ComfyUI root (defaults to ORBIT_COMFYUI_DIR discovery)")
+    p_qpc.add_argument("--models-dir", default=None, help="Path to models root (defaults to ORBIT_MODELS_DIR discovery)")
+    p_qpc.add_argument("--clip-name", default=None, help="Text encoder filename or full path")
+    p_qpc.add_argument("--clip-type", default=None, help="Override ComfyUI CLIPLoader type (e.g. wan, hunyuan_video)")
+    p_qpc.add_argument("--video-vae", default=None, help="Video VAE filename or full path (MiniMax-H3)")
+    p_qpc.add_argument("--audio-vae", default=None, help="Audio VAE filename or full path (LTX-2.5)")
+    p_qpc.add_argument("--overwrite", action="store_true", help="Re-encode existing calibration packs instead of skipping")
+    p_qpc.add_argument("--dry-run", action="store_true", help="Pure-CPU plan without importing torch or ComfyUI")
+    p_qpc.add_argument("--json", action="store_true", help="Print JSON output")
+    p_qpc.set_defaults(func=_cmd_quantize_prep_calib)
+
     p_qr = q_sub.add_parser("run", help="Run streaming block-wise quantization")
     p_qr.add_argument("src", help="Source safetensors checkpoint path")
     p_qr.add_argument("-o", "--output", required=True, help="Output safetensors path")
@@ -1933,7 +2020,9 @@ def main() -> None:
     p_qr.add_argument("--source-dtype", choices=["auto", "fp32", "bf16"], default="auto", help="Optional source weight rounding before solving")
     p_qr.add_argument("--calib-dir", default=None, help="Calibration conditioning directory (required for Hessian solvers)")
     p_qr.add_argument("--hessian-cache-dir", default=None, help="Optional directory to cache/reuse per-block FP32 Hessians")
-    p_qr.add_argument("--task", choices=["fl2va", "ref2va"], default="fl2va")
+    p_qr.add_argument("--task", choices=["t2va", "fl2va", "ref2va"], default="fl2va")
+    p_qr.add_argument("--comfyui-dir", default=None, help="Optional ComfyUI root for Hessian calibration (auto-discovered)")
+    p_qr.add_argument("--models-dir", default=None, help="Optional models root for calibration auto-bootstrap")
     p_qr.add_argument("--steps-per-scene", type=int, default=4)
     p_qr.add_argument("--blocks-per-pass", type=int, default=0, help="Blocks to hook per calibration pass (0=auto)")
     p_qr.add_argument(
@@ -1965,6 +2054,7 @@ def main() -> None:
     p_qr.add_argument("--damp", type=float, default=0.01)
     p_qr.add_argument("--panel-size", type=int, default=128)
     p_qr.add_argument("--report-json", default=None, help="Optional path to write the full JSON run report (incl. timings/memory)")
+    p_qr.add_argument("--emit-card", default=None, help="Optional path to write a copy-ready Markdown model-card snippet")
     p_qr.set_defaults(func=_cmd_quantize_run)
 
     p_qv = q_sub.add_parser("verify", help="Verify stock-ComfyUI integrity of a quantized checkpoint")
@@ -1973,6 +2063,7 @@ def main() -> None:
     p_qv.add_argument("--no-dequant", action="store_true")
     p_qv.add_argument("--compare-source", default=None, help="Optional source safetensors to compute per-layer FP64 SQNR/cosine")
     p_qv.add_argument("--source-dtype", choices=["auto", "fp32", "bf16"], default="auto")
+    p_qv.add_argument("--emit-card", default=None, help="Optional path to write a copy-ready Markdown model-card snippet")
     p_qv.add_argument("--json", action="store_true")
     p_qv.set_defaults(func=_cmd_quantize_verify)
 
